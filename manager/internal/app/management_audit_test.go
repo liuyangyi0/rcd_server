@@ -263,6 +263,46 @@ func TestManagementAuditRecordAdmittedDuringRetryRemainsPending(t *testing.T) {
 	}
 }
 
+func TestListenerAuditLateWriteAndDuplicateID(t *testing.T) {
+	ctx := context.Background()
+	repo, err := store.Open(ctx, filepath.Join(t.TempDir(), "manager.db"), store.PassthroughProtector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	r, err := NewRuntime(ctx, repo, RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.CloseContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// An HTTP handler that outlives the runtime's worker drain.
+	entry := domain.AuditEntry{Kind: "late", Target: "s", Actor: "operator", OccurredAt: time.Now().UTC()}
+	if _, err := r.managementAudit.save(ctx, entry, auditFailure); err == nil {
+		t.Fatal("failure not retained")
+	}
+	r.finishListenerAudits(ctx)
+	rows, _, err := repo.ListAudit(ctx, 100, 0)
+	if err != nil || len(rows) == 0 || rows[0].Kind != "late" || r.managementAudit.status().pending != 0 {
+		t.Fatalf("late audit missing: %v %v", rows, err)
+	}
+	if _, err = repo.AppendAudit(ctx, domain.AuditEntry{Kind: "another"}); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := r.managementAudit.save(ctx, entry, repo.AppendAudit)
+	if err != nil || retry.ID != rows[0].ID || retry.ID == 0 {
+		t.Fatalf("duplicate ID=%d want %d, err=%v", retry.ID, rows[0].ID, err)
+	}
+	entry.Actor = "different"
+	if _, err := repo.AppendAudit(ctx, entry); err == nil {
+		t.Fatal("a different actor was attributed to the original record")
+	}
+}
+
 func TestRuntimeManagementAuditSQLiteRecoveryUsesOriginalDetails(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "manager.db")

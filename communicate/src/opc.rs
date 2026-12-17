@@ -193,7 +193,13 @@ pub async fn serve(
     ready: Option<oneshot::Sender<()>>,
     operations: Option<crate::operations::Operations>,
 ) -> io::Result<()> {
+    let operations = operations.map(|o| o.with_diagnostics(config.clone(), store.clone()));
     let uri = format!("urn:RcdCommunicate:{}", config.instance_id);
+    if let Some(ref operations) = operations {
+        store
+            .synchronization
+            .set_maintenance(operations.maintenance());
+    }
     let endpoint = format!(
         "opc.tcp://{}:{}/",
         config.opc.advertised_host, config.opc.port
@@ -563,7 +569,13 @@ fn publish_transmit_inputs(
                 };
                 match writer.synchronization.write_field(&port_id, &name, value) {
                     Ok(()) => StatusCode::Good,
-                    Err(e) if e == "transmission disabled" => StatusCode::BadOutOfService,
+                    Err(e)
+                        if e == "transmission disabled"
+                            || e == "previous transmission unresolved"
+                            || e == "maintenance in progress" =>
+                    {
+                        StatusCode::BadOutOfService
+                    }
                     Err(_) => StatusCode::BadInvalidArgument,
                 }
             });
@@ -604,20 +616,20 @@ fn publish_transmit_inputs(
                 .submit_fields_json(&port_id, request.as_ref())
             {
                 Ok(_) => StatusCode::Good,
-                Err(e) if e == "transmission disabled" => StatusCode::BadOutOfService,
+                Err(e)
+                    if e == "transmission disabled"
+                        || e == "previous transmission unresolved"
+                        || e == "maintenance in progress" =>
+                {
+                    StatusCode::BadOutOfService
+                }
                 Err(e) if e == "snapshot revision conflict" => StatusCode::BadInvalidState,
                 Err(_) => StatusCode::BadInvalidArgument,
             }
         });
         for (name, value) in [
-            (
-                "InputRefreshIntervalMs",
-                Value::UInt32(settings.input_refresh_interval_ms as u32),
-            ),
-            (
-                "InputTimeoutMs",
-                Value::UInt32(settings.snapshot_max_age_ms as u32),
-            ),
+            ("InputRefreshIntervalMs", Value::UInt32(0)),
+            ("InputTimeoutMs", Value::UInt32(0)),
             ("TransmitStatus", Value::String(String::new())),
         ] {
             let key = name.to_string();
@@ -660,7 +672,7 @@ fn publish_operations(
             ns,
             "Operations/Capabilities",
             "Capabilities",
-            &Value::String(crate::operations::Operations::capabilities().to_string()),
+            &Value::String(operations.published_capabilities().to_string()),
             &root,
         )?;
         variable(

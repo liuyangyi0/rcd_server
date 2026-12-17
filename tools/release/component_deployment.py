@@ -77,7 +77,8 @@ class ComponentDeployment(Deployment):
             self.lower = Deployment(release, deployment_id)
         elif release.p['component'] == 'agent':
             profile = json.loads(Path(release.p['lower_profile']).read_text())
-            lower = Release(profile, release.p['host'], 'lower')
+            lower = Release(profile, getattr(release, 'target_host', release.p['host']), 'lower',
+                            getattr(release, 'host_alias', None))
             if lower.entry.parent != release.entry.parent:
                 raise ValueError('Agent and lower must share a host release lock')
             self.lower = Deployment(lower, deployment_id)

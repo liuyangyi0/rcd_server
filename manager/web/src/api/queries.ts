@@ -79,21 +79,20 @@ export function useCommands(params: ListParams) {
   return useQuery({
     queryKey: queryKeys.commands(params),
     queryFn: () => api.commands(params),
-    placeholderData: (previous) => previous,
     refetchInterval: 30_000,
   });
 }
 
 export function useAlarms(params: ListParams, enabled = true) {
-  return useQuery({ queryKey: queryKeys.alarms(params), queryFn: () => api.alarms(params), placeholderData: (previous) => previous, refetchInterval: enabled ? 30_000 : false, enabled });
+  return useQuery({ queryKey: queryKeys.alarms(params), queryFn: () => api.alarms(params), refetchInterval: enabled ? 30_000 : false, enabled });
 }
 
 export function useSourceEvents(params: ListParams, enabled = true) {
-  return useQuery({ queryKey: queryKeys.sourceEvents(params), queryFn: () => api.sourceEvents(params), placeholderData: (previous) => previous, enabled });
+  return useQuery({ queryKey: queryKeys.sourceEvents(params), queryFn: () => api.sourceEvents(params), enabled });
 }
 
 export function useManagementAudit(params: ListParams, enabled = true) {
-  return useQuery({ queryKey: queryKeys.managementAudit(params), queryFn: () => api.managementAudit(params), placeholderData: (previous) => previous, enabled });
+  return useQuery({ queryKey: queryKeys.managementAudit(params), queryFn: () => api.managementAudit(params), enabled });
 }
 
 export function useSystemInfo() {

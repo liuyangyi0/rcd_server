@@ -282,18 +282,7 @@ func (r *Runtime) DeleteGroup(ctx context.Context, id string, revision uint64) e
 	r.index = candidateIndex
 	r.conflictCount = candidateConflictCount
 	for _, source := range removedSources {
-		delete(r.statuses, source.ID)
-		delete(r.flowSamples, source.ID)
-		r.stations.remove(source.ID)
-		r.stationSync.remove(source.ID)
-		r.catalogPersistence.discard(source.ID)
-		delete(r.quarantinedSources, source.ID)
-		for key := range r.ackSequences {
-			if strings.HasPrefix(key, source.ID+"\x00") {
-				delete(r.ackSequences, key)
-				delete(r.ackEpochs, key)
-			}
-		}
+		r.forgetSourceLocked(source.ID)
 	}
 	r.mu.Unlock()
 	for _, source := range removedSources {
@@ -770,18 +759,7 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 	r.catalogs = candidateCatalogs
 	r.index = candidateIndex
 	r.conflictCount = candidateConflictCount
-	delete(r.statuses, id)
-	delete(r.flowSamples, id)
-	r.stations.remove(id)
-	r.stationSync.remove(id)
-	r.catalogPersistence.discard(id)
-	delete(r.quarantinedSources, id)
-	for key := range r.ackSequences {
-		if strings.HasPrefix(key, id+"\x00") {
-			delete(r.ackSequences, key)
-			delete(r.ackEpochs, key)
-		}
-	}
+	r.forgetSourceLocked(id)
 	r.mu.Unlock()
 	deleted := opc.LowerStatus{SourceID: id}
 	r.persistLowerStatusTransition(deleted, deleted, true)
@@ -790,6 +768,18 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 	r.audit(ctx, "source.delete", id, revision, nil)
 	r.broker.Publish(api.Event{Type: "source.status", Data: map[string]string{"deleted_id": id}})
 	return nil
+}
+
+// Group deletion and individual deletion must forget the same physical state.
+// Caller holds r.mu during the catalog swap.
+func (r *Runtime) forgetSourceLocked(id string) {
+	delete(r.statuses, id)
+	delete(r.flowSamples, id)
+	r.stations.remove(id)
+	r.stationSync.remove(id)
+	r.catalogPersistence.discard(id)
+	delete(r.quarantinedSources, id)
+	delete(r.acks, id)
 }
 
 func (r *Runtime) ListSessions(_ context.Context) ([]api.SessionView, error) {
@@ -894,6 +884,7 @@ func (r *Runtime) ListPoints(_ context.Context, request api.PageRequest) (api.Po
 			viewNode.DeviceID = ""
 		}
 		return api.PointView{GroupID: point.GroupID, SourceIDs: append([]string(nil), point.SourceIDs...),
+			NodeID: domain.PublishedIdentifier(viewNode.Key), BrowseName: publishedBrowseName(viewNode),
 			Node: viewNode, SelectedSourceID: selected, SourcePresent: &present, Sample: &copySample}
 	}
 	if request.Status == "" {
@@ -934,6 +925,7 @@ func (r *Runtime) ListCommands(ctx context.Context, request api.PageRequest) (ap
 	})
 	if err == nil {
 		err = r.repo.AttachCommandSummaries(ctx, items)
+		r.tracking.audit.attachPendingSummaries(items)
 	}
 	return api.CommandPage{Items: items, Total: total, Limit: limit, Offset: offset}, err
 }
@@ -948,11 +940,12 @@ func (r *Runtime) Health(ctx context.Context) api.HealthStatus {
 	if err != nil {
 		checks["database"] = err.Error()
 	}
+	audits := r.managementAudit.status()
+	_, _, statusError := r.statusHistory.state()
+	_, _, history := r.statusHistory.usage()
 	r.mu.RLock()
 	_, catalogError := r.catalogPersistence.status()
 	commandError := r.tracking.audit.health()
-	_, auditError := r.managementAudit.state()
-	_, _, statusError := r.statusHistory.state()
 	stationError := r.stationSync.persistenceError()
 	lowerLogError := ""
 	if r.lowerLogs != nil {
@@ -975,15 +968,26 @@ func (r *Runtime) Health(ctx context.Context) api.HealthStatus {
 	} else {
 		checks["command_persistence"] = "warning: " + commandError
 	}
-	if auditError == "" {
+	if audits.failure == "" {
 		checks["management_audit_persistence"] = "ok"
 	} else {
-		checks["management_audit_persistence"] = auditError
+		checks["management_audit_persistence"] = audits.failure
 	}
 	if statusError == "" {
 		checks["status_history_persistence"] = "ok"
 	} else {
 		checks["status_history_persistence"] = statusError
+	}
+	// Historical gaps remain visible after the writer recovers. Only current
+	// persistence failures affect readiness.
+	if audits.dropped > 0 {
+		checks["management_audit_loss"] = fmt.Sprintf("warning: %d management audit records dropped since startup", audits.dropped)
+		if audits.invalid != "" {
+			checks["management_audit_loss"] += "; " + audits.invalid
+		}
+	}
+	if history.dropped > 0 {
+		checks["status_history_loss"] = fmt.Sprintf("warning: %d source events dropped since startup", history.dropped)
 	}
 	if stationError == "" {
 		checks["station_version_persistence"] = "ok"
@@ -995,7 +999,7 @@ func (r *Runtime) Health(ctx context.Context) api.HealthStatus {
 	} else {
 		checks["central_lower_log_persistence"] = lowerLogError
 	}
-	ok := err == nil && catalogError == "" && auditError == "" && statusError == "" && stationError == "" && lowerLogError == "" && upstreamError == ""
+	ok := err == nil && catalogError == "" && audits.failure == "" && statusError == "" && stationError == "" && lowerLogError == "" && upstreamError == ""
 	// Audit degradation is visible but intentionally not a readiness failure.
 	if r.tracking != nil {
 		r.tracking.mu.Lock()

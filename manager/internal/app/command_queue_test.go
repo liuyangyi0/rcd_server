@@ -22,6 +22,110 @@ func awaitQueueCondition(t *testing.T, condition func() bool) {
 	}
 }
 
+func TestQueuedReconnectDuringLegacyBaselinePreservesNewHead(t *testing.T) {
+	for _, sweep := range []bool{false, true} {
+		t.Run(fmt.Sprint("sweep=", sweep), func(t *testing.T) {
+			r := seededRuntime(t)
+			if err := r.openSession("s"); err != nil {
+				t.Fatal(err)
+			}
+			key := testKey("COM1_Send")
+			client := &fakeLowerClient{writeStatus: domain.StatusGood}
+			r.mu.Lock()
+			installTestLower(r, "source-a", lowerHandle{client: client, generation: 1, cancel: func() {}})
+			r.statuses["source-a"] = connectedStatus("source-a", 1)
+			r.mu.Unlock()
+			primeWriteAck(r, "source-a", "COM1", 1)
+			client.legacyBaselineHook = func() {
+				client.legacyBaselineHook = nil
+				old, ok := r.routes.PendingCommand("source-a", "COM1")
+				if !ok {
+					t.Fatal("missing preflight command")
+				}
+				r.OnLowerStatus(connectedStatus("source-a", 2))
+				primeWriteAck(r, "source-a", "COM1", 2)
+				if status, err := r.WriteCommand(context.Background(), "s", key, "1109"); err != nil || !status.IsGood() {
+					t.Fatal(status, err)
+				}
+				if sweep {
+					r.sweepExpiredCommands(old.StartedAt.Add(r.options.CommandPendingTTL + time.Nanosecond))
+				}
+			}
+			if _, err := r.WriteCommand(context.Background(), "s", key, "1108"); err == nil {
+				t.Fatal("preflight write crossed a connection epoch")
+			}
+			awaitQueueCondition(t, func() bool {
+				client.mu.Lock()
+				defer client.mu.Unlock()
+				return client.lastWrite == "1109"
+			})
+			r.OnSample("source-a", key, domain.Sample{Type: domain.DataTypeString, Value: "1", StatusCode: domain.StatusGood, Epoch: 2})
+			r.wg.Wait()
+			if r.routes.TotalPending() != 0 {
+				t.Fatal("queue did not drain")
+			}
+		})
+	}
+}
+
+func TestQueuedReconnectBetweenClaimAndDispatchPreservesNewHead(t *testing.T) {
+	for _, claimed := range []bool{true, false} {
+		r, clients := deviceRuntime(t)
+		_ = r.openSession("s")
+		first, err := r.routes.EnqueueWrite("s", "device-one", "ttya", "ttya_Send", "01 06 00 01")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale := queuedCommandDispatch{target: lowerCommandTarget{globalEpoch: 999}}
+		r.commands.register(first.ID, pendingCommandMeta{queued: &stale, ready: claimed})
+		if claimed {
+			if _, _, ok := r.commands.claimQueued(first.SourceID, first.Port); !ok {
+				t.Fatal("claim")
+			}
+		}
+		if st, err := r.WriteCommand(context.Background(), "s", testKey("ttya_Send"), "01 06 00 02"); err != nil || !st.IsGood() {
+			t.Fatal(st, err)
+		}
+		if claimed {
+			if _, err := r.executeQueuedWrite(first, stale); err == nil {
+				t.Fatal("stale dispatch accepted")
+			}
+		} else {
+			r.cancelDisconnectedQueued()
+		}
+		awaitQueueCondition(t, func() bool {
+			clients["a"].recordMu.Lock()
+			defer clients["a"].recordMu.Unlock()
+			return clients["a"].writes == 1 && clients["a"].payload == "01 06 00 02"
+		})
+	}
+}
+
+func TestDisconnectCleanupDoesNotCancelNewReservationOnSamePort(t *testing.T) {
+	r, _ := deviceRuntime(t)
+	_ = r.openSession("sender")
+	enqueue := func() {
+		if st, err := r.WriteCommand(context.Background(), "sender", testKey("ttya_Send"), "01 06 00 01"); err != nil || !st.IsGood() {
+			t.Fatalf("enqueue %v %v", st, err)
+		}
+	}
+	enqueue()
+	enqueue()
+	snapshot := r.routes.QueuedCommands()
+	if len(snapshot) != 1 {
+		t.Fatalf("queued: %d", len(snapshot))
+	}
+	old := snapshot[0].ID
+	r.commands.mu.Lock()
+	r.commands.meta[old].queued.target.globalEpoch++
+	r.commands.mu.Unlock()
+	enqueue()
+	r.cancelDisconnectedSnapshot(snapshot)
+	if left := r.routes.QueuedCommands(); len(left) != 1 || left[0].ID == old {
+		t.Fatalf("wrong reservation cancelled: %+v", left)
+	}
+}
+
 func TestQueuedWritesPreserveEveryPayloadUntilACK(t *testing.T) {
 	r, clients := deviceRuntime(t)
 	_ = r.openSession("sender")
@@ -164,6 +268,60 @@ func TestQueuedWritesConfirmedTimeoutContinuesButUnknownStops(t *testing.T) {
 			}
 			if clients["a"].writes != want {
 				t.Fatalf("writes=%d", clients["a"].writes)
+			}
+		})
+	}
+}
+
+func TestQueuedWritesOnlyContinueWithConfirmedPreSendExpiration(t *testing.T) {
+	for _, tc := range []struct {
+		reason               string
+		accepted, incomplete bool
+		attempts             uint32
+		allowNext            bool
+	}{
+		{"deadline_expired_before_admission", false, false, 0, true},
+		{"deadline_expired_before_send", true, false, 0, true},
+		{"deadline_expired_before_send", true, true, 0, false},
+		{"deadline_expired_before_send", true, false, 1, false},
+		{"deadline_expired_before_admission", true, false, 0, false},
+		{"command deadline expired", true, false, 0, false},
+		{"deadline_expired", true, false, 1, false},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			r, clients := deviceRuntime(t)
+			if err := r.openSession("s"); err != nil {
+				t.Fatal(err)
+			}
+			for i := 1; i <= 2; i++ {
+				status, err := r.WriteCommand(context.Background(), "s", testKey("ttya_Send"), fmt.Sprintf("01 06 00 %02X", i))
+				if err != nil || !status.IsGood() {
+					t.Fatal(err, status)
+				}
+			}
+			first, _ := r.routes.PendingCommand("a", "ttya")
+			if !r.commands.markTracked(first.ID) {
+				t.Fatal("missing active command")
+			}
+			r.acceptCommandEvidence("a", domain.TrackedCommand{
+				CommandID: first.ID, Phase: "Expired", Error: tc.reason, Accepted: tc.accepted,
+				AuditIncomplete: tc.incomplete, AttemptCount: tc.attempts,
+			})
+			r.wg.Wait()
+			detail, err := r.repo.CommandDetail(context.Background(), first.ID)
+			if err != nil || detail.Command.State != domain.CommandTimedOut || detail.Command.StatusCode != domain.StatusBadTimeout {
+				t.Fatalf("lost original timeout: %+v, %v", detail, err)
+			}
+			if tc.allowNext {
+				if clients["a"].writes != 2 || clients["a"].payload != "01 06 00 02" {
+					t.Fatal("next command was not the original second payload")
+				}
+				r.OnSample("a", testKey("ttya_Send"), domain.Sample{Type: domain.DataTypeString, Value: "1", StatusCode: domain.StatusGood, Epoch: 1})
+			} else if clients["a"].writes != 1 {
+				t.Fatal("unsafe continuation")
+			}
+			if r.routes.TotalPending() != 0 {
+				t.Fatal("leaked queued or active command")
 			}
 		})
 	}

@@ -36,11 +36,17 @@ fn loaded() -> config::LoadedConfig {
         .as_mut()
         .unwrap()
         .transmit_enabled = true;
+    c.config.ports[0]
+        .synchronization
+        .as_mut()
+        .unwrap()
+        .missing_input_policy =
+        rcd_communicate::synchronization::MissingInputPolicy::RequireComplete;
     c
 }
 
 #[test]
-fn client_fields_assemble_complete_snapshot_and_expire_individually() {
+fn client_fields_assemble_and_retain_the_latest_complete_payload() {
     for layout in [Layout::Unit1To9, Layout::Unit9To1] {
         let mut c = loaded();
         c.config.ports[0]
@@ -99,11 +105,14 @@ fn client_fields_assemble_complete_snapshot_and_expire_individually() {
             .synchronization
             .current("sync", Instant::now())
             .unwrap();
-        assert!(store
-            .synchronization
-            .current("sync", Instant::now() + Duration::from_secs(16))
-            .is_none());
-        // An unrelated input refresh must not revive the remaining stale ones.
+        assert_eq!(
+            store
+                .synchronization
+                .current("sync", Instant::now() + Duration::from_secs(86400))
+                .unwrap(),
+            raw
+        );
+        // Updating one field must preserve all other accepted fields.
         let d = &definitions[0];
         let previous = store
             .synchronization
@@ -115,10 +124,13 @@ fn client_fields_assemble_complete_snapshot_and_expire_individually() {
             .write_field("sync", &d.name, previous)
             .unwrap();
         assert_eq!(frozen, raw);
-        assert!(store
-            .synchronization
-            .current("sync", Instant::now() + Duration::from_secs(16))
-            .is_none());
+        assert_eq!(
+            store
+                .synchronization
+                .current("sync", Instant::now() + Duration::from_secs(86400))
+                .unwrap(),
+            raw
+        );
     }
 }
 
@@ -164,17 +176,37 @@ fn invalid_inputs_disabled_and_restart_never_seed_a_snapshot() {
 }
 
 #[test]
-fn refresh_and_timeout_configuration_are_validated() {
-    let c = loaded();
-    let settings = c.config.ports[0].synchronization.as_ref().unwrap();
-    assert_eq!(settings.input_refresh_interval_ms, 5000);
-    assert_eq!(settings.snapshot_max_age_ms, 15000);
-    let mut port = c.config.ports[0].clone();
-    port.synchronization
+fn legacy_expiry_settings_do_not_reintroduce_a_write_deadline() {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/unit9-receiver.toml"),
+    )
+    .unwrap();
+    let text = text.replace("[ports.synchronization]", "[ports.synchronization]\ninput_expiry_enabled = true\nsnapshot_max_age_ms = 100\ninput_refresh_interval_ms = 5000");
+    let mut config: config::Config = toml::from_str(&text).unwrap();
+    config.ports[0].enabled = true;
+    config.ports[0].tasks[0].enabled = true;
+    config.ports[0]
+        .synchronization
         .as_mut()
         .unwrap()
-        .input_refresh_interval_ms = 15000;
-    assert!(rcd_communicate::synchronization::validate_port(&port).is_err());
+        .transmit_enabled = true;
+    rcd_communicate::synchronization::validate_port(&config.ports[0]).unwrap();
+    let m = rcd_communicate::synchronization::Mailboxes::new(&config);
+    let key = "DATA.Buildings.91UBH.Fire";
+    m.write_field("sync", key, Value::UInt32(6)).unwrap();
+    let payload = m
+        .current("sync", Instant::now() + Duration::from_secs(86400))
+        .unwrap();
+    assert_eq!(
+        Layout::Unit9To1
+            .decode("sync", &payload)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == key)
+            .unwrap()
+            .value,
+        Value::UInt32(6)
+    );
 }
 
 fn atomic_request(layout: Layout, byte: u8, revision: u64) -> serde_json::Value {
@@ -288,10 +320,13 @@ fn atomic_fields_reject_partial_invalid_conflicting_and_mixed_writers() {
             .current("sync", Instant::now())
             .unwrap();
         assert_eq!(new, transmit_payload(layout, 8));
-        assert!(store
-            .synchronization
-            .current("sync", Instant::now() + Duration::from_secs(16))
-            .is_none());
+        assert_eq!(
+            store
+                .synchronization
+                .current("sync", Instant::now() + Duration::from_secs(86400))
+                .unwrap(),
+            new
+        );
     }
 }
 

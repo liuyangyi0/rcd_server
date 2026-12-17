@@ -1,0 +1,24 @@
+---
+- name: Complete authorized Semaphore listener update
+  hosts: rcd46
+  gather_facts: false
+  tasks:
+    - name: Verify fixed target
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'rcd46'
+          - ansible_host is defined
+          - ansible_play_hosts_all | length == 1
+          - rcd_local_network.commands_paused is sameas true
+    - name: Schedule restart after native task completion and queue idle
+      become: true
+      ansible.builtin.command:
+        argv:
+          - systemd-run
+          - --unit=rcd-offline-platform-20261110
+          - --on-active=10s
+          - --collect
+          - /opt/semaphore/venv/bin/python3
+          - "{{ playbook_dir }}/../release/local_network_install.py"
+          - --finish-platform
+        expand_argument_vars: false

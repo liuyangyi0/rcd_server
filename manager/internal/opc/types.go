@@ -114,6 +114,8 @@ func (NopLowerSink) OnCatalog(domain.SourceCatalog)                 {}
 func (NopLowerSink) OnSample(string, domain.NodeKey, domain.Sample) {}
 
 type LowerConfig struct {
+	LocalEndpoint        string
+	LocalHostIP          string
 	ExpectedGatewayID    string
 	Source               domain.Source
 	Password             string

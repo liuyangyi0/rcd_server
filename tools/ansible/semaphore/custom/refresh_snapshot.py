@@ -10,11 +10,11 @@ import shutil
 import subprocess
 import urllib.error
 from onboard import Client
+from install_platform import require_platform_node
 
 
 def publish(source, project, repository, api):
-    if os.geteuid()!=0 or '192.168.10.46' not in subprocess.check_output(['hostname','-I'],text=True).split():
-        raise RuntimeError('root on 46 required')
+    require_platform_node()
     prefix='/project/'+str(project)
     page = 1
     while True:
@@ -63,5 +63,5 @@ if __name__=='__main__':
     p.add_argument('--project-id',type=int,required=True)
     p.add_argument('--repository-id',type=int,required=True)
     a=p.parse_args()
-    api=Client('http://192.168.10.46:3000','admin',getpass.getpass('Semaphore password: '))
+    api=Client('http://127.0.0.1:3000','admin',getpass.getpass('Semaphore password: '))
     publish(a.source.resolve(strict=True),a.project_id,a.repository_id,api)

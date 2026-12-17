@@ -1,0 +1,57 @@
+---
+- name: Install local transport bindings by stable identity
+  hosts: rcd58:rcd46
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    local_identities:
+      rcd58: {source: rcd-58, agent: rcd92-58}
+      rcd46: {source: rcd-46, agent: real-lower}
+  tasks:
+    - name: Require current authorization and reviewed target
+      ansible.builtin.assert:
+        that:
+          - rcd_local_network.commands_paused is sameas true
+          - inventory_hostname in local_identities
+          - ansible_user == 'lenovo'
+          - rcd_local_network.sha256 is match('^[0-9a-f]{64}$')
+    - name: Install transport bindings and communication Agent on 46
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /opt/semaphore/venv/bin/python3
+          - "{{ playbook_dir }}/../release/identity_network_install.py"
+          - --source-id
+          - "{{ local_identities[inventory_hostname].source }}"
+          - --agent-id
+          - "{{ local_identities[inventory_hostname].agent }}"
+          - --binary
+          - /home/lenovo/code/rcd_identity_20261110/releases/build-identity-20261110-2/binary
+          - --sha256
+          - "{{ rcd_local_network.sha256 }}"
+          - --commands-paused
+        expand_argument_vars: false
+      when: inventory_hostname == 'rcd46'
+    - name: Create private staging directory on 58
+      become: true
+      ansible.builtin.file:
+        path: /var/tmp/rcd-identity-20261110
+        state: directory
+        mode: '0700'
+      when: inventory_hostname == 'rcd58'
+    - name: Stage controlled helpers on 58
+      become: true
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../release/{{ item }}"
+        dest: "/var/tmp/rcd-identity-20261110/{{ item }}"
+        mode: '0600'
+        directory_mode: '0700'
+      loop: [identity_network_install.py, local_network_install.py, deployment.py, release.py, application_profile.py, release_probe.py]
+      when: inventory_hostname == 'rcd58'
+    - name: Install 58 manager local bindings without restarting its lower
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, /var/tmp/rcd-identity-20261110/identity_network_install.py, --source-id, rcd-58, --agent-id, rcd92-58, --commands-paused, --resume-preparation]
+        expand_argument_vars: false
+      when: inventory_hostname == 'rcd58'

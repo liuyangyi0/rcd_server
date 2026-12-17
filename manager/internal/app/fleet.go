@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"rcd_manager/internal/api"
 	"rcd_manager/internal/domain"
+	"rcd_manager/internal/localnet"
 	"rcd_manager/internal/opc"
 	"sort"
 	"strconv"
@@ -24,11 +25,12 @@ import (
 // Installed separately from business configuration. The token is a native
 // Semaphore read-only account token and is never exposed through manager APIs.
 type fleetConfig struct {
-	SchemaVersion int               `json:"schema_version"`
-	PlatformURL   string            `json:"platform_url"`
-	ProjectID     int               `json:"project_id"`
-	TokenFile     string            `json:"token_file"`
-	SourceDevices map[string]string `json:"source_devices"`
+	LocalPlatformURL string            `json:"-"`
+	SchemaVersion    int               `json:"schema_version"`
+	PlatformURL      string            `json:"platform_url"`
+	ProjectID        int               `json:"project_id"`
+	TokenFile        string            `json:"token_file"`
+	SourceDevices    map[string]string `json:"source_devices"`
 }
 
 func (c fleetConfig) key() string {
@@ -89,7 +91,7 @@ func readSmallFile(path string, limit int64) ([]byte, error) {
 	}
 	return raw, e
 }
-func fetchFleet(ctx context.Context, c fleetConfig) (domain.FleetSnapshot, error) {
+func fetchFleet(ctx context.Context, c fleetConfig, localHosts ...string) (domain.FleetSnapshot, error) {
 	var result domain.FleetSnapshot
 	token, e := readSmallFile(c.TokenFile, 8192)
 	if e != nil {
@@ -99,11 +101,18 @@ func fetchFleet(ctx context.Context, c fleetConfig) (domain.FleetSnapshot, error
 	if key == "" || strings.ContainsAny(key, "\r\n") {
 		return result, fmt.Errorf("平台只读凭据无效")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
+	var host string
+	if len(localHosts) != 0 {
+		host = localHosts[0]
+	}
+	transport := localnet.Transport(host)
 	client := http.Client{Timeout: 8 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
-	req, e := http.NewRequestWithContext(ctx, "GET", c.key(), nil)
+	endpoint := c.key()
+	if c.LocalPlatformURL != "" {
+		endpoint = strings.TrimRight(c.LocalPlatformURL, "/") + "/api/project/" + strconv.Itoa(c.ProjectID) + "/rcd/fleet"
+	}
+	req, e := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if e != nil {
 		return result, e
 	}
@@ -175,7 +184,8 @@ func (r *Runtime) syncFleet(ctx context.Context) {
 	if loadErr == nil {
 		status.LastSyncAt = at
 	}
-	fresh, fetchErr := fetchFleet(ctx, cfg)
+	cfg.LocalPlatformURL = r.options.LocalBindings.PlatformURL
+	fresh, fetchErr := fetchFleet(ctx, cfg, r.options.LocalHostIP)
 	if fetchErr == nil {
 		at, err = r.repo.SaveFleetSnapshot(ctx, cfg.key(), fresh)
 		if err == nil {
@@ -281,35 +291,45 @@ func (r *Runtime) applyFleet(ctx context.Context, platform, sourceID string, mac
 	}
 	candidateBinding := binding
 	candidateBinding.AgentURL, candidateBinding.InstanceID = machine.AgentURL, machine.AgentInstanceID
+	// Once identities and transports are bound, an offline display-name edit
+	// needs no network probe. The transaction below still checks pending/CAS.
+	nameOnly := false
+	if cacheErr == nil && cached.Machine != nil {
+		previous := *cached.Machine
+		previous.Name = machine.Name
+		nameOnly = machine.SameBinding(previous) && current.Endpoint == machine.OPCEndpoint && binding.AgentURL == machine.AgentURL && binding.InstanceID == machine.AgentInstanceID
+	}
 	readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	snapshot, err := r.options.ProcessAgentClient.Status(readCtx, candidateBinding)
-	if err != nil {
-		return fmt.Errorf("目标 Agent 不可达，保留原绑定")
-	}
-	if err = snapshot.Validate(machine.AgentInstanceID); err != nil {
-		return err
-	}
-	if !snapshot.LifecycleSupported || snapshot.GatewayInstanceID != machine.GatewayInstanceID {
-		return fmt.Errorf("Agent 能力或下级身份与台账不符")
-	}
-	if snapshot.PendingRequestID != "" || snapshot.MaintenanceDeploymentID != "" || (snapshot.Lifecycle != nil && snapshot.Lifecycle.State != "succeeded" && snapshot.Lifecycle.State != "failed") {
-		return fmt.Errorf("目标 Agent 正在维护或结果未知，暂不改变绑定")
-	}
-	// An address change requires proof from both transports. If the lower is
-	// intentionally stopped, keep the old address until it can be verified.
-	if current.Endpoint != machine.OPCEndpoint || cacheErr != nil {
-		if snapshot.State != "running" {
-			return fmt.Errorf("下级未运行，暂不能核对 OPC 地址身份；保留原绑定")
+	if !nameOnly {
+		snapshot, err := r.options.ProcessAgentClient.Status(readCtx, candidateBinding)
+		if err != nil {
+			return fmt.Errorf("目标 Agent 不可达，保留原绑定")
 		}
-		proposed := current
-		proposed.Endpoint = machine.OPCEndpoint
-		_, password, e := r.repo.SourceCredential(readCtx, sourceID)
-		if e != nil {
-			return e
+		if err = snapshot.Validate(machine.AgentInstanceID); err != nil {
+			return err
 		}
-		if e = opc.VerifyGatewayIdentity(readCtx, opc.LowerConfig{Source: proposed, Password: password, CertificateFile: r.options.CertificateFile, PrivateKeyFile: r.options.PrivateKeyFile}, machine.GatewayInstanceID); e != nil {
-			return fmt.Errorf("OPC 地址身份核对失败，未应用：%w", e)
+		if !snapshot.LifecycleSupported || snapshot.GatewayInstanceID != machine.GatewayInstanceID {
+			return fmt.Errorf("Agent 能力或下级身份与台账不符")
+		}
+		if snapshot.PendingRequestID != "" || snapshot.MaintenanceDeploymentID != "" || (snapshot.Lifecycle != nil && snapshot.Lifecycle.State != "succeeded" && snapshot.Lifecycle.State != "failed") {
+			return fmt.Errorf("目标 Agent 正在维护或结果未知，暂不改变绑定")
+		}
+		// An address change requires proof from both transports. If the lower is
+		// intentionally stopped, keep the old address until it can be verified.
+		if current.Endpoint != machine.OPCEndpoint || cacheErr != nil {
+			if snapshot.State != "running" {
+				return fmt.Errorf("下级未运行，暂不能核对 OPC 地址身份；保留原绑定")
+			}
+			proposed := current
+			proposed.Endpoint = machine.OPCEndpoint
+			_, password, e := r.repo.SourceCredential(readCtx, sourceID)
+			if e != nil {
+				return e
+			}
+			if e = opc.VerifyGatewayIdentity(readCtx, opc.LowerConfig{Source: proposed, LocalEndpoint: r.options.LocalBindings.Sources[sourceID], LocalHostIP: r.options.LocalHostIP, Password: password, CertificateFile: r.options.CertificateFile, PrivateKeyFile: r.options.PrivateKeyFile}, machine.GatewayInstanceID); e != nil {
+				return fmt.Errorf("OPC 地址身份核对失败，未应用：%w", e)
+			}
 		}
 	}
 	r.configMu.Lock()

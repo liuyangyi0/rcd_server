@@ -23,12 +23,12 @@ class SnapshotTests(unittest.TestCase):
         def request(path,*args,**kwargs):
             if path.endswith('/rcd/host-setups'):return {'items':[{'state':'unknown'}]}
             return original(path,*args,**kwargs)
-        with patch.object(api,'request',side_effect=request),patch.object(refresh_snapshot.os,'geteuid',return_value=0),patch.object(refresh_snapshot.subprocess,'check_output',return_value='192.168.10.46'):
+        with patch.object(api,'request',side_effect=request),patch.object(refresh_snapshot.os,'geteuid',return_value=0),patch.object(refresh_snapshot,'require_platform_node'):
             with self.assertRaisesRegex(RuntimeError,'active host setup'):
                 refresh_snapshot.publish(Path('/unused/source'),1,2,api)
     def test_unresolved_operation_on_second_page_blocks_update(self):
         api=API('unknown')
-        with patch.object(refresh_snapshot.os,'geteuid',return_value=0),patch.object(refresh_snapshot.subprocess,'check_output',return_value='192.168.10.46'):
+        with patch.object(refresh_snapshot.os,'geteuid',return_value=0),patch.object(refresh_snapshot,'require_platform_node'):
             with self.assertRaisesRegex(RuntimeError,'active publication'):
                 refresh_snapshot.publish(Path('/unused/source'),1,2,api)
         self.assertEqual(len(api.calls),2)
@@ -44,7 +44,7 @@ class SnapshotTests(unittest.TestCase):
             root=Path(tmp);source=root/'source';destination=root/'snapshots';destination.mkdir()
             for folder in ['release','ansible']:
                 p=source/'tools'/folder;p.mkdir(parents=True);(p/'example.py').write_text('public tool source')
-            with patch.object(refresh_snapshot.os,'geteuid',return_value=0),patch.object(refresh_snapshot.subprocess,'check_output',return_value='192.168.10.46'),patch.object(refresh_snapshot,'Path',return_value=destination):
+            with patch.object(refresh_snapshot.os,'geteuid',return_value=0),patch.object(refresh_snapshot,'require_platform_node'),patch.object(refresh_snapshot,'Path',return_value=destination):
                 refresh_snapshot.publish(source,1,2,api)
             self.assertEqual(len(list(destination.glob('tools-*/manifest.json'))),1)
             self.assertEqual(api.calls[-1][2],'PUT')

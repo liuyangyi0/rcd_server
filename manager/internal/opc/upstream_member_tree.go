@@ -170,8 +170,8 @@ func (s *UpstreamServer) addGroupMemberLocked(groupID string, parent awu.NodeID,
 		{name: "CoverageKnown", dataType: awu.DataTypeIDBoolean, valueRank: awu.ValueRankScalar, read: memberCoverageValue(coverageSnapshot, func(snapshot *memberCoverageSnapshot) any { return snapshot.coverageKnown })},
 		{name: "CoverageFingerprint", dataType: awu.DataTypeIDString, valueRank: awu.ValueRankScalar, read: memberCoverageValue(coverageSnapshot, func(snapshot *memberCoverageSnapshot) any { return snapshot.fingerprint })},
 		{name: "CoverageRevision", dataType: awu.DataTypeIDUInt64, valueRank: awu.ValueRankScalar, read: memberCoverageValue(coverageSnapshot, func(snapshot *memberCoverageSnapshot) any { return snapshot.revision })},
-		{name: "ProvidedPointNodeIds", dataType: awu.DataTypeIDString, valueRank: awu.ValueRankOneDimension, minimumSamplingInterval: 1000, read: memberCoverageValue(coverageSnapshot, func(snapshot *memberCoverageSnapshot) any { return snapshot.providedIDs })},
-		{name: "MissingPointNodeIds", dataType: awu.DataTypeIDString, valueRank: awu.ValueRankOneDimension, minimumSamplingInterval: 1000, read: memberCoverageValue(coverageSnapshot, func(snapshot *memberCoverageSnapshot) any { return snapshot.missingIDs })},
+		{name: "ProvidedPointNodeIds", dataType: awu.DataTypeIDString, valueRank: awu.ValueRankOneDimension, minimumSamplingInterval: 1000, read: memberCoverageValue(coverageSnapshot, func(snapshot *memberCoverageSnapshot) any { return publishedPointIdentifiers(snapshot.providedIDs) })},
+		{name: "MissingPointNodeIds", dataType: awu.DataTypeIDString, valueRank: awu.ValueRankOneDimension, minimumSamplingInterval: 1000, read: memberCoverageValue(coverageSnapshot, func(snapshot *memberCoverageSnapshot) any { return publishedPointIdentifiers(snapshot.missingIDs) })},
 	}
 	for _, definition := range static {
 		if err := s.addMemberVariableLocked(tracker, sourceID, sourcePath+"/"+definition.name, definition); err != nil {

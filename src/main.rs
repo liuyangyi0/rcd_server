@@ -208,6 +208,7 @@ async fn run_server() -> tokio::io::Result<()> {
         &serial_configs,
         cancel.clone(),
     )?;
+    operations.set_command_interval_ms(software_config.settings.command_interval_ms)?;
     operations.set_calculation_status(calculation_status);
     if cancel.is_cancelled() {
         return Ok(());

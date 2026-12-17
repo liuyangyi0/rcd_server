@@ -59,3 +59,50 @@ func TestLowerLogIngestRejectsUnknownSource(t *testing.T) {
 		t.Fatalf("error=%v, want not found", err)
 	}
 }
+
+func TestLowerLogIngestSmallerReplayDoesNotRewindCursor(t *testing.T) {
+	runtime := seededRuntime(t)
+	files, err := lowerlogs.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var notified []uint64
+	runtime.lowerLogs = lowerlogs.NewService(runtime.repo, files, func(_ string, n uint64) {
+		notified = append(notified, n)
+	})
+	post := func(first, last uint64) api.LowerLogAck {
+		t.Helper()
+		batch := api.LowerLogBatch{SourceID: "source-a", BootID: "boot", FirstSequence: first}
+		for seq := first; seq <= last; seq++ {
+			batch.Events = append(batch.Events, api.LowerLogEvent{
+				SourceID: batch.SourceID, BootID: batch.BootID, Sequence: seq,
+				Timestamp: time.Now().UTC(), Level: "INFO", Message: "retry",
+			})
+		}
+		ack, err := runtime.IngestLowerLogs(ctx, batch)
+		if err != nil || ack.AcceptedThrough != last || ack.SourceID != batch.SourceID || ack.BootID != batch.BootID {
+			t.Fatalf("post %d..%d ack=%#v err=%v", first, last, ack, err)
+		}
+		return ack
+	}
+
+	initial := post(1, 100)
+	for seq := uint64(1); seq <= 80; seq += 20 {
+		if ack := post(seq, seq+19); !ack.ReceivedAt.Equal(initial.ReceivedAt) {
+			t.Fatalf("duplicate refreshed received time: %#v", ack)
+		}
+	}
+	cursor, err := runtime.repo.GetLowerLogCursor(ctx, "source-a", "boot")
+	if err != nil || cursor.AcceptedThrough != 100 || !cursor.UpdatedAt.Equal(initial.ReceivedAt) {
+		t.Fatalf("cursor changed on replay: %#v err=%v", cursor, err)
+	}
+	post(81, 101)
+	if len(notified) != 2 || notified[0] != 100 || notified[1] != 101 {
+		t.Fatalf("unexpected notifications: %v", notified)
+	}
+	page, err := runtime.ListLowerLogs(ctx, api.LowerLogRequest{SourceID: "source-a", Limit: 101})
+	if err != nil || page.Total != 101 {
+		t.Fatalf("total=%d err=%v", page.Total, err)
+	}
+}

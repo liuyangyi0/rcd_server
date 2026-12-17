@@ -1090,6 +1090,22 @@ impl SerialManager {
 
     // ---- 数据发送 ----
 
+    /// Isolate a new control transaction from bytes already buffered by an
+    /// earlier exchange. Run once before its first send, never before retries.
+    /// The unnumbered wire ACK can still arrive late after this boundary.
+    pub(super) fn prepare_control_transaction(&mut self, device_id: u32) -> bool {
+        self.rx_pending.clear();
+        let result = self
+            .port
+            .as_ref()
+            .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "serial port is not open"))
+            .and_then(|port| port.clear(ClearBuffer::Input).map_err(io::Error::from));
+        match result {
+            Ok(()) => true,
+            Err(error) => self.handle_send_transport_error(device_id, "clear_control_input", error),
+        }
+    }
+
     /// 向设备发送命令帧。
     pub(crate) fn send_command(&mut self, command: SendData) -> bool {
         if command.command.is_empty() {
@@ -2745,6 +2761,9 @@ mod tests {
         flush_attempts: usize,
         drops: usize,
         cancel_after_write: Option<tokio_util::sync::CancellationToken>,
+        buffered_input: VecDeque<u8>,
+        write_responses: VecDeque<Vec<u8>>,
+        input_clear_fails: bool,
     }
 
     struct ScriptedSerialPort {
@@ -2765,6 +2784,16 @@ mod tests {
 
     impl Read for ScriptedSerialPort {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            {
+                let mut observations = self.observations.lock().unwrap();
+                if !observations.buffered_input.is_empty() {
+                    let count = buffer.len().min(observations.buffered_input.len());
+                    for byte in &mut buffer[..count] {
+                        *byte = observations.buffered_input.pop_front().unwrap();
+                    }
+                    return Ok(count);
+                }
+            }
             match self.reads.pop_front().unwrap_or(ReadStep::Timeout) {
                 ReadStep::Data(mut data) => {
                     let count = data.len().min(buffer.len());
@@ -2816,6 +2845,11 @@ mod tests {
                 cancel.cancel();
             }
             if succeeds {
+                // These bytes become readable only after the corresponding
+                // write; clear(Input) must discard only preexisting input.
+                if let Some(response) = observations.write_responses.pop_front() {
+                    observations.buffered_input.extend(response);
+                }
                 Ok(buffer.len())
             } else {
                 Err(std::io::Error::new(
@@ -2910,7 +2944,7 @@ mod tests {
         }
 
         fn bytes_to_read(&self) -> serialport::Result<u32> {
-            Ok(0)
+            Ok(self.observations.lock().unwrap().buffered_input.len() as u32)
         }
 
         fn bytes_to_write(&self) -> serialport::Result<u32> {
@@ -2919,7 +2953,15 @@ mod tests {
 
         fn clear(&self, buffer_to_clear: ClearBuffer) -> serialport::Result<()> {
             if matches!(buffer_to_clear, ClearBuffer::Input | ClearBuffer::All) {
-                self.observations.lock().unwrap().input_clears += 1;
+                let mut observations = self.observations.lock().unwrap();
+                observations.input_clears += 1;
+                if observations.input_clear_fails {
+                    return Err(serialport::Error::new(
+                        serialport::ErrorKind::Io(ErrorKind::BrokenPipe),
+                        "scripted input clear failure",
+                    ));
+                }
+                observations.buffered_input.clear();
             }
             Ok(())
         }
@@ -4451,6 +4493,172 @@ mod tests {
     }
 
     #[test]
+    fn command_chain_clears_preexisting_ack_but_keeps_post_write_responses() {
+        for successful_attempt in 0..=3 {
+            let mut manager = test_manager_with_devices(1);
+            let _root = attach_command_chain_operations(&mut manager);
+            let tracker = manager.operations.as_ref().unwrap().command_tracker();
+            tracker
+                .begin(
+                    "chain",
+                    "isolated-input",
+                    &manager.port_config.port_number,
+                    75,
+                    "1108",
+                )
+                .unwrap();
+            let observations = install_scripted_port(&mut manager, vec![], vec![]);
+            manager.rx_pending = vec![0, 0x50, 0x50];
+            {
+                let mut state = observations.lock().unwrap();
+                // An old ACK is already readable before this command. Each
+                // scripted new response is injected only by its own write.
+                state.buffered_input.extend([0, 0x50, 0x50]);
+                state.write_responses = (1..=3)
+                    .map(|attempt| {
+                        if attempt == successful_attempt {
+                            vec![0, 0x50, 0x50]
+                        } else {
+                            vec![]
+                        }
+                    })
+                    .collect();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert_eq!(
+                super::super::command_transaction::execute_queued_command(
+                    &mut manager,
+                    QueuedCommand {
+                        data: status_query(),
+                        report_ack: true,
+                        ack_id: Some(75),
+                        expires_at: None,
+                        _permit: None,
+                    },
+                    &tx,
+                    3,
+                ),
+                successful_attempt != 0
+            );
+            let expected_attempts = if successful_attempt == 0 {
+                3
+            } else {
+                successful_attempt
+            };
+            let state = observations.lock().unwrap();
+            assert_eq!(state.write_attempts, expected_attempts);
+            assert_eq!(
+                state.input_clears, 1,
+                "a retry cleared the transaction input"
+            );
+            assert!(state.buffered_input.is_empty());
+            assert!(manager.rx_pending.is_empty());
+            let value = tracker.get("chain", "isolated-input").unwrap().unwrap();
+            assert_eq!(value.attempt_count as usize, expected_attempts);
+            assert_eq!(value.sent_count as usize, expected_attempts);
+            let updates: Vec<_> = rx.try_iter().collect();
+            if successful_attempt == 0 {
+                assert_eq!(value.phase, "Failed");
+                assert_eq!(value.error, "ack_timeout");
+                assert!(updates
+                    .iter()
+                    .all(|v| v.status != crate::model::CommandAckStatus::Received));
+            } else {
+                assert_eq!(value.phase, "AckReceived");
+                assert_eq!(
+                    updates.last().unwrap().status,
+                    crate::model::CommandAckStatus::Received
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_chain_input_clear_failure_never_sends_with_or_without_ack() {
+        for report_ack in [false, true] {
+            let mut manager = test_manager_with_devices(1);
+            let _root = attach_command_chain_operations(&mut manager);
+            let tracker = manager.operations.as_ref().unwrap().command_tracker();
+            tracker
+                .begin(
+                    "chain",
+                    "clear-failed",
+                    &manager.port_config.port_number,
+                    76,
+                    "1108",
+                )
+                .unwrap();
+            let observations = install_scripted_port(&mut manager, vec![], vec![]);
+            manager.rx_pending = vec![0, 0x50, 0x50];
+            {
+                let mut state = observations.lock().unwrap();
+                state.buffered_input.extend([0, 0x50, 0x50]);
+                state.input_clear_fails = true;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(!super::super::command_transaction::execute_queued_command(
+                &mut manager,
+                QueuedCommand {
+                    data: status_query(),
+                    report_ack,
+                    ack_id: Some(76),
+                    expires_at: None,
+                    _permit: None,
+                },
+                &tx,
+                3,
+            ));
+            let state = observations.lock().unwrap();
+            assert_eq!(state.input_clears, 1);
+            assert_eq!(state.write_attempts, 0);
+            assert_eq!(state.drops, 1);
+            assert!(manager.port.is_none());
+            assert!(manager.rx_pending.is_empty());
+            let value = tracker.get("chain", "clear-failed").unwrap().unwrap();
+            assert_eq!(value.phase, "Failed");
+            assert_eq!(value.error, "command_input_clear_failed");
+            assert_eq!(value.attempt_count, 0);
+            assert_eq!(value.sent_count, 0);
+            let updates: Vec<_> = rx.try_iter().collect();
+            assert_eq!(updates.len(), usize::from(report_ack));
+            assert!(updates
+                .iter()
+                .all(|v| v.status == crate::model::CommandAckStatus::Failed));
+        }
+    }
+
+    #[test]
+    fn command_chain_unconfirmed_control_clears_preexisting_input_once() {
+        let mut manager = test_manager_with_devices(1);
+        let observations = install_scripted_port(&mut manager, vec![], vec![]);
+        observations
+            .lock()
+            .unwrap()
+            .buffered_input
+            .extend([0, 0x50, 0x50]);
+        manager.rx_pending = vec![0, 0x50, 0x50];
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(super::super::command_transaction::execute_queued_command(
+            &mut manager,
+            QueuedCommand {
+                data: status_query(),
+                report_ack: false,
+                ack_id: None,
+                expires_at: None,
+                _permit: None,
+            },
+            &tx,
+            3,
+        ));
+        let state = observations.lock().unwrap();
+        assert_eq!(state.input_clears, 1);
+        assert_eq!(state.write_attempts, 1);
+        assert!(state.buffered_input.is_empty());
+        assert!(manager.rx_pending.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn command_chain_failure_notification_preserves_precise_terminal_evidence() {
         let mut manager = test_manager_with_devices(1);
         let _root = attach_command_chain_operations(&mut manager);
@@ -4660,6 +4868,73 @@ mod tests {
             manager.refresh_operations_state();
             assert!(operations.admit_command(&port).is_ok(), "{outcome}");
         }
+    }
+
+    #[test]
+    fn command_interval_worker_accepts_only_if_cooldown_fits_total_lifetime() {
+        let mut manager = test_manager_with_devices(1);
+        let _root = attach_command_chain_operations(&mut manager);
+        let ops = manager.operations.as_ref().unwrap().clone();
+        let port = manager.port_config.port_number.clone();
+        let observations = install_scripted_port(
+            &mut manager,
+            vec![ReadStep::Data(vec![0, 0x50, 0x50])],
+            vec![],
+        );
+        manager.refresh_operations_state();
+        let interval = Duration::from_secs(60);
+        manager.command_pacing = super::super::command_pacing::CommandPacing::new(interval);
+        let now = Instant::now();
+        manager.command_pacing.completed(now);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ack_tx, _ack_rx) = std::sync::mpsc::channel();
+        let state = crate::model::SystemState::new();
+        let tracker = ops.command_tracker();
+        for (id, budget) in [(81, Duration::from_secs(25)), (82, interval)] {
+            let name = format!("paced-{id}");
+            tracker.begin("chain", &name, &port, id, "1108").unwrap();
+            tracker.update(&port, Some(id), |v| v.accepted = true);
+            tx.send(crate::model::Command {
+                com: port.clone(),
+                command: crate::model::CommandType::SendDataWithAck(status_query()),
+                ack_id: Some(id),
+                expires_at: Some(crate::model::command::CommandDeadline {
+                    received_at: now,
+                    execution_end: now + Duration::from_secs(5),
+                    max_pacing: budget,
+                }),
+                control_receipt: None,
+                permit: Some(ops.admit_command(&port).unwrap()),
+            })
+            .unwrap();
+            super::super::worker::process_test_commands(&mut manager, &rx, &state, &ack_tx);
+            assert_eq!(observations.lock().unwrap().write_attempts, 0);
+            if id == 81 {
+                assert!(manager.command_queue.lock().unwrap().is_empty());
+                let expired = tracker.get("chain", &name).unwrap().unwrap();
+                assert_eq!(expired.phase, "Expired");
+                assert_eq!(expired.error, "deadline_expired_before_send");
+                assert_eq!(expired.attempt_count, 0);
+                assert_eq!(expired.sent_count, 0);
+            }
+        }
+        assert_eq!(
+            manager
+                .command_queue
+                .lock()
+                .unwrap()
+                .front()
+                .unwrap()
+                .expires_at,
+            Some(now + Duration::from_secs(65))
+        );
+        manager.command_pacing.completed(Instant::now() - interval);
+        super::super::worker::test_primary_cycle_is_idle(&mut manager, &ack_tx);
+        assert_eq!(observations.lock().unwrap().write_attempts, 1);
+        assert_eq!(
+            tracker.get("chain", "paced-82").unwrap().unwrap().phase,
+            "AckReceived"
+        );
     }
 
     #[test]

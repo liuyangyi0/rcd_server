@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func TestCommunicateConfigurationSetInterop(t *testing.T) {
 	}
 	original := strings.ReplaceAll(readExample("unit1-receiver.toml"), "unit1-receiver.csv", "points.csv")
 	original = strings.Replace(original, "port = 14842", fmt.Sprintf("port = %d", port), 1)
-	if strings.Contains(original, "enabled = true") {
+	if regexp.MustCompile(`(?m)^\s*(?:enabled|transmit_enabled)\s*=\s*true\b`).MatchString(original) {
 		t.Fatal("unsafe fixture")
 	}
 	for name, value := range map[string]string{"config.toml": original, "points.csv": readExample("unit1-receiver.csv")} {
@@ -142,6 +143,29 @@ func TestCommunicateConfigurationSetInterop(t *testing.T) {
 		return value
 	}
 	call(domain.OperationRequest{Action: "list_configs"}, false)
+	// The production manager decoder must accept TX diagnostics even when
+	// individual writes are unavailable. The entire fixture stays disabled.
+	status := call(domain.OperationRequest{Action: "communication_status"}, false)
+	ports := status["ports"].([]any)
+	if len(ports) != 1 {
+		t.Fatalf("unexpected ports: %v", ports)
+	}
+	tx := ports[0].(map[string]any)["transmit"].(map[string]any)
+	if tx["single_write_allowed"] != false || tx["send_ready"] != false || tx["last_complete_filled_inputs"] != nil {
+		t.Fatalf("disabled diagnostics advertised writes or invented a previous frame: %v", tx)
+	}
+	for _, direction := range []string{"rx", "tx"} {
+		page := call(domain.OperationRequest{Action: "communication_points", PortID: "sync", Direction: direction, Limit: 25}, false)
+		points := page["items"].([]any)
+		if len(points) == 0 {
+			t.Fatalf("no %s points", direction)
+		}
+		for _, item := range points {
+			if item.(map[string]any)["writable"] != false {
+				t.Fatalf("disabled %s point reported writable", direction)
+			}
+		}
+	}
 	const name = "configuration-set.toml"
 	initial := call(domain.OperationRequest{Action: "read_config", Name: name}, false)
 	next := strings.ReplaceAll(readExample("unit9-receiver.toml"), "unit9-receiver.csv", "points.csv")

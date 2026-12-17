@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/semaphoreui/semaphore/db"
 	"github.com/semaphoreui/semaphore/pkg/task_logger"
@@ -19,6 +20,32 @@ import (
 // This is a submission guard on the native queue, not another execution queue.
 // Scheduled, manual and advanced-template submissions all pass through it.
 var rcdInspectionSubmission sync.Mutex
+
+// Never infer abandonment from elapsed time alone. This fence applies only
+// to the single-process native memory queue and its fixed read-only template.
+var inspectionProcessStart = time.Now().UTC().Truncate(time.Second)
+
+func (p *TaskPool) retireOrphanInspection(repo *rcd.Repository, project, template int, t db.Task) (bool, error) {
+	if _, ok := p.state.(*MemoryTaskStateStore); !ok || util.HAEnabled() || util.Config.UseRemoteRunner ||
+		t.ID <= 0 || t.ProjectID != project || t.TemplateID != template || t.Status != task_logger.TaskWaitingStatus ||
+		t.RunnerID != nil || t.Start != nil || t.End != nil || t.Created.IsZero() || !t.Created.Before(inspectionProcessStart) {
+		return false, nil
+	}
+	if owner, err := p.GetTask(t.ID); err != nil || owner != nil {
+		return false, err
+	}
+	// Preserve the old row and refuse to supersede a concurrent claim/stop.
+	result, err := repo.DB.ExecContext(context.Background(), repo.Bind("UPDATE task SET status=?, `end`=? WHERE id=? AND project_id=? AND template_id=? AND status=? AND start IS NULL AND `end` IS NULL AND runner_id IS NULL"),
+		task_logger.TaskStoppedStatus, time.Now().UTC(), t.ID, project, template, task_logger.TaskWaitingStatus)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if n == 1 && err == nil {
+		log.Printf("RCD inspection %d stopped: unclaimed before platform restart", t.ID)
+	}
+	return n == 1, err
+}
 
 func rcdRepository(store db.Store) *rcd.Repository {
 	if os.Getenv("SEMAPHORE_RCD_PACKAGES_PATH") == "" {
@@ -87,10 +114,16 @@ func (p *TaskPool) prepareRCDInspection(task *db.Task, project int) (unlock func
 		return
 	}
 	if len(latest) > 0 && !latest[0].Status.IsFinished() {
-		existing = &latest[0].Task
-		return
-	}
-	if len(latest) > 0 {
+		retired, retireErr := p.retireOrphanInspection(repo, project, task.TemplateID, latest[0].Task)
+		if retireErr != nil {
+			err = retireErr
+			return
+		}
+		if !retired {
+			existing = &latest[0].Task
+			return
+		}
+	} else if len(latest) > 0 {
 		CollectRCDInspection(p.store, latest[0].Task)
 	}
 	// Ignore browser-supplied execution overrides for a bound read-only template.

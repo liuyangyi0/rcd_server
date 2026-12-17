@@ -363,13 +363,19 @@ func laterTime(left, right time.Time) time.Time {
 }
 
 func worseStatus(left, right domain.StatusCode) domain.StatusCode {
+	// Good subcodes and information bits do not raise severity. Preserve the
+	// existing informative Good code when the other input is plain Good,
+	// without combining distinct UA subcodes into a fabricated status.
+	if left.IsGood() && right.IsGood() && left == domain.StatusGood {
+		return right
+	}
 	if statusPriority(right) > statusPriority(left) {
 		return right
 	}
 	return left
 }
 func statusPriority(status domain.StatusCode) int {
-	if status == domain.StatusGood {
+	if status.IsGood() {
 		return 0
 	}
 	if status.IsUncertain() {

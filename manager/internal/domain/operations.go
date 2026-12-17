@@ -22,6 +22,8 @@ const (
 // SourceID is intentionally absent: Runtime pins that physical target before I/O.
 type OperationRequest struct {
 	Action                  string          `json:"action"`
+	Direction               string          `json:"direction,omitempty"`
+	BeforeSequence          string          `json:"before_sequence,omitempty"`
 	PortID                  string          `json:"port_id,omitempty"`
 	DeviceID                string          `json:"device_id,omitempty"`
 	ModuleType              string          `json:"module_type,omitempty"`
@@ -50,6 +52,8 @@ func (r OperationRequest) Mutates() bool {
 
 func (r OperationRequest) Feature() string {
 	switch r.Action {
+	case "communication_status", "communication_points", "communication_frames":
+		return "communication_diagnostics"
 	case "status", "set_port_enabled", "set_device_read_enabled":
 		return "acquisition"
 	case "set_device_module_type", "query_device_version":
@@ -73,6 +77,32 @@ func (r OperationRequest) Validate() error {
 	invalid := func(field, message string) error { return &FieldError{Field: field, Message: message} }
 	if r.Feature() == "" {
 		return invalid("action", "unsupported lower operation")
+	}
+	if r.Feature() == "communication_diagnostics" {
+		if r.Action != "communication_status" && (strings.TrimSpace(r.PortID) == "" || len(r.PortID) > 1024 || strings.ContainsAny(r.PortID, "\x00\r\n")) {
+			return invalid("port_id", "select a physical communication port")
+		}
+		if r.Direction != "" && r.Direction != "rx" && r.Direction != "tx" {
+			return invalid("direction", "expected rx or tx")
+		}
+		maxLimit := int64(200)
+		if r.Action == "communication_frames" {
+			maxLimit = 50
+		}
+		if r.Limit < 0 || r.Limit > maxLimit || (r.Offset != nil && (*r.Offset < 0 || *r.Offset > 25000)) {
+			return invalid("pagination", "invalid communication page")
+		}
+		if len(r.Query) > 256 || len(r.Generation) > 128 || strings.ContainsAny(r.Generation, "\x00\r\n") {
+			return invalid("query", "invalid communication filter")
+		}
+		if r.BeforeSequence != "" {
+			v, err := strconv.ParseUint(r.BeforeSequence, 10, 64)
+			if err != nil || strconv.FormatUint(v, 10) != r.BeforeSequence {
+				return invalid("before_sequence", "expected canonical UInt64 string")
+			}
+		}
+	} else if r.Direction != "" || r.BeforeSequence != "" {
+		return invalid("direction", "only supported for communication diagnostics")
 	}
 	if r.Mutates() && !ValidOperationRevision(r.ExpectedRevision) {
 		return invalid("revision", "a lower revision is required")

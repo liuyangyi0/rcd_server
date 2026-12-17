@@ -26,6 +26,8 @@ func validateOperationResult(request domain.OperationRequest, result json.RawMes
 		return err
 	}
 	switch request.Action {
+	case "communication_status", "communication_points", "communication_frames":
+		return validateCommunicationResult(request, object)
 	case "status", "set_port_enabled", "set_device_read_enabled":
 		if err := validateAcquisitionResult(request, object); err != nil {
 			return err

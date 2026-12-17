@@ -20,17 +20,18 @@ func validateConfigForm(object operationResultObject) error {
 	keys, paths := map[string]bool{}, map[string]bool{}
 	for _, raw := range fields {
 		var field struct {
-			Path      []json.RawMessage `json:"path"`
-			Kind      string            `json:"kind"`
-			Value     json.RawMessage   `json:"value"`
-			Options   []json.RawMessage `json:"options"`
-			Label     string            `json:"label"`
-			Key       string            `json:"key"`
-			Hint      string            `json:"hint"`
-			Readonly  *bool             `json:"readonly"`
-			Inherited *bool             `json:"inherited"`
+			Path            []json.RawMessage `json:"path"`
+			Kind            string            `json:"kind"`
+			Value           json.RawMessage   `json:"value"`
+			Options         []json.RawMessage `json:"options"`
+			DisabledOptions []json.RawMessage `json:"disabled_options"`
+			Label           string            `json:"label"`
+			Key             string            `json:"key"`
+			Hint            string            `json:"hint"`
+			Readonly        *bool             `json:"readonly"`
+			Inherited       *bool             `json:"inherited"`
 		}
-		if json.Unmarshal(raw, &field) != nil || len(field.Path) == 0 || len(field.Path) > 32 || field.Label == "" || len(field.Label) > 2048 || field.Key == "" || len(field.Key) > 2048 || len(field.Hint) > 4096 || field.Options == nil || len(field.Options) > 100 || field.Readonly == nil || field.Inherited == nil {
+		if json.Unmarshal(raw, &field) != nil || len(field.Path) == 0 || len(field.Path) > 32 || field.Label == "" || len(field.Label) > 2048 || field.Key == "" || len(field.Key) > 2048 || len(field.Hint) > 4096 || field.Options == nil || len(field.Options) > 100 || len(field.DisabledOptions) > 100 || field.Readonly == nil || field.Inherited == nil {
 			return invalidOperationField("fields")
 		}
 		if keys[field.Key] {
@@ -59,6 +60,7 @@ func validateConfigForm(object operationResultObject) error {
 		}
 		paths[string(encoded)] = true
 		values := append([]json.RawMessage{field.Value}, field.Options...)
+		values = append(values, field.DisabledOptions...)
 		for _, value := range values {
 			if len(value) == 0 || strings.TrimSpace(string(value)) == "null" {
 				return invalidOperationField("fields.value")

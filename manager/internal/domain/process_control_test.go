@@ -1,10 +1,26 @@
 package domain
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestConfigurationGuardIncludesCommunicationFilesAndRejectsPaths(t *testing.T) {
+	for _, name := range []string{"config.toml", "points.csv", "configuration-set.toml", "rcd_01.csv"} {
+		raw, _ := json.Marshal(map[string]string{name: strings.Repeat("a", 64)})
+		if _, err := ParseConfigurationGuard(string(raw)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	for _, name := range []string{"../points.csv", "C:/points.csv", "/tmp/config.toml", "other.toml"} {
+		raw, _ := json.Marshal(map[string]string{name: strings.Repeat("a", 64)})
+		if _, err := ParseConfigurationGuard(string(raw)); err == nil {
+			t.Fatalf("accepted %s", name)
+		}
+	}
+}
 
 func TestProcessBindingValidatesFixedAgentIdentity(t *testing.T) {
 	for _, binding := range []ProcessBinding{

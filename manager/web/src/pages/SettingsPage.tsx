@@ -12,6 +12,11 @@ import { formatDateTime, shortClientName, shortSessionId } from '../lib/format';
 import { SoftwareVersions } from '../features/operations/SoftwareVersions';
 import { FleetStatus } from '../features/operations/FleetStatus';
 
+function formatLoss(count?: number) {
+  if (count == null) return '未提供';
+  return Number.isSafeInteger(count) ? `${count} 条` : `超过 ${Number.MAX_SAFE_INTEGER} 条`;
+}
+
 function formatBytes(value: number): string {
   if (value < 0) return '不可用';
   if (value === 0) return '0 B';
@@ -49,6 +54,8 @@ export default function SettingsPage() {
   const loading = overview.isLoading || sessions.isLoading || groups.isLoading || system.isLoading;
   const error = overview.error ?? sessions.error ?? groups.error ?? system.error;
   const info = system.data;
+  const metrics = info?.metrics;
+  const historyLost = (metrics?.droppedAudits ?? 0) > 0 || (metrics?.droppedStatusEvents ?? 0) > 0;
   const canImport = (groups.data?.length ?? 0) === 0;
   const webPort = window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
 
@@ -70,10 +77,18 @@ export default function SettingsPage() {
 
   return (
     <div className="page settings-page">
-      <PageHeader title="系统信息与维护" description="查看运行资源、证书有效期，设置审计操作者并执行备份或诊断。" actions={<button className="button button-secondary" type="button" onClick={() => void Promise.all([overview.refetch(), groups.refetch(), sessions.refetch(), system.refetch()])}><RefreshCw aria-hidden="true" size={16} />刷新</button>} />
+      <PageHeader title="系统信息与维护" description="查看运行资源、历史记录完整性和证书有效期，执行备份或诊断。" actions={<button className="button button-secondary" type="button" onClick={() => void Promise.all([overview.refetch(), groups.refetch(), sessions.refetch(), system.refetch()])}><RefreshCw aria-hidden="true" size={16} />刷新</button>} />
 
       {loading ? <LoadingState /> : error ? <ErrorState error={error} onRetry={() => void Promise.all([overview.refetch(), groups.refetch(), sessions.refetch(), system.refetch()])} /> : (
         <div className="settings-layout">
+          {historyLost && (
+            <div role="alert" className="settings-history-warning">
+              <InlineNotice tone="warning">
+                <strong>历史记录不完整</strong>
+                <p>本进程累计缺失管理审计 {formatLoss(metrics?.droppedAudits)}，来源事件 {formatLoss(metrics?.droppedStatusEvents)}。请核对存储状态和原操作记录，不能因缺少记录就重复提交操作。</p>
+              </InlineNotice>
+            </div>
+          )}
           <SoftwareVersions />
           <FleetStatus />
           <section className="settings-section">
@@ -99,6 +114,8 @@ export default function SettingsPage() {
               <div><dt>已分配内存</dt><dd>{info ? formatBytes(info.metrics.allocatedBytes) : '—'}</dd></div>
               <div><dt>刷新队列</dt><dd>{info?.metrics.refreshQueueDepth ?? '—'}</dd></div>
               <div><dt>待持久化（目录 / 命令 / 审计 / 状态 / 告警）</dt><dd>{info ? `${info.metrics.dirtyCatalogs} / ${info.metrics.dirtyCommands} / ${info.metrics.dirtyAudits} / ${info.metrics.dirtyStatusEvents} / ${info.metrics.dirtyStatusAlarms}` : '—'}</dd></div>
+              <div><dt>积压内存（管理审计 / 来源事件）</dt><dd>{metrics?.auditBacklogBytes == null ? '—' : formatBytes(metrics.auditBacklogBytes)} / {metrics?.statusEventBacklogBytes == null ? '—' : formatBytes(metrics.statusEventBacklogBytes)}</dd></div>
+              <div><dt>累计缺失（管理审计 / 来源事件）</dt><dd className={historyLost ? 'text-warning' : undefined}>{formatLoss(metrics?.droppedAudits)} / {formatLoss(metrics?.droppedStatusEvents)}</dd></div>
               <div><dt>SSE 客户端 / 丢弃事件</dt><dd>{info?.metrics.eventSubscribers ?? '—'} / {info?.metrics.droppedEventNotifications ?? '—'}</dd></div>
             </dl>
             <div className="settings-actions"><a className="button button-outline" href="/metrics" target="_blank" rel="noreferrer"><Activity size={16} />打开 Prometheus 指标</a></div>
@@ -152,7 +169,7 @@ export default function SettingsPage() {
 
           <section className="settings-section settings-wide">
             <h2>安全边界（保持当前配置）</h2>
-            <InlineNotice tone="warning"><p><strong>Web 管理接口需要登录。</strong> 当前 HTTP 不加密传输，OPC 选源与旧命令接口仍允许匿名控制，下级日志推送独立接入；仍须部署在受信任的隔离内网。</p></InlineNotice>
+            <InlineNotice tone="warning"><p><strong>Web 管理接口需要登录。</strong> 当前 HTTP 不加密传输，OPC 选源与旧命令接口仍允许匿名控制，下级日志推送独立接入。未启用发送方验证时，来源 ID 无法证明发送方身份。请限制接入网段。</p></InlineNotice>
             <div className="security-callout"><ShieldAlert aria-hidden="true" size={30} /><div><strong>部署前检查</strong><p>通过 Windows 防火墙或 VLAN 仅允许上级 OPC、运维终端和指定管理网段访问 4840/{webPort} 端口。</p></div></div>
             <dl className="settings-list compact-settings-list"><div><dt>None/None</dt><dd>Anonymous</dd></div><div><dt>Basic256Sha256</dt><dd>SignAndEncrypt · Anonymous / Username</dd></div><div><dt>跨域写入</dt><dd>拒绝；仅允许同源浏览器请求</dd></div></dl>
           </section>

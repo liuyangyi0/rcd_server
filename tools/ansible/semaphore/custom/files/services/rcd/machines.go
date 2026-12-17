@@ -25,6 +25,14 @@ type MachineBinding struct {
 
 var machineIdentifier = regexp.MustCompile(`^[A-Za-z0-9:_.-]{1,128}$`)
 
+// A label edit cannot change any transport or durable identity. It does not
+// need a live target: the repository still enforces revision and operation CAS.
+func (m MachineBinding) DisplayNameOnly(d Device) bool {
+	return d.AgentInstanceID != "" && d.GatewayInstanceID != "" && d.ManagerInstanceID != "" &&
+		m.OPCEndpoint == d.OPCEndpoint && m.AgentURL == d.AgentURL &&
+		m.AgentInstanceID == d.AgentInstanceID && m.GatewayInstanceID == d.GatewayInstanceID && m.ManagerInstanceID == d.ManagerInstanceID
+}
+
 func (m MachineBinding) Validate(address string) error {
 	if m.Name != "" && (strings.TrimSpace(m.Name) == "" || len(m.Name) > 128 || strings.ContainsAny(m.Name, "\n\r\x00")) {
 		return ErrInvalid

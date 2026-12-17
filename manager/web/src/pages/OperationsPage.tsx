@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, RefreshCw, Search, Volume2, VolumeX } from 'lucide-react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
 import { apiErrorMessage } from '../api/client';
 import { useCalculationStatus } from '../api/calculations';
 import { useAcknowledgeAlarm, useAlarms, useDeviceVersions, useManagementAudit, useOverview, useSilenceAlarm, useSourceEvents, useSources } from '../api/queries';
@@ -17,6 +17,26 @@ type Tab = 'alarms' | 'events' | 'audit';
 
 export default function OperationsPage() {
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const serializedParams = params.toString();
+  const filterUpdates = useRef({ locationKey: location.key, serialized: serializedParams, pending: [] as string[] });
+  // HashRouter can defer the render which acknowledges a navigation. A second
+  // filter event must merge the last requested URL, not the prior render's URL.
+  // Keep intermediate PUSH acknowledgements from discarding a later update;
+  // browser back/forward (POP) and external links always restore their own URL.
+  if (filterUpdates.current.locationKey !== location.key) {
+    const state = filterUpdates.current;
+    const acknowledged = state.pending.lastIndexOf(serializedParams);
+    state.locationKey = location.key;
+    if (navigationType === 'POP' || acknowledged < 0) {
+      state.pending = [];
+      state.serialized = serializedParams;
+    } else {
+      state.pending.splice(0, acknowledged + 1);
+      state.serialized = state.pending.at(-1) ?? serializedParams;
+    }
+  }
   const PAGE_SIZE = readPageSize(params, 50);
   const tab = (['alarms', 'events', 'audit'].includes(params.get('tab') ?? '') ? params.get('tab') : 'alarms') as Tab;
   const page = Math.max(1, Number(params.get('page') ?? 1) || 1);
@@ -41,7 +61,7 @@ export default function OperationsPage() {
   const versions = useDeviceVersions({ page: 1, pageSize: 1 });
   const bounds = useMemo(() => timeBounds(range, customFrom, customTo, relativeNow), [range, customFrom, customTo, relativeNow]);
   // Before 08:00 the "today from 08:00" window starts in the future; an empty list would read as "nothing happened".
-  const timeError = range === 'today8' && bounds.from && new Date(bounds.from).getTime() > relativeNow ? '今天 08:00 尚未到达，该时间范围暂无记录；请改选最近 1 小时或最近 24 小时。' : '';
+  const timeError = timeRangeError(range, bounds, relativeNow);
   const listParams = { page, pageSize: PAGE_SIZE, query, sourceId, status: state, ...bounds };
   const alarms = useAlarms(listParams, tab === 'alarms' && !timeError);
   const events = useSourceEvents(listParams, tab === 'events' && !timeError);
@@ -52,6 +72,7 @@ export default function OperationsPage() {
 
   const activeQuery = tab === 'alarms' ? alarms : tab === 'events' ? events : audit;
   const refresh = () => {
+    if (timeError) return;
     // Relative windows remain live: never pin an upper bound that filters out
     // events arriving after this page opened. Moving the lower bound changes
     // the query key; do not also refetch the obsolete key.
@@ -62,13 +83,22 @@ export default function OperationsPage() {
   const sourceNames = useMemo(() => new Map((sources.data ?? []).map((source) => [source.id, source.name || source.id])), [sources.data]);
   const groupedEvents = useMemo(() => groupSourceEvents(events.data?.items ?? []), [events.data?.items]);
   const groupedAudit = useMemo(() => groupAuditLifecycle(audit.data?.items ?? []), [audit.data?.items]);
+  const qualityItems = [
+    { to: '/points?quality=Bad', label: '采集点非 Good', ...qualityAttention(overview, overview.data?.badPoints, '当前变量质量') },
+    { to: '/calculations?quality=bad', label: '计算结果非 Good', ...qualityAttention(calculation, calculation.data?.badCount, '中央计算质量') },
+    { to: '/device-versions?status=failed', label: '设备版本异常', ...qualityAttention(versions, versions.data ? versions.data.summary.failed + versions.data.summary.mismatch : undefined, '失败或类型不一致') },
+  ];
 
   const update = (next: Record<string, string | number | undefined>) => {
-    const value = new URLSearchParams(params);
+    const value = new URLSearchParams(filterUpdates.current.serialized);
     for (const [key, item] of Object.entries(next)) {
       if (item === undefined || item === '' || (key === 'page' && item === 1)) value.delete(key);
       else value.set(key, String(item));
     }
+    const serialized = value.toString();
+    if (serialized === filterUpdates.current.serialized) return;
+    filterUpdates.current.serialized = serialized;
+    filterUpdates.current.pending.push(serialized);
     setParams(value);
   };
 
@@ -95,9 +125,7 @@ export default function OperationsPage() {
       {mutationError ? <div className="top-error">{apiErrorMessage(mutationError)}</div> : null}
 
       {tab === 'alarms' ? <section className="quality-attention-strip" aria-label="当前数据质量关注项">
-        <Link to="/points?quality=Bad"><span>采集点非 Good</span><strong>{overview.data?.badPoints ?? 0}</strong><small>当前变量质量</small></Link>
-        <Link to="/calculations?quality=bad"><span>计算结果非 Good</span><strong>{calculation.data?.badCount ?? 0}</strong><small>中央计算质量</small></Link>
-        <Link to="/device-versions?status=failed"><span>设备版本异常</span><strong>{(versions.data?.summary.failed ?? 0) + (versions.data?.summary.mismatch ?? 0)}</strong><small>失败或类型不一致</small></Link>
+        {qualityItems.map((item) => <Link key={item.to} to={item.to}><span>{item.label}</span><strong>{item.count}</strong><small>{item.description}</small></Link>)}
         <div><span>本页告警范围</span><strong>OPC 链路</strong><small>连接、会话、订阅和目录</small></div>
       </section> : null}
 
@@ -132,10 +160,27 @@ export default function OperationsPage() {
             <div className="table-scroll"><table className="data-table responsive-table management-audit-table"><thead><tr><th>时间</th><th>操作</th><th>操作者 / 目标</th><th>结果</th><th>摘要</th><th>技术明细</th></tr></thead><tbody>{groupedAudit.map((row) => { const entry = row.completed ?? row.requested ?? row.single; const outcome = auditOutcome(entry); return entry ? <tr key={row.key}><td data-label="时间">{formatDateTime(entry.occurredAt)}</td><td data-label="操作"><strong>{operationLabel(String(entry.details?.action ?? kindLabel(entry.kind)))}</strong><span className="sub-cell">{row.requested && row.completed ? '请求与完成已关联' : kindLabel(entry.kind)}</span></td><td data-label="操作者 / 目标">{entry.actor || '系统'}<span className="sub-cell">{entry.target}</span></td><td data-label="结果"><StatusBadge state={outcome === 'success' ? 'good' : outcome === 'pending' || outcome === 'warning' ? 'warning' : outcome === 'unknown' ? 'unknown' : 'bad'} label={stateLabel(outcome)} compact /></td><td data-label="摘要" className="message-cell">{auditSummary(entry)}</td><td data-label="技术明细"><details className="audit-details"><summary>查看 JSON</summary><pre>{JSON.stringify({ requested: row.requested?.details, completed: row.completed?.details, single: row.single?.details }, null, 2)}</pre></details></td></tr> : null; })}</tbody></table></div>
           </>
         )}
-        {!activeQuery.isError && activeQuery.data ? <Pagination onPageSizeChange={(size) => update({ size, page: 1 })} page={activeQuery.data.page ?? page} pageSize={PAGE_SIZE} total={activeQuery.data.total} onPageChange={(value) => update({ page: value })} /> : null}
+        {!timeError && !activeQuery.isError && activeQuery.data ? <Pagination onPageSizeChange={(size) => update({ size, page: 1 })} page={activeQuery.data.page ?? page} pageSize={PAGE_SIZE} total={activeQuery.data.total} onPageChange={(value) => update({ page: value })} /> : null}
       </section>
     </div>
   );
+}
+
+function qualityAttention(query: { isError: boolean; isPending: boolean }, count: number | undefined, description: string) {
+  if (query.isError) return { count: count ?? '未知', description: `${description} · ${count === undefined ? '读取失败' : '刷新失败，仅为上次快照'}` };
+  if (count === undefined) return { count: query.isPending ? '读取中' : '未知', description: `${description} · 尚无有效快照` };
+  return { count, description };
+}
+
+function timeRangeError(range: string, bounds: { from?: string; to?: string }, nowMs: number): string {
+  if (range === 'custom') {
+    const from = bounds.from ? Date.parse(bounds.from) : undefined;
+    const to = bounds.to ? Date.parse(bounds.to) : undefined;
+    if ((from !== undefined && !Number.isFinite(from)) || (to !== undefined && !Number.isFinite(to))) return '自定义时间无效，请重新选择开始和结束时间。';
+    if (from !== undefined && to !== undefined && from > to) return '开始时间不能晚于结束时间，请调整自定义时间范围。';
+  }
+  if (range === 'today8' && bounds.from && Date.parse(bounds.from) > nowMs) return '今天 08:00 尚未到达，该时间范围暂无记录；请改选最近 1 小时或最近 24 小时。';
+  return '';
 }
 
 function timeBounds(range: string, customFrom: string, customTo: string, nowMs: number): { from?: string; to?: string } {

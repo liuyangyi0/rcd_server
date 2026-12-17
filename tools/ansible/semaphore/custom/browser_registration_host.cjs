@@ -34,7 +34,7 @@ const path = require('node:path');
         release_notes: '隔离界面测试，不执行软件安装', binary_sha256: 'a'.repeat(64),
         compatibility: { adapter_min_version: '1.1.0', state_formats: {} } } };
     const existingDevice = { id: 'existing-30', revision: 11, name: '已有主机30', address: '192.168.10.30',
-      state: 'checked', last_success_at: now, release_template_id: 31, control_template_id: 32,
+      state: 'checked', last_success_at: now, release_template_id: 31, inventory_id: 5, control_template_id: 32,
       components: ['lower', 'manager', 'agent'].map((component) => ({ component, state: 'stopped' })).concat([
         { component: 'communicate', state: 'not_installed' }, { component: 'plant-viewer', state: 'not_installed' },
       ]) };
@@ -91,14 +91,15 @@ const path = require('node:path');
           assert.equal(body.kind, 'service_control'); assert.equal(body.component, 'plant-viewer');
           assert.equal(body.action, 'start'); assert.equal(body.commands_paused, true);
           assert.deepEqual(body.targets, [{ device_id: 'existing-30', revision: 12 }]);
-          serviceOperation = { id: 'fixture-generic-start', revision: 1, state: 'succeeded', request: body,
+          serviceOperation = { id: 'b'.repeat(64), user_id: Number(request.headers()['x-rcd-operator-id']),
+            revision: 1, state: 'succeeded', request: body,
             package: {}, targets: [{ name: '已有主机30', address: '192.168.10.30', device_id: 'existing-30', state: 'succeeded', stages: [] }],
             actor: 'isolated browser', created_at: now };
           data = serviceOperation;
         } else if (name === `${api}/operations` && method === 'GET') data = {
           items: serviceOperation ? [serviceOperation] : [], total: serviceOperation ? 1 : 0, total_pages: serviceOperation ? 1 : 0,
         };
-        else if (name === `${api}/operations/fixture-generic-start` && method === 'GET') data = serviceOperation;
+        else if (name === `${api}/operations/${serviceOperation?.id}` && method === 'GET') data = serviceOperation;
         else if (name.endsWith('/fixture-host-original/host-key') && method === 'POST') {
           assert.deepEqual(body.fingerprints, ['SHA256:fixtureKeyOne', 'SHA256:fixtureKeyTwo']);
           assert.equal(body.confirmed, true); assert.equal(body.revision, 2);
@@ -233,8 +234,8 @@ const path = require('node:path');
     await startDialog.getByText('已完成必要配置，并确认本次启停安全；平台不核实设备事务排空', { exact: true }).click();
     await page.screenshot({ path: path.join(output, 'registered-software-start-confirmation.png') });
     await startDialog.getByRole('button', { name: '确认启动', exact: true }).click();
-    await page.waitForURL(/\/operations\?operation=fixture-generic-start$/);
-    await page.getByText('操作编号：fixture-generic-start', { exact: true }).waitFor();
+    await page.waitForURL(/\/operations\?operation=b{64}$/);
+    await page.getByText(`操作编号：${serviceOperation.id}`, { exact: true }).waitFor();
     assert.equal(writes.filter((w) => w.name.endsWith('/first-installs')).length, 1);
     assert.equal(writes.filter((w) => w.name === `${api}/host-setups`).length, 2);
     checks.push('existing device installs one verified-absent component without creating another host; explicit generic start uses native operation contract');

@@ -148,6 +148,25 @@ pub(crate) fn set_termios(fd: RawFd, termios: &Termios) -> Result<()> {
 // The Result return will seem pointless on platforms that support all parity variants, but we need
 // it for the others.
 #[allow(clippy::unnecessary_wraps)]
+pub(crate) fn get_parity(termios: &Termios) -> Parity {
+    if termios.c_cflag & libc::PARENB == 0 {
+        return Parity::None;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if termios.c_cflag & libc::CMSPAR != 0 {
+        return if termios.c_cflag & libc::PARODD != 0 {
+            Parity::Mark
+        } else {
+            Parity::Space
+        };
+    }
+    if termios.c_cflag & libc::PARODD != 0 {
+        Parity::Odd
+    } else {
+        Parity::Even
+    }
+}
+
 pub(crate) fn set_parity(termios: &mut Termios, parity: Parity) -> Result<()> {
     match parity {
         Parity::None => {
@@ -222,6 +241,23 @@ mod tests {
         let mut value: Termios = unsafe { std::mem::zeroed() };
         value.c_iflag = libc::INPCK | libc::IGNPAR | libc::PARMRK;
         value
+    }
+
+    #[test]
+    fn parity_readback_distinguishes_stick_parity_and_respects_enable_bit() {
+        let mut value = termios_with_input_parity_processing();
+        for mode in [
+            Parity::Mark,
+            Parity::Space,
+            Parity::Odd,
+            Parity::Even,
+            Parity::None,
+        ] {
+            set_parity(&mut value, mode).unwrap();
+            assert_eq!(get_parity(&value), mode);
+        }
+        value.c_cflag = libc::CMSPAR | libc::PARODD;
+        assert_eq!(get_parity(&value), Parity::None);
     }
 
     #[test]

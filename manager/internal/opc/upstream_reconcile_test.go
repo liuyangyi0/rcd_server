@@ -2,8 +2,10 @@ package opc
 
 import (
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	awserver "github.com/awcullen/opcua/server"
 	awu "github.com/awcullen/opcua/ua"
@@ -11,6 +13,68 @@ import (
 	"rcd_manager/internal/domain"
 	"rcd_manager/internal/platform/pki"
 )
+
+func TestReconcileCatalogChangesCommunicationPermissionsWithoutReplacingNode(t *testing.T) {
+	pair, err := pki.Ensure(t.TempDir(), "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &fakeBackend{}
+	server, err := NewUpstreamServer(UpstreamConfig{EndpointURL: "opc.tcp://127.0.0.1:4840", CertificateFile: pair.CertificatePath, PrivateKeyFile: pair.PrivateKeyPath}, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	const name = "DATA.Buildings.91UBH.Fire"
+	reconcile := func(writable bool) {
+		t.Helper()
+		catalog := domain.CatalogUnion{Groups: map[string]map[string]domain.CatalogNode{"sync": {name: legacyVariable(name, domain.DataTypeUInt32, writable)}}}
+		if err := server.ReconcileCatalog(catalog, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile(false)
+	node := server.business[name].node.(*awserver.VariableNode)
+	handler := node.WriteValueHandler()
+	if handler == nil {
+		t.Fatal("read-only node needs a guarded handler for future role changes")
+	}
+	check := func(writable bool) {
+		t.Helper()
+		want := awu.AccessLevelsCurrentRead
+		if writable {
+			want |= awu.AccessLevelsCurrentWrite
+		}
+		if node.AccessLevel() != want || server.business[name].node != node {
+			t.Fatal("wrong permissions or replaced node")
+		}
+		_, status := handler(nil, awu.WriteValue{Value: awu.NewDataValue(uint32(1), awu.Good, time.Time{}, 0, time.Time{}, 0)})
+		if writable && status != awu.Good || !writable && status != awu.BadNotWritable {
+			t.Fatalf("write permission %v: %v", writable, status)
+		}
+	}
+	check(false)
+	reconcile(true)
+	check(true)
+	reconcile(false)
+	check(false)
+	if len(backend.records) != 1 {
+		t.Fatalf("read-only writes were dispatched: %d", len(backend.records))
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = node.AccessLevel()
+			_ = node.UserAccessLevel(nil)
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		reconcile(i%2 == 0)
+	}
+	wg.Wait()
+}
 
 func TestReconcileCatalogRemovesStaleManagementNodesOnly(t *testing.T) {
 	pair, err := pki.Ensure(t.TempDir(), "127.0.0.1")

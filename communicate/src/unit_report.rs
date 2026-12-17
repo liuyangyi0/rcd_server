@@ -51,6 +51,23 @@ impl Layout {
         bytes[..2].copy_from_slice(&self.block().to_le_bytes());
         bytes
     }
+    /// User-selected fallback for 1->9: the exact historical received payload.
+    /// Preserve opaque structures and unknown Fire bytes; this is not live data.
+    /// 9->1 retains Fire=normal and zero-filled opaque blocks.
+    pub fn default_transmit_payload(self) -> Vec<u8> {
+        if self == Self::Unit1To9 {
+            const RECEIVED_DEFAULT: &[u8; 1156] = include_bytes!("defaults/unit1-to9.bin");
+            return RECEIVED_DEFAULT.to_vec();
+        }
+        let mut bytes = self.empty_transmit_payload();
+        for field in self.transmit_fields() {
+            if matches!(field.kind, Kind::Fire) {
+                bytes[field.offset..field.offset + field.len]
+                    .copy_from_slice(&fire_bytes(1).expect("normal Fire state"));
+            }
+        }
+        bytes
+    }
     pub fn write_transmit_field(
         self,
         _port: &str,
@@ -164,8 +181,7 @@ impl Layout {
         }
         Ok(())
     }
-    /// Encode a complete caller-owned snapshot. No captured sample is used as
-    /// a live outgoing default, and no hardware command is inferred here.
+    /// Encode a complete caller-owned snapshot, rebuilding compression and CRC.
     pub fn encode(
         self,
         payload: &[u8],

@@ -16,12 +16,13 @@ trust_client_certificates = true
 id = "sync"
 device = "/dev/rcd-communicate-unassigned"
 enabled = false
-# 波特率和校验来自旧程序示例，现场使用前须核对。
-baud_rate = 115200
+# 按原机 RsRemote 配置；发送首字节自动使用 Mark，随后切回 Space。
+baud_rate = 28800
 data_bits = 8
-parity = "even"
-stop_bits = 2
+parity = "space"
+stop_bits = 1
 first_byte_timeout_ms = 500
+# 同步模式：软重同步周期；延迟残片最多保留 receive_timeout_ms。
 frame_timeout_ms = 1500
 write_timeout_ms = 1000
 late_frame_guard_ms = 100
@@ -31,17 +32,21 @@ max_frame_bytes = 4096
 max_payload_bytes = 4096
 
 [ports.synchronization]
-# 开启后仍须通过 SetTransmitSnapshot 提供本方新鲜、完整载荷。
+# 必须明确启用串口、接收任务和发送开关后才会发送。
 transmit_enabled = false
 transmit_protocol = "unit1-to9-v1"
+# 首字节 Mark 发送完成后，到 Space 包身之间的等待；范围5–500 ms。
+first_byte_gap_ms = 50
 send_interval_ms = 5000
+# true：值变化后在串口空闲的安全时机提前发送；同值刷新不额外发包。
+send_on_change = false
+# fill_normal：1→9按历史接收快照补齐（含故障/未知编码，并非全正常或实时数据）。
+# require_complete：任一输入尚未写入，停止整包发送。
+missing_input_policy = "fill_normal"
 # 两端错开；这不是查询超时，也不是 ACK 等待。
 initial_delay_ms = 0
 idle_gap_ms = 50
 receive_timeout_ms = 15000
-snapshot_max_age_ms = 15000
-# OPC客户端无变化时也应按此周期写入所有输入；变化时立即写。
-input_refresh_interval_ms = 5000
 
 [[ports.tasks]]
 id = "rx9"

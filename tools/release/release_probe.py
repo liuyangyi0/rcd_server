@@ -2,19 +2,186 @@
 """Read-only release evidence. Safe to run from the native inspection task.
 
 This file is standalone for Ansible script transport. It never imports a
-publisher, executes a binary, acquires a release, or changes business state.
+publisher, executes an application binary, acquires a release, or changes business state.
 """
 import argparse
 from contextlib import closing
 import errno
 import hashlib
+import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
+import subprocess
 from application_profile import application_slug, validate_application_profile
 
 ADAPTER_VERSION = '1.1.0'
+
+# This migration has one administrator-defined target. Neither a browser nor a
+# release profile may redirect its durable evidence to another machine/path.
+COMMUNICATION_ROOT = Path('/var/lib/rcd/communicate/sync46')
+COMMUNICATION_ENTRY = Path('/opt/rcd/bin/rcd_communicate')
+COMMUNICATION_AGENT_GUARD = {'url': 'http://127.0.0.1:8092', 'instance_id': 'communicate-agent-46'}
+COMMUNICATION_RECEIPT_OWNER = 0
+
+
+def communication_agent_paths():
+    import pwd
+    home = Path(pwd.getpwnam('lenovo').pw_dir)
+    return (COMMUNICATION_ENTRY.with_name('RcdCommunicateAgent'),
+            COMMUNICATION_ROOT / 'agent', home / '.config/systemd/user/rcd-communicate-agent.service')
+
+
+def communication_agent_absent():
+    if any(p.exists() or p.is_symlink() for p in communication_agent_paths()):
+        return False
+    import pwd
+    account = pwd.getpwnam('lenovo')
+    command = ['systemctl', '--user']
+    if os.geteuid() != account.pw_uid:
+        if os.geteuid() != 0:
+            return False
+        command = ['runuser', '-u', 'lenovo', '--', 'env',
+                   'XDG_RUNTIME_DIR=/run/user/' + str(account.pw_uid),
+                   'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' + str(account.pw_uid) + '/bus'] + command
+    observed = subprocess.run(command + ['show', 'rcd-communicate-agent.service',
+        '--property=LoadState,MainPID,ActiveState,SubState,Job'], text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    state = dict(line.split('=', 1) for line in observed.stdout.splitlines() if '=' in line)
+    return (state.get('LoadState') == 'not-found' and state.get('MainPID') == '0'
+            and state.get('ActiveState') == 'inactive' and state.get('SubState') == 'dead'
+            and state.get('Job') in ('', '0'))
+
+
+def communication_migration():
+    """Read the fixed root-owned receipt, including receipts from the first installer."""
+    path = COMMUNICATION_ROOT / 'agent-migration.json'
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != COMMUNICATION_RECEIPT_OWNER
+                or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size > 16384):
+            raise RuntimeError('communication migration receipt is not trusted')
+        raw = stream.read(16385)
+    if len(raw) > 16384:
+        raise RuntimeError('communication migration receipt is oversized')
+    record = json.loads(raw)
+    matches = lambda pattern, value: isinstance(value, str) and re.fullmatch(pattern, value) is not None
+    if (not isinstance(record, dict)
+            or not matches(r'[A-Za-z0-9_.-]{1,96}', record.get('operation_id'))
+            or record.get('phase') not in ('prepare_intent', 'prepared', 'activate_intent', 'completed')
+            or any(not matches(r'[0-9a-f]{64}', record.get(key)) for key in ('config_sha256', 'agent_sha256'))
+            or record.get('backup') != str(COMMUNICATION_ROOT / ('agent-migration-backup-' + record['operation_id']))):
+        raise RuntimeError('communication migration receipt identity is invalid')
+    if record['phase'] == 'completed' and (type(record.get('pid')) is not int or record['pid'] <= 1
+            or not matches(r'[0-9a-f]{64}', record.get('binary_sha256'))):
+        raise RuntimeError('communication migration completion is invalid')
+    return record
+
+
+def require_communication_migration_ready():
+    record = communication_migration()
+    if record is None:
+        # Missing evidence must not turn an already adopted Agent into a legacy
+        # stopped service. Ordinary legacy hosts have none of these effects.
+        marker = COMMUNICATION_ROOT / 'agent-managed'
+        if marker.exists() or marker.is_symlink():
+            raise RuntimeError('communication migration evidence is missing')
+        return None
+    if record['phase'] == 'completed':
+        return record
+    # The existing workflow deliberately upgrades the stopped communication
+    # binary between prepare and activate. Permit only that side-effect-free gap.
+    if record['phase'] == 'prepared' and communication_agent_absent():
+        return record
+    raise RuntimeError('unfinished communication migration; inspect the original operation, never replay')
+
+
+AGENT_REGISTRATION = Path('/etc/rcd/release-profiles/agent.json')
+LOCAL_BINDINGS = Path('/etc/rcd/local-bindings.json')
+# Stable inventory aliases, source IDs and existing process identities. None
+# of these identifiers is derived from the target address.
+NODE_IDENTITIES = {'rcd30': ('rcd-30', 'rcd93-30'), 'rcd58': ('rcd-58', 'rcd92-58'),
+                   'rcd46': ('rcd-46', 'real-lower')}
+
+
+def registered_agent_host(agent):
+    # The loopback routing file is writable by the service account. Separately
+    # pin the node to the root-owned original Agent registration, even while
+    # the Agent is stopped. Its historical address is never a dial target.
+    path = AGENT_REGISTRATION
+    for entry in (path.parent, path):
+        info = entry.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            raise ValueError('untrusted Agent registration')
+    record = read_json(path)
+    if record.get('component') != 'agent' or record.get('runtime_dir') != '/var/lib/rcd/agent/' + agent:
+        raise ValueError('registered Agent identity differs')
+    return str(ipaddress.ip_address(record['host']))
+
+
+def matches_target(profile, host, component, alias=None):
+    if profile.get('component') != component or not profile.get('host') or not host:
+        return False
+    same = profile['host'] == host
+    if alias not in NODE_IDENTITIES:
+        return same
+    if component == 'communicate' and alias != 'rcd46':
+        return False
+    # Unmigrated nodes retain the original exact-address guard. Never accept
+    # a changed address on a bare alias without evidence from the actual host.
+    if not LOCAL_BINDINGS.exists() and not LOCAL_BINDINGS.is_symlink():
+        return same
+    binding = read_json(LOCAL_BINDINGS)
+    source, agent = NODE_IDENTITIES[alias]
+    if (binding.get('schema_version') != 1
+            or binding.get('sources', {}).get(source) != 'opc.tcp://127.0.0.1:4841'
+            or binding.get('agents', {}).get(agent) != 'http://127.0.0.1:8090'):
+        return False
+    if component == 'lower' and profile.get('control', {}).get('instance_id') != agent:
+        return False
+    if component == 'communicate':
+        if (binding['sources'].get('communicate-46') != 'opc.tcp://127.0.0.1:4842'
+                or binding['agents'].get('communicate-agent-46') != COMMUNICATION_AGENT_GUARD['url']):
+            return False
+        validate_communication_profile(profile)
+    if not same:
+        ipaddress.ip_address(profile['host'])
+        ipaddress.ip_address(host)
+        return (profile['host'] == registered_agent_host(agent)
+                and host in subprocess.check_output(['hostname', '-I'], text=True).split())
+    return True
+
+
+def communication_guard(profile):
+    guard = profile.get('communicate_agent')
+    if not guard:
+        return None
+    allowed = {COMMUNICATION_AGENT_GUARD['url'], 'http://' + profile['host'] + ':8092'}
+    if guard.get('url') not in allowed and profile.get('runtime_dir') == str(COMMUNICATION_ROOT):
+        allowed.add('http://' + registered_agent_host('real-lower') + ':8092')
+    if (set(guard) != {'url', 'instance_id'} or guard['instance_id'] != COMMUNICATION_AGENT_GUARD['instance_id']
+            or guard['url'] not in allowed):
+        raise ValueError('fixed communication Agent guard required')
+    # Old profiles may name their original LAN interface. Never dial it.
+    return dict(COMMUNICATION_AGENT_GUARD)
+
+
+def validate_communication_profile(profile):
+    ipaddress.ip_address(profile.get('host', ''))
+    communication_guard(profile)
+    if (profile.get('component') != 'communicate'
+            or profile.get('executable') != str(COMMUNICATION_ENTRY)
+            or profile.get('runtime_dir') != str(COMMUNICATION_ROOT)
+            or profile.get('work_dir', str(COMMUNICATION_ROOT)) != str(COMMUNICATION_ROOT)
+            or profile.get('control') != {'kind': 'systemd-user', 'run_as': 'lenovo', 'unit': 'rcd-communicate.service'}):
+        raise RuntimeError('communication migration profile binding differs')
 
 
 class ReleaseProblem(RuntimeError):
@@ -87,7 +254,7 @@ def read_formats(profile):
     return result
 
 
-def probe(profiles, host, operation=None, applications=None, project_id=None):
+def probe(profiles, host, operation=None, applications=None, project_id=None, host_alias=None):
     applications = [] if applications is None else applications
     if not isinstance(applications, list) or len(applications)>32:
         raise ValueError('bounded registered applications required')
@@ -102,7 +269,7 @@ def probe(profiles, host, operation=None, applications=None, project_id=None):
     for component in ('lower', 'manager', 'agent', 'communicate', *sorted(apps)):
         try:
             profile = read_json(profiles[component])
-            if profile.get('component') != component or profile.get('host') != host:
+            if not matches_target(profile, host, component, host_alias):
                 raise ReleaseProblem('profile_binding_mismatch', '发布配置与目标机器或组件不一致')
             if component in apps and profile.get('application',{}).get('definition_sha256')!=apps[component].get('definition_sha256'):
                 raise ReleaseProblem('profile_binding_mismatch', '软件定义与本机配置不一致')
@@ -145,7 +312,7 @@ def probe(profiles, host, operation=None, applications=None, project_id=None):
             if not re.fullmatch('[a-f0-9]{64}', operation['operation_id']):
                 raise ValueError('invalid operation identity')
             profile = read_json(profiles[operation['component']])
-            if profile.get('host') != host or profile.get('component') != operation['component']:
+            if not matches_target(profile, host, operation['component'], host_alias):
                 raise ValueError('profile mismatch')
             path = Path(profile['release_dir']) / 'platform-reports' / (operation['operation_id'] + '.json')
             try:
@@ -217,11 +384,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profiles', required=True)
     parser.add_argument('--host', required=True)
+    parser.add_argument('--host-alias')
     parser.add_argument('--operation', default='null')
     parser.add_argument('--applications', default='[]')
     parser.add_argument('--project-id', type=int)
     args = parser.parse_args()
-    print(json.dumps(probe(json.loads(args.profiles), args.host, json.loads(args.operation), json.loads(args.applications), args.project_id), ensure_ascii=False))
+    print(json.dumps(probe(json.loads(args.profiles), args.host, json.loads(args.operation), json.loads(args.applications), args.project_id, args.host_alias), ensure_ascii=False))
 
 
 if __name__ == '__main__':

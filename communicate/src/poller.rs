@@ -156,7 +156,7 @@ fn fail_tasks(
     quality: Quality,
     message: &str,
 ) -> Result<(), StoreError> {
-    for task in tasks {
+    for task in tasks.iter().filter(|t| t.config.enabled) {
         store.fail(&task.config.id, quality, message)?;
     }
     Ok(())

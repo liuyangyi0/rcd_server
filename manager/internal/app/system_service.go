@@ -36,13 +36,15 @@ func (r *Runtime) SystemInfo(ctx context.Context) (api.SystemInfo, error) {
 	goruntime.ReadMemStats(&memory)
 	subscribers, dropped := r.broker.Stats()
 	dirtyCommands := r.tracking.audit.dirtyCount()
-	dirtyAudits, _ := r.managementAudit.state()
+	audits := r.managementAudit.status()
 	dirtyCatalogs, _ := r.catalogPersistence.status()
-	dirtyStatusEvents, dirtyStatusAlarms, _ := r.statusHistory.state()
+	dirtyStatusEvents, dirtyStatusAlarms, history := r.statusHistory.usage()
 	r.mu.RLock()
 	metrics := api.RuntimeMetrics{Goroutines: goruntime.NumGoroutine(), AllocatedBytes: memory.Alloc, HeapObjects: memory.HeapObjects,
 		RefreshQueueDepth: r.refreshes.depth(), DirtyCatalogs: dirtyCatalogs, DirtyCommands: dirtyCommands,
-		DirtyAudits: dirtyAudits, DirtyStatusEvents: dirtyStatusEvents, DirtyStatusAlarms: dirtyStatusAlarms,
+		DirtyAudits: audits.pending, DirtyStatusEvents: dirtyStatusEvents, DirtyStatusAlarms: dirtyStatusAlarms,
+		AuditBacklogBytes: audits.bytes, StatusEventBacklogBytes: history.bytes,
+		DroppedAudits: audits.dropped, DroppedStatusEvents: history.dropped,
 		EventSubscribers: subscribers, DroppedEventNotifications: dropped}
 	r.mu.RUnlock()
 	dataBytes, _ := directorySize(r.options.DataDir)
@@ -316,6 +318,10 @@ func (r *Runtime) PrometheusMetrics(ctx context.Context) (string, error) {
 	writeMetric("rcd_manager_points_bad", "Bad-quality points on default routes.", overview.BadPoints)
 	writeMetric("rcd_manager_sessions", "Active upstream OPC sessions.", overview.SessionCount)
 	writeMetric("rcd_manager_event_notifications_dropped_total", "Coalesced SSE invalidations due to a full subscriber queue.", system.Metrics.DroppedEventNotifications)
+	writeMetric("rcd_manager_audit_backlog_bytes", "Bytes reserved for pending management audits.", system.Metrics.AuditBacklogBytes)
+	writeMetric("rcd_manager_status_event_backlog_bytes", "Bytes reserved for pending source events.", system.Metrics.StatusEventBacklogBytes)
+	fmt.Fprintf(&output, "# TYPE rcd_manager_management_audits_dropped_total counter\nrcd_manager_management_audits_dropped_total %d\n", system.Metrics.DroppedAudits)
+	fmt.Fprintf(&output, "# TYPE rcd_manager_source_events_dropped_total counter\nrcd_manager_source_events_dropped_total %d\n", system.Metrics.DroppedStatusEvents)
 	writeMetric("rcd_manager_durable_writes_pending", "Operational records waiting for durable persistence.", system.Metrics.DirtyCatalogs+system.Metrics.DirtyCommands+system.Metrics.DirtyAudits+system.Metrics.DirtyStatusEvents+system.Metrics.DirtyStatusAlarms)
 	writeMetric("rcd_manager_go_goroutines", "Current Go goroutine count.", system.Metrics.Goroutines)
 	writeMetric("rcd_manager_go_alloc_bytes", "Current Go allocated heap bytes.", system.Metrics.AllocatedBytes)

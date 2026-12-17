@@ -153,12 +153,22 @@ func (n *VariableNode) ArrayDimensions() []uint32 {
 
 // AccessLevel returns the AccessLevel attribute of this node.
 func (n *VariableNode) AccessLevel() byte {
+	n.RLock()
+	defer n.RUnlock()
 	return n.accessLevel
+}
+
+// SetAccessLevel updates permissions without replacing the node and its monitors.
+// A custom write handler must also validate the current permission at dispatch.
+func (n *VariableNode) SetAccessLevel(accessLevel byte) {
+	n.Lock()
+	defer n.Unlock()
+	n.accessLevel = accessLevel
 }
 
 // UserAccessLevel returns the AccessLevel attribute of this node for this user.
 func (n *VariableNode) UserAccessLevel(userIdentity any) byte {
-	accessLevel := n.accessLevel
+	accessLevel := n.AccessLevel()
 	roles, err := n.server.GetRoles(userIdentity, "", "")
 	if err != nil {
 		return 0

@@ -21,12 +21,14 @@ import (
 )
 
 type Options struct {
-	Auth   *WebAuth
-	Logger *slog.Logger
-	Now    func() time.Time
+	LogKeys *LogIngestKeys
+	Auth    *WebAuth
+	Logger  *slog.Logger
+	Now     func() time.Time
 }
 
 type Handler struct {
+	logKeys      *LogIngestKeys
 	auth         *WebAuth
 	service      Service
 	logger       *slog.Logger
@@ -49,7 +51,7 @@ func New(service Service, options Options) http.Handler {
 	if now == nil {
 		now = time.Now
 	}
-	h := &Handler{service: service, logger: logger, now: now, mux: http.NewServeMux(), auth: options.Auth}
+	h := &Handler{service: service, logger: logger, now: now, mux: http.NewServeMux(), auth: options.Auth, logKeys: options.LogKeys}
 	h.routes()
 	return h.middleware(h.mux)
 }
@@ -523,7 +525,14 @@ func (h *Handler) exportCSV(w http.ResponseWriter, r *http.Request, points bool)
 					status = fmt.Sprintf("0x%08X", uint32(point.Sample.StatusCode))
 					sourceTimestamp = point.Sample.SourceTimestamp.Format(time.RFC3339Nano)
 				}
-				_ = writer.Write([]string{point.Node.Key.Identifier, point.Node.BrowseName, point.GroupID, point.SelectedSourceID,
+				identifier, browseName := point.NodeID, point.BrowseName
+				if identifier == "" {
+					identifier = point.Node.Key.Identifier
+				}
+				if browseName == "" {
+					browseName = point.Node.BrowseName
+				}
+				_ = writer.Write([]string{identifier, browseName, point.GroupID, point.SelectedSourceID,
 					string(point.Node.Class), string(point.Node.DataType), value, status, sourceTimestamp})
 			}
 			request.Offset += len(page.Items)

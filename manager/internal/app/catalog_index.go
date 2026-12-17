@@ -322,7 +322,7 @@ func (c *catalogIndex) filteredPoints(groupID, sourceID, status, query string) [
 		if sourceID != "" && !containsString(point.SourceIDs, sourceID) {
 			continue
 		}
-		if query != "" && !strings.Contains(strings.ToLower(point.Node.Key.Identifier+" "+point.Node.BrowseName), query) {
+		if query != "" && !strings.Contains(strings.ToLower(point.Node.Key.Identifier+" "+point.Node.BrowseName+" "+domain.PublishedIdentifier(point.Node.Key)), query) {
 			continue
 		}
 		// Status filtering is joined against live samples by Runtime.ListPoints.

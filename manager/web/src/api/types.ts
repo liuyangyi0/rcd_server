@@ -146,7 +146,7 @@ export interface Point {
 }
 
 export interface CommandAudit {
-  tracking?: { protocol: string; phase: string; attemptCount?: number; sentCount?: number; auditIncomplete: boolean; historyGap?: boolean };
+  tracking?: { protocol: string; phase: string; attemptCount?: number; sentCount?: number; auditIncomplete: boolean; historyGap?: boolean; persistencePending?: boolean };
   id: string;
   createdAt: string;
   completedAt?: string;
@@ -436,6 +436,10 @@ export interface SystemInfo {
     dirtyAudits: number;
     dirtyStatusEvents: number;
     dirtyStatusAlarms: number;
+    auditBacklogBytes?: number;
+    statusEventBacklogBytes?: number;
+    droppedAudits?: number;
+    droppedStatusEvents?: number;
     eventSubscribers: number;
     droppedEventNotifications: number;
   };

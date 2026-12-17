@@ -18,6 +18,7 @@
       </v-btn>
       </div>
     </header>
+    <PendingOperation :receipt="receipt" />
     <p v-if="!canManage || !canRun" class="rcd-muted" role="status">
       <template v-if="!canManage">当前账号可查看软件包；上传和启停用需要项目资源管理权限。</template>
       <template v-if="!canRun">当前账号没有执行任务权限，不能发起升级或恢复。</template>
@@ -33,7 +34,7 @@
           {{ componentName(uploadedPackage.manifest.component) }} ·
           {{ uploadedPackage.manifest.version }}
         </p>
-        <v-btn v-if="canRun && uploadedPackage.enabled" outlined small
+        <v-btn v-if="canRun && uploadedPackage.enabled" outlined small :disabled="!!operationBlock"
           @click="upgradePackage = uploadedPackage; wizard = true;">选择设备升级此软件包</v-btn>
         <p v-if="!uploadedPackage.enabled">此包已停用；请在详情中核对原因，启用前不能升级。</p>
       </template>
@@ -46,7 +47,7 @@
         dense
         hide-details
         clearable
-        @click:clear="searchNow"
+        @click:clear="clearSearch"
       />
       <v-select
         v-model="component"
@@ -55,7 +56,7 @@
         outlined
         dense
         hide-details
-        @change="searchNow"
+        @change="load(1)"
       />
       <v-select
         v-model="enabled"
@@ -64,13 +65,16 @@
         outlined
         dense
         hide-details
-        @change="searchNow"
+        @change="load(1)"
       />
       <v-btn type="submit" outlined :disabled="loading">查询</v-btn>
       <v-btn outlined :loading="loading" title="重新读取软件包列表，不发起远端检查" @click="load"
         >刷新列表</v-btn
       >
     </form>
+    <p v-if="(search || '').trim() !== submittedSearch" role="status" class="rcd-warning">
+      搜索词尚未提交，按回车或点击查询。刷新和翻页沿用已提交的条件。
+    </p>
     <p v-if="loading" class="rcd-muted" role="status">正在读取软件包…</p>
     <div class="rcd-table-wrap" :aria-busy="loading">
       <table class="rcd-table">
@@ -108,7 +112,7 @@
                 v-if="canRun"
                 small
                 outlined
-                :disabled="loading || !listConfirmed || !item.enabled"
+                :disabled="loading || !listConfirmed || !item.enabled || !!operationBlock"
                 @click="
                   upgradePackage = item;
                   wizard = true;
@@ -142,7 +146,7 @@
           outlined
           dense
           hide-details
-          @change="searchNow"
+          @change="load(1)"
         /><v-btn outlined :disabled="loading || page <= 1" @click="changePage(-1)">上一页</v-btn>
         <v-btn outlined :disabled="loading || page >= totalPages" @click="changePage(1)"
           >下一页</v-btn
@@ -254,7 +258,8 @@
         <v-card-actions
           ><v-btn outlined :disabled="busy" @click="download">下载软件包</v-btn>
           <v-btn text :disabled="busy" @click="refreshDetail">刷新详情</v-btn>
-          <v-btn v-if="canRun" color="primary" depressed :disabled="busy || !selected.enabled"
+          <v-btn v-if="canRun" color="primary" depressed
+            :disabled="busy || !selected.enabled || !!operationBlock"
             @click="upgradePackage = selected; selected = null; wizard = true;">选择设备升级</v-btn>
           <v-btn v-if="canManage" outlined :disabled="busy" @click="toggleOpen = true">{{
             selected.enabled ? '停用软件包' : '启用软件包'
@@ -277,7 +282,8 @@
         >
       </v-card>
     </v-dialog>
-    <ReleaseWizard v-model="wizard" :project-id="projectId" :initial-package="upgradePackage" />
+    <ReleaseWizard v-model="wizard" :project-id="projectId" :initial-package="upgradePackage"
+      :receipt="receipt" />
     <SoftwareDefinitions v-model="definitionsOpen" :project-id="projectId" :allowed="canManage"
       @registered="definitionRegistered" @upload="uploadDefinedVersion" />
   </main>
@@ -289,11 +295,13 @@ import EventBus from '@/event-bus';
 import PermissionsCheck from '@/components/PermissionsCheck';
 import { USER_PERMISSIONS } from '@/lib/constants';
 import ReleaseWizard from './ReleaseWizard.vue';
+import PendingOperation from './PendingOperation.vue';
+import receiptStore from './operationReceipt';
 import SoftwareDefinitions from './SoftwareDefinitions.vue';
 
 export default {
-  components: { ReleaseWizard, SoftwareDefinitions },
-  mixins: [PermissionsCheck],
+  components: { ReleaseWizard, SoftwareDefinitions, PendingOperation },
+  mixins: [PermissionsCheck, receiptStore.page],
   props: { projectId: Number },
   data() {
     return {
@@ -305,6 +313,7 @@ export default {
       listConfirmed: false,
       pageSize: 20,
       search: '',
+      submittedSearch: '',
       component: '',
       enabled: '',
       loading: false,
@@ -369,6 +378,12 @@ export default {
     file() { this.uploadError = ''; },
     projectId() {
       this.items = [];
+      this.search = '';
+      this.component = '';
+      this.enabled = '';
+      this.total = 0;
+      this.totalPages = 0;
+      this.page = 1;
       this.selected = null;
       this.detailSequence += 1;
       this.busy = false;
@@ -467,19 +482,20 @@ export default {
           params: {
             page,
             page_size: this.pageSize,
-            q: this.search || '',
+            q: this.submittedSearch,
             component: this.component,
             enabled: this.enabled,
           },
+          timeout: 15000,
         });
         if (sequence !== this.sequence) return;
+        if (page > Math.max(1, data.total_pages)) {
+          this.load(Math.max(1, data.total_pages));
+          return;
+        }
         this.items = data.items;
         this.total = data.total;
         this.totalPages = data.total_pages;
-        if (page > Math.max(1, this.totalPages)) {
-          this.load(Math.max(1, this.totalPages));
-          return;
-        }
         this.page = page;
         this.listConfirmed = true;
       } catch (err) {
@@ -489,7 +505,12 @@ export default {
       }
     },
     searchNow() {
-      this.$nextTick(() => this.load(1));
+      this.submittedSearch = (this.search || '').trim();
+      return this.load(1);
+    },
+    clearSearch() {
+      this.search = '';
+      return this.searchNow();
     },
     async changePage(delta) {
       if (this.loading) return;

@@ -25,6 +25,28 @@ func configFixture(t *testing.T) Config {
 	return Config{InstanceID: "lower-a", Executable: executable, DataDir: filepath.Join(dir, "agent state"), HTTPListen: "127.0.0.1:0", AutoStart: true, RestartPolicy: "never", StopTimeout: 15 * time.Second, StartTimeout: time.Minute, StartGrace: time.Second}
 }
 
+func TestCommunicationChildUsesFixedConfigFileAndOwnArguments(t *testing.T) {
+	fixture := configFixture(t)
+	dir := filepath.Dir(fixture.Executable)
+	config := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(config, []byte("schema_version=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load([]string{"--instance-id", fixture.InstanceID, "--executable", fixture.Executable, "--data-dir", fixture.DataDir,
+		"--communicate-config-file", config, "--lower-state-dir", dir, "--lower-pki-dir", dir, "--lower-log-dir", dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"run", "--config", config, "--log-dir", dir, "--pki-dir", dir, "--state-dir", dir}
+	if !cfg.Communicate || !reflect.DeepEqual(cfg.Arguments, want) {
+		t.Fatalf("args=%v, want %v", cfg.Arguments, want)
+	}
+	if _, err := Load([]string{"--instance-id", fixture.InstanceID, "--executable", fixture.Executable, "--data-dir", fixture.DataDir,
+		"--communicate-config-file", config, "--lower-config-dir", dir}); err == nil {
+		t.Fatal("accepted conflicting child config options")
+	}
+}
+
 func TestMaintenanceConfigPinsLoopbackAndGateway(t *testing.T) {
 	for _, endpoint := range []string{"opc.tcp://127.0.0.1:4841", "opc.tcp://[::1]:4841"} {
 		cfg := configFixture(t)

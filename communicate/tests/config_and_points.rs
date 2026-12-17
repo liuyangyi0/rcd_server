@@ -10,6 +10,39 @@ fn loaded() -> config::LoadedConfig {
 }
 
 #[test]
+fn synchronization_header_gap_defaults_and_bounds_match_legacy_protocol() {
+    let csv = include_str!("../examples/unit1-receiver.csv");
+    let text = include_str!("../examples/unit1-receiver.toml");
+    let old = text
+        .lines()
+        .filter(|line| !line.starts_with("first_byte_gap_ms ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for content in [text, old.as_str()] {
+        let loaded = config::parse(content, csv).unwrap();
+        let port = &loaded.config.ports[0];
+        assert_eq!(port.synchronization.as_ref().unwrap().first_byte_gap_ms, 50);
+        assert_eq!(port.baud_rate, 28800);
+        assert_eq!(port.stop_bits, 1);
+        assert!(matches!(port.parity, config::Parity::Space));
+    }
+    for gap in [0, 4, 501, u64::MAX] {
+        let changed = text.replace(
+            "first_byte_gap_ms = 50",
+            &format!("first_byte_gap_ms = {gap}"),
+        );
+        assert!(config::parse(&changed, csv).is_err());
+    }
+    for gap in [5, 500] {
+        let changed = text.replace(
+            "first_byte_gap_ms = 50",
+            &format!("first_byte_gap_ms = {gap}"),
+        );
+        assert!(config::parse(&changed, csv).is_ok());
+    }
+}
+
+#[test]
 fn example_is_parseable_but_cannot_enable_unknown_protocol() {
     let mut value = loaded();
     config::validate_adapters(&value.config).unwrap();
@@ -102,6 +135,24 @@ fn publication_is_atomic_and_failure_zeros_without_forging_source_time() {
     assert_eq!(
         store.sample("COMM_EXAMPLE_STATE").unwrap().value,
         Value::Boolean(false)
+    );
+}
+
+#[test]
+fn successful_receive_does_not_erase_an_unrelated_transport_error() {
+    let value = loaded();
+    let store = PointStore::new(&value.config, &value.points);
+    store
+        .port_state("example-port", "Disconnected", "serial write failed", false)
+        .unwrap();
+    let updates = [
+        update("COMM_EXAMPLE_VALUE", Value::Double(12.5)),
+        update("COMM_EXAMPLE_STATE", Value::Boolean(true)),
+    ];
+    store.publish("example-task", &updates, Utc::now()).unwrap();
+    assert_eq!(
+        store.port("example-port").unwrap().last_error,
+        "serial write failed"
     );
 }
 

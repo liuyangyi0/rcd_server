@@ -1,4 +1,7 @@
 import os
+import json
+from unittest.mock import patch
+from install_platform import require_platform_node
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -8,6 +11,24 @@ from install_platform import restore_database, idle
 
 
 class PlatformRecoveryTests(unittest.TestCase):
+    @patch('os.geteuid', return_value=0)
+    @patch('install_platform.registered_platform_agent', return_value=True)
+    def test_platform_node_verified_without_lan_ip(self, registered, _):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'local-bindings.json'
+            binding = {'schema_version': 1, 'sources': {'rcd-46': 'opc.tcp://127.0.0.1:4841'},
+                       'agents': {'real-lower': 'http://127.0.0.1:8090'}, 'platform_url': 'http://127.0.0.1:3000'}
+            path.write_text(json.dumps(binding))
+            require_platform_node(path)
+            registered.return_value = False
+            with self.assertRaises(RuntimeError):
+                require_platform_node(path)
+            registered.return_value = True
+            binding['sources'] = {'rcd-58': 'opc.tcp://127.0.0.1:4841'}
+            path.write_text(json.dumps(binding))
+            with self.assertRaises(RuntimeError):
+                require_platform_node(path)
+
     def test_pending_first_install_blocks_platform_restart(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/'platform.sqlite'

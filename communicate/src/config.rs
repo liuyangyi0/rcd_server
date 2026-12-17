@@ -36,7 +36,7 @@ pub struct Config {
     pub ports: Vec<PortConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OpcConfig {
     pub bind_ip: IpAddr,
@@ -53,6 +53,8 @@ pub enum Parity {
     None,
     Even,
     Odd,
+    Mark,
+    Space,
 }
 
 #[derive(Clone, Debug, Deserialize)]

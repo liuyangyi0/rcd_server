@@ -8,6 +8,7 @@ import (
 
 type pendingCommandMeta struct {
 	tracked          bool
+	mayHaveSent      bool // set under mu at the last gate before a lower write
 	generation       uint64
 	epoch            uint64
 	baselineSequence uint64
@@ -17,6 +18,29 @@ type pendingCommandMeta struct {
 	queued           *queuedCommandDispatch
 	ready            bool
 }
+
+// Keep the connection epoch and notification sequence together. Reads and
+// writes share Runtime.mu with the matching connection status and catalog.
+type ackObservation struct {
+	epoch, sequence uint64
+}
+
+type ackObservations map[string]map[string]ackObservation
+
+func (index *ackObservations) observe(source, port string, epoch uint64) uint64 {
+	if *index == nil {
+		*index = make(ackObservations)
+	}
+	ports := (*index)[source]
+	if ports == nil {
+		ports = make(map[string]ackObservation)
+		(*index)[source] = ports
+	}
+	next := ackObservation{epoch: epoch, sequence: ports[port].sequence + 1}
+	ports[port] = next
+	return next.sequence
+}
+
 type pendingCommandTerminal struct {
 	state     domain.CommandState
 	status    domain.StatusCode
@@ -42,6 +66,15 @@ func (s *commandExecutionService) register(id string, meta pendingCommandMeta) {
 		return
 	}
 	s.meta[id] = meta
+}
+
+func (s *commandExecutionService) queuedTarget(id string) (lowerCommandTarget, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if queued := s.meta[id].queued; queued != nil {
+		return queued.target, true
+	}
+	return lowerCommandTarget{}, false
 }
 
 func (s *commandExecutionService) readyQueued(id string) {
@@ -95,7 +128,7 @@ func (s *commandExecutionService) restoreTracked(detail domain.CommandDetail, no
 	if !exists || pending.ID != command.ID {
 		return false
 	}
-	s.register(command.ID, pendingCommandMeta{tracked: true, armed: true})
+	s.register(command.ID, pendingCommandMeta{tracked: true, armed: true, mayHaveSent: true})
 	return true
 }
 
@@ -107,6 +140,7 @@ func (s *commandExecutionService) markTracked(id string) bool {
 		return false
 	}
 	meta.tracked = true
+	meta.mayHaveSent = true
 	meta.terminal = nil
 	s.meta[id] = meta
 	return true
@@ -123,6 +157,7 @@ func (s *commandExecutionService) resetLegacyBaseline(id string, sequence uint64
 		return false
 	}
 	meta.baselineSequence, meta.terminal = sequence, nil
+	meta.mayHaveSent = true
 	s.meta[id] = meta
 	return true
 }
@@ -196,8 +231,11 @@ func (s *commandExecutionService) finishLocked(id string, state domain.CommandSt
 	for _, publish := range beforeRelease {
 		publish(command)
 	}
-	meta := s.meta[id]
-	cancelTail := (meta.terminal == nil || meta.terminal.uncertain) && state != domain.CommandReceived && !s.routes.IsQueued(id)
+	// Claiming a command is not a write. Capability lookup, audit, and the
+	// legacy baseline read can fail after a reconnect has admitted a new tail.
+	// With missing metadata, conservatively fence an unresolved active write.
+	meta, known := s.meta[id]
+	cancelTail := (!known || meta.mayHaveSent) && (meta.terminal == nil || meta.terminal.uncertain) && state != domain.CommandReceived && !s.routes.IsQueued(id)
 	changes, cancelled, err := s.routes.CommitCommandFinishWithQueue(id, cancelTail)
 	if err == nil {
 		delete(s.meta, id)

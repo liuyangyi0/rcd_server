@@ -5,7 +5,7 @@
       <v-card>
         <v-card-title>统一机器绑定 · {{ device.name }}</v-card-title>
         <v-card-text>
-          <p>固定 IP：{{ device.address }}。不修改串口、站点、计算或选源配置。三台管理端约 60 秒同步一次；占用或身份无法确认时保留原绑定。</p>
+          <p>远程地址：{{ device.address }}。显示名称可单独修改，离线时也能保存；不会改变稳定 ID 或重启程序。管理端约 60 秒同步一次。</p>
           <v-alert v-if="error" type="error" text role="alert">{{ error }}</v-alert>
           <v-alert v-if="device.active_operation_id" type="warning" text>
             本机有进行中或待确认的操作，不能改变绑定。
@@ -25,11 +25,11 @@
             outlined dense readonly />
           <v-text-field v-model="form.manager_instance_id" label="管理端稳定 ID（只读检查确认）"
             outlined dense readonly />
-          <p>地址只能属于此固定 IP；既有 ID 不随名称或地址变化。缺少身份时先执行“检查状态”，不要手工编造 ID。</p>
+          <p>远程连接地址须属于台账中登记的主机地址；本机连接使用独立回环绑定。既有 ID 不随显示名称或 IP 变化。更改地址需要核对身份。</p>
         </v-card-text>
         <v-card-actions><v-btn text :disabled="busy" @click="opened = false">取消</v-btn><v-spacer />
           <v-btn color="primary" depressed :loading="busy" :disabled="blocked" @click="save">
-            核对身份并保存
+            {{ nameOnly ? '保存显示名称' : '核对身份并保存' }}
           </v-btn>
         </v-card-actions>
       </v-card>
@@ -54,6 +54,12 @@ export default {
     };
   },
   computed: {
+    nameOnly() {
+      return !!this.device.agent_instance_id && !!this.device.gateway_instance_id
+        && !!this.device.manager_instance_id
+        && ['opc_endpoint', 'agent_url', 'agent_instance_id', 'gateway_instance_id', 'manager_instance_id']
+          .every((key) => this.form[key] === this.device[key]);
+    },
     blocked() {
       return !!this.blockedReason;
     },
@@ -61,6 +67,8 @@ export default {
       if (this.busy) return '正在核对身份并保存，请等待原请求结果。';
       if (!this.allowed) return '当前账号没有管理机器绑定权限。';
       if (this.device.active_operation_id) return '本机有进行中或待确认的操作，须先核对原任务。';
+      if (!this.form.name?.trim()) return '请填写机器显示名称。';
+      if (this.nameOnly) return '';
       const age = (this.now - Date.parse(this.device.last_success_at)) / 1000;
       if (this.device.state !== 'checked' || !Number.isFinite(age) || age < -30 || age > 180) {
         return '需要180秒内的新鲜检查；请关闭此窗口，先检查设备状态。';

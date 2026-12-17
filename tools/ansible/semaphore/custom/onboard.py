@@ -31,11 +31,15 @@ class Client:
             return json.loads(raw) if raw else None
 
 
-def inventory_hosts():
+def inventory_hosts(addresses=None):
+    import ipaddress
+    addresses = addresses or {}
+    if set(addresses) - {'rcd' + suffix for suffix in HOSTS}:
+        raise ValueError('unknown inventory alias')
     hosts = {}
     for suffix, (login, instance) in HOSTS.items():
         hosts['rcd' + suffix] = {
-            'ansible_host': '192.168.10.' + suffix, 'ansible_user': login,
+            'ansible_host': str(ipaddress.IPv4Address(addresses.get('rcd' + suffix, '192.168.10.' + suffix))), 'ansible_user': login,
             'ansible_connection': 'paramiko', 'ansible_python_interpreter': '/usr/bin/python3',
             'rcd_inspection_become': True,
             'rcd_release_profiles': {c: '/etc/rcd/release-platform/' + c + '.json' for c in ('lower','manager','agent')},
@@ -45,10 +49,15 @@ def inventory_hosts():
                 {'component': 'lower-stack', 'instance': instance, 'scope': 'user' if suffix == '46' else 'system',
                  'unit': 'rcd-process-agent@real-lower.service' if suffix == '46' else 'rcd-lower.service', 'run_as': login}]
         }
+    hosts['rcd46']['rcd_release_profiles']['communicate'] = '/etc/rcd/release-platform/communicate.json'
+    hosts['rcd46']['rcd_release_roots'].append('/var/lib/rcd-release-platform/artifacts/communicate')
+    if len({item["ansible_host"] for item in hosts.values()}) != len(hosts):
+        raise ValueError("duplicate inventory address")
     return hosts
 
 
-def register(api, project, repository, password, schedules, service_control=False):
+def register(api, project, repository, password, schedules, service_control=False, addresses=None):
+    hosts = inventory_hosts(addresses)
     prefix = '/project/' + str(project)
 
     def ensure(path, body, stable=()):
@@ -71,7 +80,7 @@ def register(api, project, repository, password, schedules, service_control=Fals
                   'env': json.dumps({'ANSIBLE_HOST_KEY_CHECKING': 'True', 'ANSIBLE_PARAMIKO_HOST_KEY_CHECKING': 'True',
                                     'ANSIBLE_PARAMIKO_LOOK_FOR_KEYS': 'False'})}, ('json','env'))
     inventory = ensure('/inventory', {'name': 'RCD 三台原生发布库存', 'type': 'static-yaml',
-                  'inventory': json.dumps({'all': {'children': {'rcd_nodes': {'hosts': inventory_hosts()}}}}),
+                  'inventory': json.dumps({'all': {'children': {'rcd_nodes': {'hosts': hosts}}}}),
                   'ssh_key_id': key['id'], 'become_key_id': sudo['id']}, ('type','inventory','ssh_key_id','become_key_id'))
     common = {'app':'ansible', 'type':'', 'inventory_id':inventory['id'], 'repository_id':repo['id'],
               'environment_id':env['id'], 'allow_override_args_in_task':False}
@@ -86,9 +95,9 @@ def register(api, project, repository, password, schedules, service_control=Fals
                           playbook='tools/ansible/inspect-platform.yml', task_params={'limit':['rcd'+suffix],'skip_galaxy_install':True}), stable)
         devices = api.request(prefix+'/rcd/devices?page_size=100')['items']
         device = next((d for d in devices if d['host_alias']=='rcd'+suffix), None)
-        binding = {'name':'RCD '+suffix, 'address':'192.168.10.'+suffix, 'host_alias':'rcd'+suffix,
+        binding = {'name':'RCD '+suffix, 'address':hosts['rcd'+suffix]['ansible_host'], 'host_alias':'rcd'+suffix,
                    'inventory_id':inventory['id'], 'template_id':template['id'],
-                   'release_template_id':release['id'], 'web_url':'http://192.168.10.'+suffix+':8087'}
+                   'release_template_id':release['id'], 'web_url':'http://'+hosts['rcd'+suffix]['ansible_host']+':8087'}
         if device:
             if any(device.get(k)!=v for k,v in binding.items()):
                 raise RuntimeError('existing device binding differs: '+suffix)
@@ -126,7 +135,8 @@ if __name__ == '__main__':
     p.add_argument('--login', default='admin')
     p.add_argument('--enable-schedules', action='store_true')
     p.add_argument('--enable-service-control', action='store_true', help='bind the controlled template after host preparation; does not run it')
+    p.add_argument('--addresses', type=json.loads, help='JSON map of stable inventory aliases to current IPv4 addresses')
     a = p.parse_args()
     api = Client(a.base_url, a.login, getpass.getpass('Semaphore password: '))
-    result = register(api, a.project_id, a.repository, getpass.getpass('Node SSH/sudo password: '), a.enable_schedules, a.enable_service_control)
+    result = register(api, a.project_id, a.repository, getpass.getpass('Node SSH/sudo password: '), a.enable_schedules, a.enable_service_control, a.addresses)
     print(json.dumps(result, ensure_ascii=False))

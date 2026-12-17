@@ -422,6 +422,7 @@ fn process_incoming_commands(
             }
         }
         let mut control_outcome = Ok(());
+        let expires_at = expires_at.map(|limit| manager.command_pacing.execution_deadline(limit));
         match command {
             CommandType::SendData(data) => {
                 enqueue_or_reject_command(
@@ -592,7 +593,15 @@ fn enqueue_or_reject_command(
         .iter()
         .position(|device| u32::from(device.config.device_id) == data.device_id)
         .is_some_and(|index| !manager.device_states[index].is_enabled);
-    let reject_reason = if !manager.port_config.status {
+    // A command that cannot start even at the earliest legal send instant
+    // must be rejected by this worker before the independent OPC watchdog
+    // can turn an unambiguous zero-write result into an unknown outcome.
+    let cannot_start = expires_at.is_some_and(|limit| {
+        !manager.command_pacing.can_start_before(limit) || limit <= Instant::now()
+    });
+    let reject_reason = if cannot_start {
+        Some("deadline_expired_before_send")
+    } else if !manager.port_config.status {
         Some("port_disabled")
     } else if configured_device_disabled {
         Some("device_disabled")
@@ -606,7 +615,7 @@ fn enqueue_or_reject_command(
             operations
                 .command_tracker()
                 .update(&manager.port_config.port_number, ack_id, |v| {
-                    v.phase = "Failed".into();
+                    v.phase = if cannot_start { "Expired" } else { "Failed" }.into();
                     v.error = reason.into();
                 });
         }

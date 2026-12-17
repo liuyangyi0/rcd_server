@@ -49,7 +49,8 @@ const server = http.createServer((req, res) => {
     await page.goto(base + '/#/help');
     await page.getByRole('heading', { name: '帮助中心', exact: true }).waitFor();
     const topics = page.getByRole('navigation', { name: '帮助主题', exact: true });
-    assert.equal(await topics.getByRole('link').count(), 10);
+    assert.equal(await topics.getByRole('link').count(), 22);
+    assert.equal(await page.getByRole('navigation', { name: '常用任务' }).getByRole('link').count(), 6);
     assert.equal(await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '帮助中心' }).count(), 1);
     for (const entry of await topics.getByRole('link').evaluateAll((links) => links.map((link) => ({ href: link.getAttribute('href'), name: link.textContent })))) {
       await topics.getByRole('link', { name: entry.name, exact: true }).click();
@@ -60,35 +61,40 @@ const server = http.createServer((req, res) => {
         assert.equal(await img.evaluate((image) => image.naturalWidth), 1440);
       }
     }
-    checks.push('all ten topics, real screenshot assets and existing sidebar entry');
+    checks.push('all 22 topics, six task entries, real screenshot assets and existing sidebar entry');
     for (const width of [1366, 1920, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 960 });
-      for (const id of ['relationships', 'platform', 'communication']) {
+      for (const id of ['getting-started', 'relationships', 'platform', 'communication', 'acquisition', 'state-inputs', 'flow-monitor']) {
         await page.goto(base + '/#/help?topic=' + id);
         await page.locator('#help-article-title').scrollIntoViewIfNeeded();
         await noOverflow();
         await page.screenshot({ path: path.join(output, `help-${id}-${width}.png`), fullPage: false, animations: 'disabled' });
       }
     }
-    checks.push('relationship, software-maintenance and OPC-reference layouts at 1366/1920/390');
+    checks.push('seven guides at 1366/1920/390 without page overflow');
+    await page.goto(base + '/#/help');
+    await page.getByRole('combobox', { name: '阅读主题', exact: true }).selectOption('state-inputs');
+    await page.getByRole('heading', { name: '状态输入：选站、计算与同名OPC点', exact: true, level: 2 }).waitFor();
+    assert.equal(await topics.isVisible(), false);
+    checks.push('mobile topic dropdown replaces the long desktop directory');
     await page.setViewportSize({ width: 1366, height: 900 });
     await page.goto(base + '/#/help');
     const search = page.getByRole('searchbox', { name: '搜索说明、节点或参数' });
     await search.fill('上传 软件包');
     await page.getByRole('combobox', { name: '主题分类' }).selectOption('软件维护升级');
-    await page.getByRole('heading', { name: '找到 1 个主题', exact: true }).waitFor();
+    await page.getByRole('heading', { name: '找到 2 个主题', exact: true }).waitFor();
     await page.locator('.help-results').getByRole('link', { name: /软件维护、升级与恢复/ }).click();
     await page.waitForFunction(() => document.activeElement?.id === 'help-article-title');
     await page.goBack();
-    await page.getByRole('heading', { name: '找到 1 个主题', exact: true }).waitFor();
+    await page.getByRole('heading', { name: '找到 2 个主题', exact: true }).waitFor();
     await search.fill('没有这个帮助内容');
     await page.getByRole('heading', { name: '找到 0 个主题', exact: true }).waitFor();
     await page.getByRole('button', { name: '清除筛选' }).click();
     checks.push('full-content search, category intersection, empty state and browser history');
     await page.goto(base + '/#/help?topic=communication');
-    const locationBeforeContents = page.url();
     await page.getByRole('navigation', { name: '本篇目录' }).getByRole('button', { name: '推荐：整包原子提交', exact: true }).click();
-    assert.equal(page.url(), locationBeforeContents, 'In-document contents must not replace the app hash route');
+    assert.match(page.url(), /#\/help\?topic=communication&section=\d+$/, 'Contents must retain the app hash route and link to the section');
+    assert.match(await page.evaluate(() => document.activeElement?.id), /^help-section-\d+$/);
     const row = page.locator('.help-node').filter({ has: page.locator('code').filter({ hasText: /^ns=2;s=DATA.Buildings.91UBH.Fire$/ }) });
     await row.getByRole('button', { name: '复制节点', exact: true }).click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'ns=2;s=DATA.Buildings.91UBH.Fire');
@@ -98,6 +104,19 @@ const server = http.createServer((req, res) => {
     assert.equal(snapshot.fields['DATA.AKONs.1CYE18GH204.HW'].length, 1938);
     assert.equal(snapshot.fields['DATA.Buildings.1JMF34.Fire'], 1);
     checks.push('real browser clipboard preserves exact NodeId and complete typed 39-input snapshot');
+    await page.goto(base + '/#/help?q=settings.command_interval_ms');
+    await page.locator('.help-search-sections').getByRole('link', { name: /采集程序常用参数/ }).click();
+    await page.waitForFunction(() => document.activeElement?.id?.startsWith('help-section-'));
+    assert.match(page.url(), /topic=acquisition&section=/);
+    await page.getByRole('button', { name: '复制本篇链接', exact: true }).click();
+    assert.match(await page.evaluate(() => navigator.clipboard.readText()), /#\/help\?topic=acquisition$/);
+    await page.goto(base + '/#/help?topic=acquisition&section=9999');
+    await page.getByText('章节链接不存在，已保留本篇全文；请从本篇目录重新选择。', { exact: true }).waitFor();
+    await page.emulateMedia({ media: 'print' });
+    assert.equal(await topics.isVisible(), false);
+    assert.equal(await page.locator('.help-article').isVisible(), true);
+    await page.emulateMedia({ media: 'screen' });
+    checks.push('search-to-section focus, copyable deep links, invalid-section recovery and printable article');
     await page.goto(base + '/#/help?topic=deleted');
     await page.getByRole('heading', { name: '未找到这个帮助主题' }).waitFor();
     assert.deepEqual(errors, []);

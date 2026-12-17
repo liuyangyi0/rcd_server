@@ -56,6 +56,19 @@ afterEach(() => {
 });
 
 describe('point comparison rendered transitions', () => {
+  it.each(['/points?group=device-a', compareRoute])('retains a clearly marked complete snapshot after a background read fails: %s', async (route) => {
+    const points = vi.spyOn(api, 'points').mockImplementation(async (params) => pointPage(params));
+    const { client } = setup(route);
+    await screen.findByText('A_VALUE');
+    points.mockRejectedValue(new Error('后台读取失败'));
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.allPoints }); });
+    expect(await screen.findByText(/刷新失败，当前保留上次成功读取的点位快照/)).toBeInTheDocument();
+    expect(screen.getByRole('table')).toBeInTheDocument();
+    expect(screen.getByText('A_VALUE')).toBeInTheDocument();
+    expect(screen.queryByText('没有匹配的点位')).not.toBeInTheDocument();
+    expect(screen.queryByText('点位不存在')).not.toBeInTheDocument();
+  });
+
   it.each(['/points?group=device-a&page=3', compareRoute + '&page=3'])('keeps pagination available on an empty stale page: %s', async (route) => {
     const points = vi.spyOn(api, 'points').mockImplementation(async (params) => ({ ...pointPage(params), items: params.page === 3 ? [] : pointPage(params).items }));
     const { user } = setup(route);

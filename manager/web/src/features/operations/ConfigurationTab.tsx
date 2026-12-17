@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Download, RefreshCw, Save, ShieldCheck } from 'lucide-react';
@@ -10,28 +10,29 @@ import { EmptyState, ErrorState, LoadingState } from '../../components/PageState
 import { formatDateTime } from '../../lib/format';
 import { byteSize, downloadText, operationBusy, operationFailure } from './shared';
 import { ConfigParameters, type ConfigParametersHandle } from './ConfigParameters';
-import { forgetConfigurationDraft, readConfigurationDraft, rememberedConfigurationFile, rememberConfigurationDraft } from './configurationDrafts';
+import { configurationEditRecord, forgetConfigurationDraft, readConfigurationDraft, rememberedConfigurationFile, rememberConfigurationDraft } from './configurationDrafts';
 import './ConfigurationTab.css';
+import './ConfigurationLayout.css';
 
-interface Props { target: OperationsTarget; writable: boolean; maxBytes: number; forms?: boolean; acquisition?: boolean; onDirtyChange: (dirty: boolean) => void; onBusyChange: (busy: boolean) => void; onRestartRequested?: (intent: ConfigRestartIntent) => void }
+interface Props { target: OperationsTarget; writable: boolean; readOnlyReason?: string; maxBytes: number; forms?: boolean; communicationProfiles?: boolean; acquisition?: boolean; onDirtyChange: (dirty: boolean) => void; onBusyChange: (busy: boolean) => void; onRestartRequested?: (intent: ConfigRestartIntent) => void }
 
 export function ConfigurationTab(props: Props) {
   const files = useOperationConfigs(props.target);
 	const status = useAcquisitionStatus(props.target, false, props.acquisition ?? true);
 	const managerMode = status.data?.calculation?.active_mode === 'manager';
-  return <div className="operations-tab-content">
-    <p className="operations-muted">先选择文件，再按“修改 → 校验 → 保存”操作。保存不会自动重启，明确重启下级后才生效。</p>
-    {files.error ? <ErrorState error={files.error} title="无法刷新配置文件列表" onRetry={() => void files.refetch()} /> : null}
+  return <div className="operations-tab-content configuration-layout">
+    <div className="configuration-intro"><h3>配置工作区</h3><p>编辑草稿，校验后保存。重启需要另行确认。</p></div>
+    {files.error ? files.data ? <InlineNotice tone="warning"><p role="alert"><strong>无法刷新配置文件列表</strong>。{apiErrorMessage(files.error)}<button className="table-link" type="button" onClick={() => void files.refetch()}>重试</button></p></InlineNotice> : <ErrorState error={files.error} title="无法刷新配置文件列表" onRetry={() => void files.refetch()} /> : null}
 	{managerMode ? <InlineNotice><strong>此下级的 calc.toml 当前未生效，由管理端接管。</strong><p>本机文件保留为回滚副本并以只读方式显示；请到<Link to="/calculations?tab=config">计算中心</Link>编辑、校验和激活中央规则。</p></InlineNotice> : null}
     {!files.data && files.isPending ? <LoadingState label="正在读取配置文件列表…" /> : files.data ? <ConfigWorkspace {...props} managerMode={managerMode} files={files.data} refreshing={files.isFetching} refreshFiles={() => void files.refetch()} /> : null}
   </div>;
 }
 
-function ConfigWorkspace({ target, writable, managerMode, maxBytes, forms, onDirtyChange, onBusyChange, onRestartRequested, files, refreshing, refreshFiles }: Props & { managerMode: boolean; files: ConfigFiles; refreshing: boolean; refreshFiles: () => void }) {
+function ConfigWorkspace({ target, writable, readOnlyReason, managerMode, maxBytes, forms, communicationProfiles, onDirtyChange, onBusyChange, onRestartRequested, files, refreshing, refreshFiles }: Props & { managerMode: boolean; files: ConfigFiles; refreshing: boolean; refreshFiles: () => void }) {
   const client = useQueryClient();
   // Pick once after the list arrives. Background list additions/reordering must
   // not change the edited filename and silently unmount a dirty editor.
-  const [selected, setSelected] = useState(() => rememberedConfigurationFile(client, target) || files.items[0]?.name || '');
+  const [selected, setSelected] = useState(() => rememberedConfigurationFile(client, target) || (communicationProfiles ? files.items.find((file) => file.name === 'configuration-set.toml')?.name : undefined) || files.items[0]?.name || '');
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const name = selected;
@@ -39,35 +40,37 @@ function ConfigWorkspace({ target, writable, managerMode, maxBytes, forms, onDir
   const reportBusy = useCallback((value: boolean) => { setBusy(value); onBusyChange(value); }, [onBusyChange]);
 
   return <>
-    <div className="operations-toolbar">
+    <div className="operations-toolbar configuration-file-toolbar">
       <label className="field operations-file-picker"><span>配置文件</span><select aria-label="配置文件" value={name} disabled={dirty || busy || !files.items.length} onChange={(event) => setSelected(event.target.value)}>{!selected ? <option value="">请选择配置文件</option> : null}{selected && !files.items.some((file) => file.name === selected) ? <option value={selected}>{selected}（已不在文件列表）</option> : null}{files.items.map((file) => <option key={file.name} value={file.name}>{file.name} · {file.kind} · {byteSize(file.size_bytes)}{file.restart_required ? ' · 待重启' : ''}</option>)}</select></label>
       <button className="button button-secondary button-small" type="button" disabled={refreshing} onClick={refreshFiles}><RefreshCw size={15} aria-hidden="true" />刷新文件列表</button>
     </div>
-    {dirty ? <p className="operations-muted">有未保存草稿。保存或明确放弃后，才能切换文件或标签页；后台刷新不会覆盖编辑内容。</p> : null}
-    {!name ? <EmptyState title={files.items.length ? '请选择配置文件' : '没有可管理的配置文件'} description="只编辑下级公布的配置文件；不会自动创建或猜测文件路径。" /> : <ConfigFilePane key={name} target={target} name={name} forms={forms} writable={writable && !(managerMode && name === 'calc.toml')} maxBytes={maxBytes} onDirtyChange={reportDirty} onBusyChange={reportBusy} onRestartRequested={onRestartRequested} />}
+    {dirty ? <p className="operations-muted configuration-draft-note">草稿已保留；保存或明确放弃后可切换文件和标签页。</p> : null}
+    {!name ? <EmptyState title={files.items.length ? '请选择配置文件' : '没有可管理的配置文件'} description="只编辑下级公布的配置文件；不会自动创建或猜测文件路径。" /> : <ConfigFilePane key={name} target={target} name={name} forms={forms} communicationProfiles={communicationProfiles} writable={writable && !(managerMode && name === 'calc.toml')} readOnlyReason={managerMode && name === 'calc.toml' ? '只读回滚副本：当前下级为 manager 模式，请在计算中心维护活动规则。' : readOnlyReason} maxBytes={maxBytes} onDirtyChange={reportDirty} onBusyChange={reportBusy} onRestartRequested={onRestartRequested} />}
   </>;
 }
 
-function ConfigFilePane({ target, name, writable, maxBytes, forms, onDirtyChange, onBusyChange, onRestartRequested }: Props & { name: string }) {
+function ConfigFilePane({ target, name, writable, readOnlyReason, maxBytes, forms, communicationProfiles, onDirtyChange, onBusyChange, onRestartRequested }: Props & { name: string }) {
   const client = useQueryClient();
   const query = useOperationConfig(target, name);
   const document = query.data ?? readConfigurationDraft(client, target, name)?.baseline;
   return <>
-    {query.error ? <ErrorState error={query.error} title={document ? '文件刷新失败，草稿保持不变' : '无法读取配置文件'} onRetry={() => void query.refetch()} /> : null}
-    {document ? <ConfigEditor target={target} document={document} forms={forms} writable={writable && !query.error && Boolean(query.data)} maxBytes={maxBytes} refreshing={query.isFetching} refresh={async () => (await query.refetch({ throwOnError: true })).data} onDirtyChange={onDirtyChange} onBusyChange={onBusyChange} onRestartRequested={onRestartRequested} /> : query.isPending ? <LoadingState label="正在读取配置内容…" /> : null}
+    {query.error ? document ? <InlineNotice tone="warning"><p role="alert"><strong>文件刷新失败，草稿保持不变</strong>。{apiErrorMessage(query.error)}<button className="table-link" type="button" onClick={() => void query.refetch()}>重试</button></p></InlineNotice> : <ErrorState error={query.error} title="无法读取配置文件" onRetry={() => void query.refetch()} /> : null}
+    {document ? <ConfigEditor target={target} document={document} forms={forms} communicationProfiles={communicationProfiles} writable={writable && !query.error && Boolean(query.data)} readOnlyReason={query.error || !query.data ? '尚未成功读取当前文件，请先重新读取；草稿保留，可下载核对。' : readOnlyReason} maxBytes={maxBytes} refreshing={query.isFetching} refresh={async () => (await query.refetch({ throwOnError: true })).data} onDirtyChange={onDirtyChange} onBusyChange={onBusyChange} onRestartRequested={onRestartRequested} /> : query.isPending ? <LoadingState label="正在读取配置内容…" /> : null}
   </>;
 }
 
 interface EditorProps extends Props { document: ConfigDocument; refreshing: boolean; refresh: () => Promise<ConfigDocument | undefined> }
 
-function ConfigEditor({ target, document, writable, maxBytes, forms, refreshing, refresh, onDirtyChange, onBusyChange, onRestartRequested }: EditorProps) {
+function ConfigEditor({ target, document, writable, readOnlyReason, maxBytes, forms, communicationProfiles, refreshing, refresh, onDirtyChange, onBusyChange, onRestartRequested }: EditorProps) {
   const client = useQueryClient();
+  const saveReasonId = useId();
   // The editable baseline and its CAS revision are one snapshot. New query
   // data is comparison-only until the operator explicitly reloads or saves.
-  const [recovered] = useState(() => readConfigurationDraft(client, target, document.name));
+  const [recovered, setRecovered] = useState(() => readConfigurationDraft(client, target, document.name));
   const [baseline, setBaseline] = useState(recovered?.baseline ?? document);
   const [draft, setDraft] = useState(recovered?.content ?? document.content);
   const [validated, setValidated] = useState<{ content: string; result: ConfigValidation }>();
+  const [typed, setTyped] = useState(false);
   const [backupId, setBackupId] = useState('');
   const [loadedBackup, setLoadedBackup] = useState(recovered?.loadedBackup ?? '');
   const [loadingBackup, setLoadingBackup] = useState(false);
@@ -75,7 +78,7 @@ function ConfigEditor({ target, document, writable, maxBytes, forms, refreshing,
   const [discarding, setDiscarding] = useState(false);
   const [localError, setLocalError] = useState('');
   const [message, setMessage] = useState('');
-  const [parameterDirty, setParameterDirty] = useState(false);
+  const [parameterFormDirty, setParameterDirty] = useState(false);
   const [parameterEdits, setParameterEdits] = useState<Record<string, string>>(() => recovered?.parameterEdits ?? {});
   const [parameterBusy, setParameterBusy] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -86,13 +89,30 @@ function ConfigEditor({ target, document, writable, maxBytes, forms, refreshing,
   const alive = useRef(true);
   const validate = useValidateOperationConfig(target, baseline.name);
   const save = useSaveOperationConfig(target, baseline.name);
+  // Form capability may disappear on reconnect. Its unmount cleanup must not
+  // erase the parent's pending edits or unlock a save that would omit them.
+  const parameterDirty = parameterFormDirty || Object.keys(parameterEdits).length > 0;
   const dirty = draft !== baseline.content || parameterDirty;
   const busy = save.isPending || validate.isPending || loadingBackup || reloading || parameterBusy || importing || Boolean(validationStage);
   const limit = Math.max(1, Math.min(MAX_CONFIG_BYTES, maxBytes || MAX_CONFIG_BYTES));
   const stale = document.revision !== baseline.revision;
   const targetChanged = baseline.source_id !== target.id || baseline.source_revision !== target.revision || document.source_id !== target.id || document.source_revision !== target.revision;
   const validation = validated?.content === draft ? validated.result : undefined;
+  const parameterForm = forms && (baseline.name === 'config.toml' || communicationProfiles && baseline.name === 'configuration-set.toml');
   const canSave = dirty && !parameterDirty && validation?.valid && !busy && !refreshing && !stale && !targetChanged && writable;
+  const saveDisabledReason = targetChanged ? '来源配置版本已变化，请下载草稿后关闭抽屉并重新打开。'
+    : !writable ? readOnlyReason || '当前来源为只读状态，请核对来源连接、运维能力及进程状态。'
+    : stale ? '下级文件版本已变化，请保留草稿并核对最新文件后重新编辑。'
+    : busy ? '正在处理配置请求，请等待完成。'
+    : refreshing ? '正在刷新文件版本，请等待核对完成。'
+    : !dirty ? '当前没有未保存更改。'
+    : parameterDirty ? '参数修改尚未合并，请点击“校验当前草稿”。'
+    : !validation ? typed && !localError ? '停止输入后自动校验，也可以手动校验。' : '当前草稿尚未校验，请先校验。'
+    : !validation.valid ? '当前草稿校验未通过，请修正错误后重新校验。' : '';
+  const workflowStep = validationStage ? 'validate' : validation?.valid && !parameterDirty ? 'save' : dirty ? 'validate' : 'edit';
+  const editorStatus = validationStage === 'prepare' ? '正在合并参数修改…' : validationStage === 'validate' ? '正在校验配置…'
+    : validation ? validation.valid ? canSave ? validation.warnings.length ? '可以保存，有点表或配置提示' : '校验通过，可以保存' : '草稿已校验，保存仍受限制'
+      : '配置有错误，暂不能保存' : dirty ? '修改完成后，请先校验' : '可修改参数，也可直接检查配置';
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => { onDirtyChange(dirty); return () => onDirtyChange(false); }, [dirty, onDirtyChange]);
@@ -103,8 +123,27 @@ function ConfigEditor({ target, document, writable, maxBytes, forms, refreshing,
     } else forgetConfigurationDraft(client, target, baseline.name);
   }, [client, target.id, target.revision, baseline, draft, loadedBackup, parameterEdits]);
 
-  const edit = (content: string) => {
+  // Only text explicitly edited here is eligible. Loading a file, recovering a
+  // draft and changing a role must never silently submit a validation request.
+  const autoCheck = typed && dirty && !parameterDirty && !validation && !busy && !discarding &&
+    !replacement && !stale && !targetChanged && writable && !localError && !refreshing;
+  useEffect(() => {
+    if (!autoCheck) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await operationsApi.validate(target.id, baseline.name, draft, target.revision, controller.signal);
+        if (!controller.signal.aborted) setValidated({ content: draft, result });
+      } catch (error) {
+        if (!controller.signal.aborted) setLocalError(`自动校验未完成，请手动校验。${apiErrorMessage(error)}`);
+      }
+    }, 900);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [autoCheck, target.id, target.revision, baseline.name, draft]);
+
+  const edit = (content: string, fromKeyboard = false) => {
     if (new TextEncoder().encode(content).byteLength > limit) { setLocalError(`内容超过 ${byteSize(limit)}，未载入超限内容，原草稿已保留。`); return; }
+    setTyped(fromKeyboard);
     setDraft(content); setValidated(undefined); setLocalError(''); setMessage(''); setDiscarding(false); setReplacement(undefined); save.reset(); validate.reset();
   };
   const replaceDraft = (content: string, backup = '') => {
@@ -114,6 +153,8 @@ function ConfigEditor({ target, document, writable, maxBytes, forms, refreshing,
   const runValidation = async () => {
     if (busy || validationInFlight.current || !writable || targetChanged) return;
     validationInFlight.current = true;
+    setTyped(false);
+    setValidated(undefined);
     setLocalError('');
     try {
       let content = draft;
@@ -129,13 +170,24 @@ function ConfigEditor({ target, document, writable, maxBytes, forms, refreshing,
     } catch (error) { if (alive.current) setLocalError(`校验未完成，未保存配置。${apiErrorMessage(error)}`); }
     finally { validationInFlight.current = false; if (alive.current) setValidationStage(''); }
   };
-  const saveDraft = async () => {
+  const saveDraft = async (restart = false) => {
     if (!canSave) return;
     try {
       const result = await save.mutateAsync({ revision: baseline.revision, content: draft });
+      // Saving-and-restarting can unmount this editor before its clean-state
+      // effect runs. Retire the accepted draft synchronously, but never erase
+      // a newer draft created after navigation while this request was pending.
+      const remembered = readConfigurationDraft(client, target, baseline.name);
+      if (remembered?.baseline.revision === baseline.revision && remembered.content === draft
+        && !Object.keys(remembered.parameterEdits).length) {
+        forgetConfigurationDraft(client, target, baseline.name);
+      }
       if (!alive.current) return;
-      setBaseline(result); setDraft(result.content); setLoadedBackup(''); setValidated(undefined); setDiscarding(false);
-      setMessage('配置已保存到下级文件；需要手动重启下级后生效，本操作未重启程序。');
+      setTyped(false); setRecovered(undefined); setBaseline(result); setDraft(result.content); setLoadedBackup(''); setValidated(undefined); setDiscarding(false);
+      setMessage(communicationProfiles
+        ? '配置已保存到通信程序文件；需要确认重启后生效，本操作未重启程序。'
+        : '配置已保存到下级文件；需要手动重启下级后生效，本操作未重启程序。');
+      if (restart && onRestartRequested) onRestartRequested({ name: result.name, revision: result.revision });
     } catch { /* retain both draft and its original revision on every failure */ }
   };
   const loadBackup = async () => {
@@ -159,29 +211,34 @@ function ConfigEditor({ target, document, writable, maxBytes, forms, refreshing,
       if (!alive.current || !latest) return;
       if (latest.source_id !== target.id || latest.source_revision !== target.revision || latest.name !== baseline.name) throw new Error('文件不属于当前来源版本，未放弃草稿。');
       parameters.current?.discard(); setParameterEdits({}); setParameterDirty(false);
-      setBaseline(latest); setDraft(latest.content); setLoadedBackup(''); setValidated(undefined); setDiscarding(false); setMessage('已明确放弃原草稿，并载入下级当前文件。'); save.reset(); validate.reset();
+      setTyped(false); setRecovered(undefined); setBaseline(latest); setDraft(latest.content); setLoadedBackup(''); setValidated(undefined); setDiscarding(false); setMessage('已明确放弃原草稿，并载入下级当前文件。'); save.reset(); validate.reset();
     } catch (error) { if (alive.current) setLocalError(`重新读取失败，草稿未丢弃。${apiErrorMessage(error)}`); }
     finally { if (alive.current) setReloading(false); }
   };
 
-  return <section className="operations-editor" aria-label={`配置编辑 ${baseline.name}`}>
+  return <section className="operations-editor configuration-editor" aria-label={`配置编辑 ${baseline.name}`}>
     {recovered ? <InlineNotice>已恢复本次网页登录期间离开页面前的未保存草稿和原版本；未自动保存或重新校验。刷新整个网页或退出登录不会保留此内存副本。</InlineNotice> : null}
-    <div className="config-workflow"><ol aria-label="配置更新步骤"><li>1 修改</li><li>2 校验</li><li>3 保存</li><li>4 手动重启</li></ol><p>当前编辑：<strong>{baseline.name}</strong> · {dirty ? '有未保存更改' : document.restart_required ? '已保存，等待重启应用' : '未修改'}</p></div>
-    <div className="config-primary-actions"><div><strong>{validationStage === 'prepare' ? '正在合并参数修改…' : validationStage === 'validate' ? '正在校验配置…' : validation ? validation.valid ? validation.warnings.length ? '可以保存，有点表或配置提示' : '校验通过，可以保存' : '配置有错误，暂不能保存' : dirty ? '修改完成后，请先校验' : '可修改参数，也可直接检查配置'}</strong><small>校验不写文件；只有“保存到下级”会写入。</small></div><div className="operations-editor-actions"><button className="button button-secondary" type="button" disabled={busy || !writable || targetChanged} onClick={() => void runValidation()}><ShieldCheck size={16} aria-hidden="true" />{validationStage ? '正在校验…' : '校验当前草稿'}</button><button className="button button-primary" type="button" disabled={!canSave} onClick={() => void saveDraft()}><Save size={16} aria-hidden="true" />{save.isPending ? '正在保存…' : '保存到下级'}</button></div></div>
+    <div className="configuration-editor-heading"><strong>{baseline.name}</strong><span className={`configuration-file-state${dirty ? ' is-dirty' : document.restart_required ? ' is-pending' : ''}`}>{dirty ? '有未保存更改' : document.restart_required ? '已保存，等待重启应用' : '未修改'}</span></div>
+    <ol className="configuration-steps" aria-label="配置更新步骤">
+      <li aria-current={workflowStep === 'edit' ? 'step' : undefined}><span>1</span><div><strong>编辑</strong></div></li>
+      <li aria-current={workflowStep === 'validate' ? 'step' : undefined}><span>2</span><div><strong>校验</strong></div></li>
+      <li aria-current={workflowStep === 'save' ? 'step' : undefined}><span>3</span><div><strong>保存 / 申请重启</strong></div></li>
+    </ol>
     {localError ? <div className="top-error" role="alert">{localError}</div> : null}
     {validate.error ? <div className="top-error" role="alert">校验请求失败，未保存配置。{apiErrorMessage(validate.error)}</div> : null}
-    {validation ? <div className={`operations-validation ${validation.valid ? validation.warnings.length ? 'is-warning' : 'is-valid' : 'is-invalid'}`} role={validation.valid ? 'status' : 'alert'}><strong>{validation.valid ? validation.warnings.length ? '配置可以保存，以下提示不阻止保存' : '当前草稿校验通过' : '当前草稿校验未通过'}</strong>{!validation.valid ? <p>以下错误阻止保存，请修正后重新校验。</p> : null}{validation.errors.map((error, index) => <p key={`${index}-${error}`}>{error}</p>)}{validation.warnings.length ? <details open><summary>点表及其它提示（{validation.warnings.length} 项，不阻止保存）</summary>{validation.warnings.map((warning, index) => <p key={`${index}-${warning}`}>{warning}</p>)}</details> : null}</div> : null}
     {save.error ? <div className="top-error" role="alert">{save.error instanceof ApiError && save.error.status === 409 && !operationBusy(save.error) ? '保存冲突：草稿及原版本已保留。已刷新下级文件，请核对最新版本后重新编辑。' : `${operationFailure(save.error)} 草稿已保留。`}</div> : null}
     {message ? <div className="success-banner" role="status">{message}</div> : null}
-    {document.restart_required && onRestartRequested ? <InlineNotice tone="warning"><p>可以前往“进程”页显式重启。重启会应用此下级当前磁盘的全部已保存配置，并影响全部站点与客户端；保存按钮本身不会重启。</p><button className="button button-small button-secondary" type="button" disabled={dirty || busy || refreshing || stale || targetChanged || !writable} onClick={() => onRestartRequested({ name: document.name, revision: document.revision })}>前往进程页应用已保存配置</button></InlineNotice> : null}
     {stale ? <InlineNotice tone="warning">下级文件已被其他操作修改。草稿与原版本已保留；请下载草稿、核对最新文件，再明确放弃旧基线并重新编辑。</InlineNotice> : null}
     {targetChanged ? <InlineNotice tone="warning">来源配置版本已变化，不能向旧目标保存。请下载草稿后关闭抽屉并重新打开。</InlineNotice> : null}
     {loadedBackup ? <InlineNotice>已将备份 {loadedBackup} 载入草稿，尚未保存或应用。请校验并显式保存。</InlineNotice> : null}
-	{!writable && baseline.name === 'calc.toml' ? <InlineNotice>只读回滚副本：当前下级为 manager 模式，请在计算中心维护活动规则。</InlineNotice> : null}
     {replacement ? <div className="operations-confirm-inline" role="alert"><p>当前有未保存更改。确认用{replacement.backup ? '所选备份' : '本地文件'}替换草稿？此步骤不会保存到下级。</p><div className="operations-editor-actions"><button className="button button-small button-secondary" type="button" disabled={busy || !writable || targetChanged} onClick={() => { edit(replacement.content); setLoadedBackup(replacement.backup); }}>确认替换草稿</button><button className="button button-small button-outline" type="button" onClick={() => setReplacement(undefined)}>取消载入</button></div></div> : null}
-    {forms && baseline.name === 'config.toml' ? <ConfigParameters preparationRef={parameters} maxBytes={limit} target={target} content={draft} disabled={!writable || save.isPending || validate.isPending || loadingBackup || reloading || importing || stale || targetChanged} onApplied={edit} onDirtyChange={setParameterDirty} onBusyChange={setParameterBusy} initialEdits={parameterEdits} onEditsChange={setParameterEdits} /> : baseline.name === 'config.toml' ? <InlineNotice>此下级暂未提供参数表单。仍可在下方编辑配置原文；升级支持 configuration_forms 的下级后可使用中文参数设置。</InlineNotice> : null}
-    <details open={!forms || baseline.name !== 'config.toml'} className="config-raw-editor"><summary>配置原文（高级编辑；点表 CSV 也在此编辑）</summary><label className="field operations-code-field"><span>配置内容 · {baseline.name}{dirty ? ' · 未保存' : ''}</span><textarea aria-label={`配置内容 ${baseline.name}`} spellCheck={false} value={draft} disabled={!writable || busy || parameterDirty} onChange={(event) => edit(event.target.value)} /></label><p className="operations-muted">UTF-8 文本，最多 {byteSize(limit)}。未保存的参数修改请先校验或撤销，再编辑原文。</p></details>
-    <details className="config-secondary-tools"><summary>导入、下载与备份（可选）</summary><p className="operations-muted">这些操作不会直接写入下级。载入文件或备份将替换当前文件草稿，保存前仍须校验。</p>
+    {!parameterForm && parameterDirty ? <InlineNotice tone="warning">参数表单能力已不可用，未合并的参数修改仍保留，保存继续锁定。可下载完整 JSON 编辑记录；能力恢复后可继续合并和校验。</InlineNotice> : null}
+    {parameterForm ? <ConfigParameters name={baseline.name} preparationRef={parameters} maxBytes={limit} target={target} content={draft} disabled={!writable || save.isPending || validate.isPending || loadingBackup || reloading || importing || stale || targetChanged} onApplied={edit} onDirtyChange={setParameterDirty} onBusyChange={setParameterBusy} initialEdits={parameterEdits} onEditsChange={setParameterEdits} /> : baseline.name === 'config.toml' ? <InlineNotice>此下级暂未提供参数表单。仍可在下方编辑配置原文；升级支持 configuration_forms 的下级后可使用中文参数设置。</InlineNotice> : null}
+    <details open={!parameterForm} className="config-raw-editor"><summary>配置原文（高级编辑；点表 CSV 也在此编辑）</summary><label className="field operations-code-field"><span>配置内容 · {baseline.name}{dirty ? ' · 未保存' : ''}</span><textarea aria-label={`配置内容 ${baseline.name}`} spellCheck={false} value={draft} disabled={!writable || busy || parameterDirty} onChange={(event) => edit(event.target.value, true)} /></label><p className="operations-muted">UTF-8 文本，最多 {byteSize(limit)}。未保存的参数修改请先校验或撤销，再编辑原文。</p></details>
+    {validation ? <div className={`operations-validation ${validation.valid ? validation.warnings.length ? 'is-warning' : 'is-valid' : 'is-invalid'}`} role={validation.valid ? 'status' : 'alert'}><strong>{validation.valid ? validation.warnings.length ? '配置可以保存，以下提示不阻止保存' : '当前草稿校验通过' : '当前草稿校验未通过'}</strong>{!validation.valid ? <p>以下错误阻止保存，请修正后重新校验。</p> : null}{validation.errors.map((error, index) => <p key={`${index}-${error}`}>{error}</p>)}{validation.warnings.length ? <details open><summary>点表及其它提示（{validation.warnings.length} 项，不阻止保存）</summary>{validation.warnings.map((warning, index) => <p key={`${index}-${warning}`}>{warning}</p>)}</details> : null}</div> : null}
+    <div className="configuration-secondary-heading"><h3>文件工具</h3><span>按需展开，不直接写入下级</span></div>
+    <details className="config-secondary-tools"><summary>导入、下载与备份（可选）</summary><p className="operations-muted">载入只替换浏览器草稿；写入下级前仍须校验和保存。</p>
+    <div className="configuration-tools-grid"><section className="configuration-tool"><h4>导入本地文件</h4>
     <label className="field"><span>从本地文件载入草稿（不自动保存）</span><input type="file" aria-label="从本地文件载入草稿" accept=".toml,.csv,.txt" disabled={!writable || busy || parameterDirty} onChange={async (event) => {
       const input = event.currentTarget; const file = input.files?.[0]; if (!file) return;
       setImporting(true);
@@ -192,12 +249,22 @@ function ConfigEditor({ target, document, writable, maxBytes, forms, refreshing,
         if (alive.current) replaceDraft(content);
       } catch (error) { if (alive.current) setLocalError(`载入失败，草稿已保留。${apiErrorMessage(error)}`); }
       finally { input.value = ''; if (alive.current) setImporting(false); }
-    }} /></label>
-    <div className="operations-editor-actions"><button className="button button-outline" type="button" disabled={parameterDirty} onClick={() => downloadText(`${target.id}-${baseline.name}.draft`, draft)}><Download size={15} aria-hidden="true" />下载草稿</button><button className="button button-outline" type="button" onClick={() => downloadText(`${target.id}-${document.name}`, document.content)}><Download size={15} aria-hidden="true" />下载已读取配置</button></div>
-    <div className="operations-backups"><label className="field"><span>自动备份版本</span><select aria-label="自动备份版本" value={backupId} onChange={(event) => setBackupId(event.target.value)} disabled={busy || parameterDirty}><option value="">{document.backups.length ? '选择备份，只载入草稿' : '暂无自动备份'}</option>{document.backups.map((backup) => <option value={backup.id} key={backup.id}>{formatDateTime(backup.created_at)} · {backup.id} · {byteSize(backup.size_bytes)}</option>)}</select></label><button className="button button-small button-outline" type="button" disabled={!backupId || busy || parameterDirty || !writable} onClick={() => void loadBackup()}>{loadingBackup ? '正在读取备份…' : '载入备份为草稿'}</button></div>
-    {document.backups_truncated ? <p className="operations-muted">仅列出最近 200 份自动备份，旧备份未删除。</p> : null}
+    }} /></label></section>
+    <section className="configuration-tool"><h4>下载与保留副本</h4><div className="operations-editor-actions"><button className="button button-outline" type="button" disabled={parameterDirty} onClick={() => downloadText(`${target.id}-${baseline.name}.draft`, draft)}><Download size={15} aria-hidden="true" />下载草稿</button><button className="button button-outline" type="button" onClick={() => downloadText(`${baseline.source_id}-${baseline.name}.edit-record.json`, configurationEditRecord({ baseline, content: draft, loadedBackup, parameterEdits }), 'application/json;charset=utf-8')}><Download size={15} aria-hidden="true" />下载完整编辑记录（JSON）</button><button className="button button-outline" type="button" onClick={() => downloadText(`${target.id}-${document.name}`, document.content)}><Download size={15} aria-hidden="true" />下载已读取配置</button></div>
+    <p className="operations-muted">完整编辑记录包含来源、原版本及未合并参数，离线和冲突时也可下载。JSON 不能作为 TOML 或 CSV 下发。</p></section>
+    <section className="configuration-tool configuration-backup-tool"><h4>恢复自动备份</h4><div className="operations-backups"><label className="field"><span>自动备份版本</span><select aria-label="自动备份版本" value={backupId} onChange={(event) => setBackupId(event.target.value)} disabled={busy || parameterDirty}><option value="">{document.backups.length ? '选择备份，只载入草稿' : '暂无自动备份'}</option>{document.backups.map((backup) => <option value={backup.id} key={backup.id}>{formatDateTime(backup.created_at)} · {backup.id} · {byteSize(backup.size_bytes)}</option>)}</select></label><button className="button button-small button-outline" type="button" disabled={!backupId || busy || parameterDirty || !writable} onClick={() => void loadBackup()}>{loadingBackup ? '正在读取备份…' : '载入备份为草稿'}</button></div>
+    {document.backups_truncated ? <p className="operations-muted">仅列出最近 200 份自动备份，旧备份未删除。</p> : null}</section></div>
     </details>
     <details className="config-version-tools"><summary>文件版本与放弃更改</summary><dl className="operations-file-meta"><div><dt>编辑基线版本</dt><dd><code>{baseline.revision}</code></dd></div><div><dt>运行中版本</dt><dd><code>{document.active_revision || '未提供'}</code></dd></div><div><dt>文件应用状态</dt><dd>{document.restart_required ? '已保存，待重启' : '文件版本与运行版本一致'}</dd></div></dl><div className="operations-editor-actions"><button className="button button-small button-secondary" type="button" disabled={busy || refreshing} onClick={() => void refresh().catch((error: unknown) => setLocalError(apiErrorMessage(error)))}><RefreshCw size={15} aria-hidden="true" />刷新文件版本（保留草稿）</button><button className="button button-small button-outline" type="button" disabled={busy || refreshing} onClick={() => setDiscarding(true)}>放弃草稿并载入最新</button></div></details>
     {discarding ? <div className="operations-confirm-inline" role="alert"><p>确认放弃当前草稿及参数修改？只有成功读取最新文件后才会替换编辑内容。</p><div className="operations-editor-actions"><button className="button button-danger button-small" type="button" disabled={busy} onClick={() => void reloadCurrent()}>确认放弃并载入最新</button><button className="button button-secondary button-small" type="button" disabled={busy} onClick={() => setDiscarding(false)}>取消放弃</button></div></div> : null}
+    {communicationProfiles && onRestartRequested ? <details className="configuration-restart-help"><summary>重启影响与停用检查</summary><p>重启后按已保存的串口、接收和发送开关运行。若要完全停用，请确认串口、接收任务、发送三项均为停用。未保存的草稿不会生效。</p></details> : null}
+    <div className="config-primary-actions configuration-actionbar" role="region" aria-label="配置校验与保存">
+      <div className="configuration-action-status"><strong>{editorStatus}</strong>{saveDisabledReason ? <small id={saveReasonId} role="status">保存暂不可用：{saveDisabledReason}</small> : <small>校验通过后可保存；保存本身不会重启。</small>}</div>
+      <div className="operations-editor-actions"><button className="button button-secondary" type="button" disabled={busy || !writable || targetChanged} onClick={() => void runValidation()}><ShieldCheck size={16} aria-hidden="true" />{validationStage ? '正在校验…' : '校验当前草稿'}</button><button className="button button-primary" type="button" disabled={!canSave} aria-describedby={saveDisabledReason ? saveReasonId : undefined} onClick={() => void saveDraft()}><Save size={16} aria-hidden="true" />{save.isPending ? '正在保存…' : '保存到下级'}</button>
+        {communicationProfiles && onRestartRequested ? <button className="button button-outline" type="button" disabled={!canSave} aria-describedby={saveDisabledReason ? saveReasonId : undefined} onClick={() => void saveDraft(true)}>保存并申请重启通信程序</button> : null}
+        {document.restart_required && onRestartRequested ? <button className="button button-secondary" type="button" disabled={dirty || busy || refreshing || stale || targetChanged || !writable} onClick={() => onRestartRequested({ name: document.name, revision: document.revision })}>前往进程页应用已保存配置</button> : null}
+      </div>
+      {document.restart_required && onRestartRequested ? <p className="configuration-apply-note">重启将应用此下级全部已保存配置，并影响全部站点与客户端；请在进程页核对目标。</p> : null}
+    </div>
   </section>;
 }

@@ -1,9 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
+import { operationsApi, type AcquisitionSnapshot } from '../api/operations';
+import { queryKeys } from '../api/queries';
 import type { DeviceVersion, DeviceVersionPage, Source } from '../api/types';
 import DeviceVersionsPage from './DeviceVersionsPage';
 
@@ -13,9 +15,10 @@ const rows: DeviceVersion[] = [
   { sourceId: 'lower-a', sourceName: '下级 A', sourceRevision: 7, rcdSoftwareVersion: '0.2.0', rcdBuildCommit: 'abc12345', portId: '/dev/ttyWCH0', portName: 'ttyWCH0', deviceId: '14', deviceName: '站点 14', configuredModuleType: 'unknown', detectedModuleType: 'unknown', typeMismatch: false, versionState: 'never_queried', stationRevision: '1', versionSupported: true, sourceOnline: true, cached: false, stale: false, portEnabled: true, portAppliedEnabled: true, portOpen: true, deviceReadEnabled: true, appliedDeviceReadEnabled: true, communicationOK: true, controlPending: false, pendingCommands: 0 },
 ];
 const versionPage: DeviceVersionPage = { items: rows, page: 1, pageSize: 50, total: 2, summary: { total: 2, domestic: 1, legacyRussian: 0, unknown: 1, mismatch: 0, failed: 0, offlineCached: 0, lowerSoftwareVersions: [{ softwareVersion: '0.2.0', buildCommit: 'abc12345', sourceCount: 1 }] } };
+let client: QueryClient;
 
 function setup(page = versionPage) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   vi.spyOn(api, 'deviceVersions').mockResolvedValue(page);
   vi.spyOn(api, 'sources').mockResolvedValue([source]);
   vi.spyOn(api, 'sourceTopology').mockResolvedValue({ sourceId: source.id, groupId: 'g1', supported: true, catalogState: 'Ready', revision: 1, schemaVersion: 1, ports: [{ portId: '/dev/ttyWCH7', portName: '另一页的串口', sendNodeId: '', sendMethodId: '', pointCount: 1, devices: [] }], calculationCount: 0, crossDeviceCalculationCount: 0, unassignedPointCount: 0 });
@@ -23,9 +26,97 @@ function setup(page = versionPage) {
   return userEvent.setup();
 }
 
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { client?.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('device version inventory', () => {
+  it('keeps a failed-refresh snapshot visible and locks every station action until a successful refresh', async () => {
+    const fetchMock = vi.fn(); vi.stubGlobal('fetch', fetchMock);
+    const user = setup();
+    await screen.findByRole('row', { name: /站点 12/ });
+    await user.click(screen.getByRole('checkbox', { name: '选择当前页全部站点' }));
+    expect(screen.getByRole('button', { name: '批量设置类型' })).toBeEnabled();
+    vi.mocked(api.deviceVersions).mockRejectedValue(new Error('版本读取中断'));
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await screen.findByText('版本列表刷新失败，保留上次成功快照');
+    const row = within(screen.getByRole('row', { name: /站点 12/ }));
+    expect(row.getByText('V1.4')).toBeInTheDocument();
+    expect(row.getByText('版本有效')).toBeInTheDocument();
+    expect(screen.getByText(/版本列表最近成功读取/)).toHaveTextContent('上次成功快照，不代表当前在线状态');
+    expect(screen.getByRole('checkbox', { name: '选择当前页全部站点' })).toBeDisabled();
+    expect(row.getByRole('checkbox')).toBeDisabled();
+    expect(row.getByRole('button', { name: '设置类型' })).toBeDisabled();
+    expect(row.getByRole('button', { name: '查询版本' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '批量设置类型' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '查询国产版本' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '导出当前页 CSV' })).toBeEnabled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.mocked(api.deviceVersions).mockResolvedValue(versionPage);
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => expect(row.getByRole('button', { name: '查询版本' })).toBeEnabled());
+    expect(screen.getByRole('checkbox', { name: '选择当前页全部站点' })).toBeEnabled();
+    await waitFor(() => expect(screen.queryByText('版本列表刷新失败，保留上次成功快照')).not.toBeInTheDocument());
+    expect(screen.getByText(/版本列表最近成功读取/)).not.toHaveTextContent('上次成功快照');
+  });
+
+  it.each(['query', 'set_type'] as const)('invalidates an open %s confirmation after a failed read and requires reopening the latest target', async (action) => {
+    const result = { source_id: source.id, source_revision: source.revision, schema_version: 1, revision: 'runtime-2', station_revision: '3', ports: [{ port_id: rows[0].portId, port_name: rows[0].portName, enabled: true, applied_enabled: true, open: true, devices: [{ device_id: rows[0].deviceId, name: rows[0].deviceName, configured_module_type: 'domestic' as const, read_enabled: true, applied_read_enabled: true, communication_ok: true, version_state: 'success' }] }] };
+    const write = action === 'query' ? vi.spyOn(operationsApi, 'queryDeviceVersion').mockResolvedValue(result) : vi.spyOn(operationsApi, 'deviceModuleType').mockResolvedValue(result);
+    const user = setup();
+    const row = within(await screen.findByRole('row', { name: /站点 12/ }));
+    const open = async () => {
+      await user.click(row.getByRole('button', { name: action === 'query' ? '查询版本' : '设置类型' }));
+      await user.click(screen.getByRole('checkbox', { name: action === 'query' ? '我确认对所选国产站点发送版本查询' : '我确认这些站点为国产模块，并允许下级发送一次版本请求' }));
+    };
+    const submitName = action === 'query' ? '开始查询' : '确认保存';
+    await open(); expect(screen.getByRole('button', { name: submitName })).toBeEnabled();
+    vi.mocked(api.deviceVersions).mockRejectedValue(new Error('版本列表暂不可用'));
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.allDeviceVersions }); });
+    await waitFor(() => expect(screen.getByRole('button', { name: submitName })).toBeDisabled());
+    expect(screen.getByText(/原确认已失效/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: submitName }));
+    expect(write).not.toHaveBeenCalled();
+    vi.mocked(api.deviceVersions).mockResolvedValue({ ...versionPage, items: rows.map((entry) => ({ ...entry, stationRevision: '2' })) });
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.allDeviceVersions }); });
+    await waitFor(() => expect(screen.getByRole('button', { name: submitName })).toBeDisabled());
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    await open(); await user.click(screen.getByRole('button', { name: submitName }));
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    expect(write.mock.calls[0].slice(0, 4)).toEqual([{ id: source.id, revision: source.revision }, '2', rows[0].portId, rows[0].deviceId]);
+  });
+
+  it.each(['query', 'set_type'] as const)('never revives an invalidated %s batch after reads recover before its first request completes', async (action) => {
+    const inventory = { ...versionPage, items: rows.map((row) => ({ ...row, configuredModuleType: 'domestic' as const })) };
+    const result: AcquisitionSnapshot = { source_id: source.id, source_revision: source.revision, schema_version: 1, revision: 'runtime-2', station_revision: '2', ports: [{ port_id: rows[0].portId, port_name: rows[0].portName, enabled: true, applied_enabled: true, open: true, devices: rows.map((row) => ({ device_id: row.deviceId, name: row.deviceName, configured_module_type: 'domestic' as const, read_enabled: true, applied_read_enabled: true, communication_ok: true, version_state: 'success' })) }] };
+    let finishFirst!: (value: AcquisitionSnapshot) => void;
+    const write = action === 'query' ? vi.spyOn(operationsApi, 'queryDeviceVersion') : vi.spyOn(operationsApi, 'deviceModuleType');
+    write.mockImplementationOnce(() => new Promise<AcquisitionSnapshot>((resolve) => { finishFirst = resolve; })).mockResolvedValue({ ...result, station_revision: '10' });
+    const user = setup(inventory);
+    await screen.findByRole('row', { name: /站点 12/ });
+    const startBatch = async () => {
+      await user.click(screen.getByRole('checkbox', { name: '选择当前页全部站点' }));
+      await user.click(screen.getByRole('button', { name: action === 'query' ? '查询国产版本 (2)' : '批量设置类型' }));
+      if (action === 'query') await user.click(screen.getByRole('checkbox', { name: '我确认对所选国产站点发送版本查询' }));
+      else await user.selectOptions(screen.getByRole('combobox', { name: '模块类型' }), 'legacy_russian');
+      await user.click(screen.getByRole('button', { name: action === 'query' ? '开始查询' : '确认保存' }));
+    };
+    await startBatch();
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    vi.mocked(api.deviceVersions).mockRejectedValue(new Error('批次核对读取失败'));
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.allDeviceVersions }); });
+    await screen.findByText('版本列表刷新失败，保留上次成功快照');
+    vi.mocked(api.deviceVersions).mockResolvedValue({ ...inventory, items: inventory.items.map((row) => ({ ...row, stationRevision: '9' })) });
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.allDeviceVersions }); });
+    await waitFor(() => expect(screen.queryByText('版本列表刷新失败，保留上次成功快照')).not.toBeInTheDocument());
+    await act(async () => { finishFirst(result); });
+    await screen.findByText('版本列表读取失败，未继续提交；请刷新后重新核对目标');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(within(screen.getByRole('row', { name: /站点 14/ })).getByText('版本列表读取失败，未继续提交；请刷新后重新核对目标')).toBeInTheDocument();
+    await startBatch();
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(3));
+    expect(write.mock.calls[1][1]).toBe('9');
+  });
+
   it('does not rebase and repeat a confirmed station write after a revision conflict', async () => {
     const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
     const snapshot = { source_id: 'lower-a', source_revision: 7, schema_version: 1, revision: '1', station_revision: '2', status: 'Applied', ports: [{ port_id: '/dev/ttyWCH0', devices: [{ device_id: '14', configured_module_type: 'legacy_russian' }] }] };

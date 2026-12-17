@@ -1,5 +1,5 @@
 import { sourceCanFlow, type Activity, type FlowSession, type FlowSource, type TraceFrame } from './model';
-import { along, burstSize, clamp, easeOut, fract, hash, INK, partial, RECENT_MS, SCENE_HEIGHT, SCENE_WIDTH, SceneBase, sheet, SHIFT_S, track, withAlpha, type Point, type SceneCalculation, type SceneFrame, type Shift, type Tone, type Track, type View } from './sceneKit';
+import { along, burstSize, clamp, easeOut, hash, INK, partial, RECENT_MS, SCENE_HEIGHT, SCENE_WIDTH, SceneBase, sheet, SHIFT_S, track, type Point, type SceneCalculation, type SceneFrame, type Shift, type Tone, type Track, type View } from './sceneKit';
 
 // Scene units, shared with the percentages in FlowMatrix.tsx: row labels end at labelRight, the
 // throughput trace runs traceLeft → traceRight (newest at the right), the manager frame holds the
@@ -218,10 +218,6 @@ export class MatrixScene extends SceneBase {
     ctx.moveTo(x0,y0+cut+16*u);ctx.lineTo(x0,y0+cut);ctx.lineTo(x0+cut,y0);ctx.lineTo(x0+cut+16*u,y0);
     ctx.moveTo(x1,y1-cut-16*u);ctx.lineTo(x1,y1-cut);ctx.lineTo(x1-cut,y1);ctx.lineTo(x1-cut-16*u,y1);ctx.stroke();
     for(const column of this.columns){ctx.globalAlpha=drawn;ctx.fillStyle=INK.plate;ctx.fillRect(column.x-3*u,y0-2*u,6*u,4*u);ctx.strokeStyle=INK.rule;ctx.lineWidth=u;ctx.strokeRect(column.x-3*u,y0-2*u,6*u,4*u);}
-    // Decorative scan line sweeping across the matrix.
-    const scan=x0+fract(this.clock*.05)*(x1-x0),beam=ctx.createLinearGradient(scan-80*u,0,scan,0);
-    beam.addColorStop(0,withAlpha(accent,0));beam.addColorStop(1,withAlpha(accent,.03));
-    ctx.globalAlpha=drawn;ctx.fillStyle=beam;ctx.fillRect(scan-80*u,y0,80*u,y1-y0);ctx.fillStyle=withAlpha(accent,.12);ctx.fillRect(scan-.5*u,y0,u,y1-y0);
   }
 
   // One waveform column per received snapshot, mirrored about the row baseline; height follows

@@ -16,9 +16,13 @@ import (
 	"time"
 
 	"rcd_manager/internal/domain"
+	"rcd_manager/internal/localnet"
 )
 
 type Config struct {
+	LocalHostIP         string
+	MaintenanceLoopback bool
+	Communicate         bool
 	InstanceID          string
 	Executable          string
 	WorkDir             string
@@ -44,9 +48,13 @@ func Load(args []string) (Config, error) {
 	cfg.HostReleaseDir = os.Getenv("RCD_AGENT_HOST_RELEASE_DIR")
 	cfg.RemoteManagers = os.Getenv("RCD_AGENT_REMOTE_MANAGERS")
 	fs := flag.NewFlagSet("rcd-manager agent run", flag.ContinueOnError)
+	fs.StringVar(&cfg.LocalHostIP, "local-host-ip", os.Getenv("RCD_AGENT_LOCAL_HOST_IP"), "explicit machine IP routed through loopback; preserves durable maintenance identity")
+	fs.BoolVar(&cfg.MaintenanceLoopback, "maintenance-loopback", os.Getenv("RCD_AGENT_MAINTENANCE_LOOPBACK") == "true", "dial the configured local child through loopback without changing its durable identity")
 	// Only these lower path options are exposed locally. HTTP cannot provide
 	// child arguments, and omitted options retain the legacy lower defaults.
 	var lowerPaths [4]string
+	var communicateConfig string
+	fs.StringVar(&communicateConfig, "communicate-config-file", "", "fixed communication config file; uses communication CLI, never HTTP-supplied arguments")
 	pathNames := []string{"config", "state", "pki", "log"}
 	for i, name := range pathNames {
 		fs.StringVar(&lowerPaths[i], "lower-"+name+"-dir", "", "fixed lower "+name+" directory (must exist)")
@@ -74,6 +82,10 @@ func Load(args []string) (Config, error) {
 	}
 	var pathErr error
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "communicate-config-file" && strings.TrimSpace(communicateConfig) == "" {
+			pathErr = errors.New("--communicate-config-file cannot be empty")
+			return
+		}
 		for i, name := range pathNames {
 			if f.Name != "lower-"+name+"-dir" || pathErr != nil {
 				continue
@@ -97,11 +109,30 @@ func Load(args []string) (Config, error) {
 				pathErr = fmt.Errorf("--%s: %w", f.Name, err)
 				return
 			}
+			if communicateConfig != "" && name == "config" {
+				pathErr = errors.New("communicate-config-file and lower-config-dir are mutually exclusive")
+				return
+			}
 			cfg.Arguments = append(cfg.Arguments, "--"+name+"-dir", path)
 		}
 	})
 	if pathErr != nil {
 		return Config{}, pathErr
+	}
+	if communicateConfig != "" {
+		cfg.Communicate = true
+		path, err := filepath.Abs(communicateConfig)
+		if err == nil {
+			path, err = filepath.EvalSymlinks(path)
+		}
+		if err != nil {
+			return Config{}, fmt.Errorf("communication config: %w", err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return Config{}, errors.New("communication config must be a regular file")
+		}
+		cfg.Arguments = append([]string{"run", "--config", path}, cfg.Arguments...)
 	}
 	return cfg.normalized()
 }
@@ -195,15 +226,51 @@ func (cfg Config) normalized() (Config, error) {
 			return Config{}, errors.New("maintenance requires a fixed OPC endpoint and gateway instance identity")
 		}
 		ip := net.ParseIP(u.Hostname())
-		if ip == nil || !ip.IsLoopback() || validateAddress(u.Host, false) != nil {
-			return Config{}, errors.New("maintenance endpoint must use an explicit loopback IP and port")
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
+			(!cfg.Communicate && !ip.IsLoopback()) || validateAddress(u.Host, false) != nil {
+			return Config{}, errors.New("maintenance endpoint must use an explicit local IP and port (acquisition requires loopback)")
 		}
 	}
 	if cfg.StopTimeout <= 0 || cfg.StopTimeout > 5*time.Minute || cfg.StartTimeout <= 0 || cfg.StartTimeout > 5*time.Minute || cfg.StartGrace <= 0 || cfg.StartGrace > cfg.StartTimeout {
 		return Config{}, errors.New("agent timeouts must be positive, at most five minutes, and start grace must fit the start timeout")
 	}
+	if err := localnet.Validate(cfg.LocalHostIP); err != nil {
+		return Config{}, err
+	}
+	// Validate all permanent configuration errors before classifying a missing
+	// NIC address as temporary. No files or child processes have been created.
+	if cfg.MaintenanceEndpoint != "" {
+		if err := localMaintenanceAddress(cfg.maintenanceDialEndpoint(), net.InterfaceAddrs); err != nil {
+			return Config{}, err
+		}
+	}
 	cfg.Arguments = append([]string(nil), cfg.Arguments...)
 	return cfg, nil
+}
+
+// Transport addresses are separate from the persisted maintenance identity.
+// This option is installed locally, never accepted from a remote operation.
+func (cfg Config) maintenanceDialEndpoint() string {
+	endpoint := localnet.Endpoint(cfg.MaintenanceEndpoint, cfg.LocalHostIP)
+	if cfg.MaintenanceLoopback && endpoint != "" {
+		u, err := url.Parse(endpoint)
+		if err == nil {
+			u.Host = net.JoinHostPort("127.0.0.1", u.Port())
+			return u.String()
+		}
+	}
+	return endpoint
+}
+
+func (cfg Config) readinessDialAddress() string {
+	address := localnet.Address(cfg.ReadyAddress, cfg.LocalHostIP)
+	if cfg.MaintenanceLoopback && address != "" {
+		_, port, err := net.SplitHostPort(address)
+		if err == nil {
+			return net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	return address
 }
 
 func validateAddress(address string, allowZero bool) error {

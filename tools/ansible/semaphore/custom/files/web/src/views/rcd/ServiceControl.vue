@@ -23,18 +23,23 @@
     </template>
     <p v-if="commonReason" class="muted">{{ commonReason }}</p>
     <v-dialog v-model="opened" max-width="600" :persistent="busy || !!pending">
-      <v-card>
+      <v-card v-if="confirmation">
         <v-card-title>
-          {{ labels[action] }}{{ componentTitle }}
+          {{ labels[confirmation.action] }}{{ confirmation.title }}
         </v-card-title>
         <v-card-text>
-          <p>{{ device.name }} · {{ device.address }}</p>
-          <p>{{ isApplication ? genericDescriptions[action] : descriptions[action] }}</p>
-          <p v-if="!isApplication">排空超时或状态不明会保留原作业，不强杀、不自动重复执行。本操作不更换程序版本。</p>
+          <p>{{ confirmation.name }} · {{ confirmation.address }}</p>
+          <p>{{ confirmation.description }}</p>
+          <p v-if="!confirmation.application">排空超时或状态不明会保留原作业，不强杀、不自动重复执行。本操作不更换程序版本。</p>
           <p v-else>退出超时或状态不明会保留原作业，不自动强杀或重复执行。本操作不升级软件，不校验内部设备事务。</p>
           <v-alert v-if="error" type="error" text role="alert">{{ error }}</v-alert>
+          <v-alert v-if="confirmationReason" type="warning" text role="alert">
+            {{ confirmationReason }} 请关闭此窗口，核对最新状态后重新确认。
+          </v-alert>
           <v-alert v-if="pending && !busy" type="warning" text>
-            尚未收到确认，目标已锁定。请确认原请求结果，勿新建重复操作。
+            目标已锁定。“确认原请求结果”只查询原编号，不会重复启停。
+            退出不会取消原操作。在本标签页的设备、软件包或操作任务页可继续查询。
+            <div>原请求编号 <code>{{ key }}</code></div>
           </v-alert>
           <p v-if="loginRequired">
             <a href="/auth/login" target="_blank" rel="noopener noreferrer">重新登录</a>
@@ -46,18 +51,21 @@
               target="_blank" rel="noopener noreferrer">在新标签页查看原操作任务</a>；
             不要另建启停请求。
           </p>
-          <v-checkbox v-model="paused" :disabled="busy || !!pending"
+          <v-checkbox v-model="paused" :disabled="busy || !!pending || !!confirmationReason"
             label="已确认本次暂停相关控制命令，允许执行所列操作" />
-          <v-checkbox v-if="isApplication" v-model="applicationConfirmed"
-            :disabled="busy || !!pending"
+          <v-checkbox v-if="confirmation.application" v-model="applicationConfirmed"
+            :disabled="busy || !!pending || !!confirmationReason"
             label="已完成必要配置，并确认本次启停安全；平台不核实设备事务排空" />
         </v-card-text>
         <v-card-actions>
-          <v-btn text :disabled="busy || !!pending" @click="opened = false">取消</v-btn><v-spacer />
+          <v-btn text :disabled="busy" @click="close">
+            {{ pending ? '退出查询' : '取消' }}
+          </v-btn>
+          <v-spacer />
           <v-btn color="primary" depressed :loading="busy"
-            :disabled="busy || (!pending && (!paused || (isApplication && !applicationConfirmed)))"
+            :disabled="!canSubmit"
             @click="submit">
-            {{ pending ? '确认原请求结果' : `确认${labels[action]}` }}
+            {{ pending ? '确认原请求结果' : `确认${labels[confirmation.action]}` }}
           </v-btn>
         </v-card-actions>
       </v-card>
@@ -65,16 +73,21 @@
   </section>
 </template>
 <script>
-import axios from 'axios';
+import receiptStore from './operationReceipt';
 
 export default {
   props: {
-    projectId: Number, device: Object, component: String, allowed: Boolean, application: Object,
+    receipt: { type: Object, required: true },
+    projectId: Number,
+    device: Object,
+    component: String,
+    allowed: Boolean,
+    application: Object,
   },
   data() {
     return {
       opened: false,
-      action: '',
+      confirmation: null,
       paused: false,
       applicationConfirmed: false,
       busy: false,
@@ -104,7 +117,41 @@ export default {
   },
   mounted() { this.updateClock(); },
   beforeDestroy() { this.generation += 1; clearTimeout(this.clockTimer); },
+  watch: {
+    receipt() {
+      this.generation += 1;
+      this.busy = false;
+      this.close();
+    },
+    confirmationReason(reason) {
+      if (reason) this.resetConsent();
+    },
+    projectId() {
+      this.generation += 1;
+      this.busy = false;
+      this.close();
+    },
+  },
   computed: {
+    confirmationReason() {
+      const original = this.confirmation;
+      if (!this.opened || !original || this.pending) return '';
+      const d = this.device;
+      if (original.project !== this.projectId || original.id !== d.id
+        || original.revision !== d.revision || original.component !== this.component
+        || original.address !== d.address || original.name !== d.name
+        || original.title !== this.componentTitle || original.template !== d.control_template_id) {
+        return '目标机器、组件或绑定版本已变化。';
+      }
+      if (this.now - original.checkedAt > 180000) return '确认时的设备检查已过期。';
+      return this.reason(original.action);
+    },
+    canSubmit() {
+      if (!this.opened || !this.confirmation || this.busy) return false;
+      if (this.pending) return true;
+      return !this.confirmationReason && this.paused
+        && (!this.confirmation.application || this.applicationConfirmed);
+    },
     isApplication() {
       return !['lower', 'manager', 'agent', 'communicate'].includes(this.component)
         && this.application?.component === this.component;
@@ -119,6 +166,7 @@ export default {
     commonReason() {
       if (!['manager', 'agent'].includes(this.component) && !this.isApplication) return '该组件不提供此处的直接启停操作。';
       if (!this.allowed) return '当前账号没有执行任务权限。';
+      if (receiptStore.blocked(this.receipt)) return receiptStore.blocked(this.receipt);
       if (!this.device.control_template_id) return '尚未接入安全服务控制，请由维护人员完成接入。';
       if (this.device.active_operation_id) return '本机有进行中或待确认的作业，请查看原操作记录。';
       if (this.device.state !== 'checked') return '需要先获得近期成功的软件状态检查。';
@@ -145,47 +193,102 @@ export default {
       return '';
     },
     open(action) {
-      if (this.reason(action) || this.pending) return;
-      this.action = action; this.error = ''; this.paused = false; this.applicationConfirmed = false;
+      if (this.busy || this.opened || this.pending || this.reason(action)) return;
+      this.confirmation = {
+        project: this.projectId,
+        id: this.device.id,
+        revision: this.device.revision,
+        name: this.device.name,
+        address: this.device.address,
+        template: this.device.control_template_id,
+        checkedAt: Date.parse(this.device.last_success_at),
+        component: this.component,
+        title: this.componentTitle,
+        application: this.isApplication,
+        description: this.isApplication
+          ? this.genericDescriptions[action] : this.descriptions[action],
+        action,
+      };
+      this.error = '';
+      this.resetConsent();
       this.knownOperationId = '';
       this.key = ''; this.loginRequired = false; this.opened = true;
     },
+    close() {
+      if (this.busy) return;
+      this.opened = false;
+      this.pending = null;
+      this.confirmation = null;
+      this.key = '';
+      this.resetConsent();
+    },
+    resetConsent() {
+      this.paused = false;
+      this.applicationConfirmed = false;
+    },
     async submit() {
-      if (this.busy || (!this.pending && (!this.paused || this.reason(this.action)
-        || (this.isApplication && !this.applicationConfirmed)))) return;
-      const retry = !!this.pending;
-      if (!this.key) this.key = Array.from(crypto.getRandomValues(new Uint8Array(20)), (v) => v.toString(16).padStart(2, '0')).join('');
-      if (!this.pending) {
-        this.pending = {
+      // Timers may have been throttled while the tab was in the background.
+      this.now = Math.max(this.now, Date.now());
+      if (!this.canSubmit) {
+        if (this.confirmationReason) this.resetConsent();
+        return;
+      }
+      const original = this.confirmation;
+      const lookup = !!this.pending;
+      const { receipt } = this;
+      let body;
+      if (!lookup) {
+        this.key = receiptStore.reserve(receipt, original.project);
+        if (!this.key) {
+          this.resetConsent();
+          this.error = receiptStore.blocked(receipt) || '项目已切换，请重新确认。';
+          return;
+        }
+        this.pending = { action: original.action };
+        body = {
           kind: 'service_control',
-          component: this.component,
-          action: this.action,
+          component: original.component,
+          action: original.action,
           commands_paused: true,
-          targets: [{ device_id: this.device.id, revision: this.device.revision }],
+          targets: [{ device_id: original.id, revision: original.revision }],
         };
       }
-      const body = this.pending; const project = this.projectId;
+      const { project } = original;
+      const { key } = this;
       const generation = this.generation;
+      const current = () => generation === this.generation && project === this.projectId
+        && receipt === this.receipt && key === this.key;
       this.busy = true; this.error = '';
       try {
-        const { data } = await axios.post(
-          `/api/project/${project}/rcd/operations`,
-          body,
-          { headers: { 'If-Match': `"${body.targets[0].revision}"`, 'Idempotency-Key': this.key }, timeout: 30000 },
-        );
-        if (generation !== this.generation || project !== this.projectId) return;
+        const { data } = lookup
+          ? await receiptStore.lookup(receipt, key)
+          : await receiptStore.create(receipt, key, body, original.revision);
+        if (!current()) return;
+        receiptStore.verify(receipt, data);
+        receiptStore.clear(receipt, key);
         this.pending = null; this.opened = false;
-        if (project === this.projectId) this.$router.push({ path: `/project/${project}/rcd/operations`, query: { operation: data.id } });
+        this.$router.push({
+          path: `/project/${project}/rcd/operations`,
+          query: { operation: data.id },
+        });
       } catch (e) {
-        if (generation !== this.generation || project !== this.projectId) return;
+        if (!current()) return;
         const operationId = e.response?.data?.operation_id;
         if (/^[a-f0-9]{64}$/.test(operationId || '')) this.knownOperationId = operationId;
-        if (!retry && !this.knownOperationId
-          && [400, 401, 403, 409, 422, 428].includes(e.response?.status)) { this.pending = null; this.key = ''; }
+        if (!lookup && !this.knownOperationId
+          && [400, 401, 403, 409, 422, 428].includes(e.response?.status)) {
+          receiptStore.clear(receipt, key);
+          this.pending = null;
+          this.key = '';
+          this.resetConsent();
+        }
         this.loginRequired = e.response?.status === 401;
-        this.error = e.response?.data?.error || '请求未确认；请确认原请求结果，不要重复启停。';
+        this.error = lookup && e.response?.status === 404
+          ? '尚未查到当前账号的原请求，请稍后再次查询，不要重复提交。'
+          : e.response?.data?.error || '请求未确认；请确认原请求结果，不要重复启停。';
       } finally {
-        if (generation === this.generation && project === this.projectId) this.busy = false;
+        if (!lookup) receipt.sending = false;
+        if (generation === this.generation && receipt === this.receipt) this.busy = false;
       }
     },
   },

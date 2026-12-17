@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { prepareView, prepareDefinition } = require('./ui_state_helpers.cjs');
 
 function deferred() {
   let resolve; let reject;
@@ -21,9 +22,11 @@ function component(name, axios = {}) {
     HostEnrollment: {}, clearTimeout() {}, setTimeout() { return 1; },
     sessionStorage: { getItem(key) { return stored.get(key) || null; }, setItem(key, val) { stored.set(key, val); } },
   };
+  prepareView(context);
   vm.runInNewContext(script, context, { filename: `${name}.vue` });
-  const definition = context.module.exports;
+  const definition = prepareDefinition(context);
   const state = { ...definition.data(), projectId: 1, value: true, allowed: true,
+    receipt: context.receiptStore.open(1, 7),
     initialDevice: null, initialSetupId: '', components: [],
     $route: { query: {} }, $router: { async replace() {} }, $emit(...args) { events.push(args); },
     $nextTick(fn) { return fn(); }, can() { return true; },
@@ -85,9 +88,10 @@ test('record search and page-size changes begin from page one, even after a fail
   await s.loadHostSetups(); await s.loadHostSetups(2);
   s.hostSetupSearch = '  192.168.10.99  '; s.hostSetupFilter = 'unknown';
   s.hostSetupPageSize = 50; fail = true;
-  await s.loadHostSetups(1); await s.loadHostSetups(3);
+  await s.searchHostSetups(); s.hostSetupSearch = 'new draft'; await s.loadHostSetups(3);
   assert.equal(queries.at(-1).page, 1);
   assert.equal(queries.at(-1).q, '192.168.10.99');
+  assert.equal(s.hostSetupSearch, 'new draft');
   assert.equal(queries.at(-1).state, 'unknown'); assert.equal(queries.at(-1).page_size, 50);
 });
 
@@ -147,6 +151,10 @@ test('binding provides actionable disable reasons and expires without receiving 
   assert.equal(s.blockedReason, '');
   s.device.active_operation_id = 'unresolved'; assert.match(s.blockedReason, /原任务/);
   s.device.active_operation_id = ''; s.now += 181000;
+  s.form.name = '离线改显示名称';
+  assert.equal(s.nameOnly, true); assert.equal(s.blocked, false);
+  s.form.agent_url = 'http://192.168.10.46:8091';
+  assert.equal(s.nameOnly, false);
   assert.match(s.blockedReason, /180秒/); assert.equal(s.blocked, true);
 });
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Download, RefreshCw, Search, Settings2, XCircle } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
@@ -48,6 +48,15 @@ export default function DeviceVersionsPage() {
   const [queryConfirmed, setQueryConfirmed] = useState(false);
   const [rowOperations, setRowOperations] = useState<Map<string, RowOperation>>(() => new Map());
   const [batchRunning, setBatchRunning] = useState(false);
+  const [dialogNeedsReview, setDialogNeedsReview] = useState(false);
+  const inventoryUnavailable = versionsQuery.isError || !versionsQuery.data;
+  const inventoryAvailable = useRef(false);
+  inventoryAvailable.current = !inventoryUnavailable;
+  const activeBatch = useRef<{ invalidated: boolean } | undefined>(undefined);
+  // A recovered read may authorize a new user confirmation, but must never
+  // revive a batch which lost its reviewed inventory while awaiting a request.
+  if (inventoryUnavailable && activeBatch.current) activeBatch.current.invalidated = true;
+  const dialogBlocked = inventoryUnavailable || dialogNeedsReview;
   const rows = versionsQuery.data?.items ?? [];
   const selectableRows = useMemo(() => rows.filter((row) => row.versionSupported && Boolean(row.stationRevision)), [rows]);
   const pageKeys = useMemo(() => new Set(rows.map(versionKey)), [rows]);
@@ -60,6 +69,12 @@ export default function DeviceVersionsPage() {
   // Paging keeps the selection so a batch can span pages; any other filter change clears it.
   const selectionKey = useMemo(() => { const value = new URLSearchParams(searchParams); value.delete('page'); return value.toString(); }, [searchParams]);
   useEffect(() => { setSelected(new Map()); }, [selectionKey]);
+  useEffect(() => {
+    if (!versionsQuery.isError) return;
+    setSelected(new Map());
+    setTypeConfirmed(false); setQueryConfirmed(false);
+    setDialogNeedsReview(true);
+  }, [versionsQuery.isError]);
 
   const updateParams = (next: Record<string, string | number | undefined>) => {
     const updated = new URLSearchParams(searchParams);
@@ -75,7 +90,9 @@ export default function DeviceVersionsPage() {
   };
 
   const execute = async (targets: DeviceVersion[], action: 'set_type' | 'query', configuredType?: ModuleType) => {
-    if (targets.length === 0) return;
+    if (targets.length === 0 || !inventoryAvailable.current || dialogNeedsReview || activeBatch.current) return;
+    const batch = { invalidated: false };
+    activeBatch.current = batch;
     setBatchRunning(true);
     const bySource = new Map<string, DeviceVersion[]>();
     for (const target of uniqueVersions(targets)) {
@@ -86,6 +103,10 @@ export default function DeviceVersionsPage() {
     const jobs = [...bySource.values()].map((sourceRows) => async () => {
       let stationRevision = sourceRows[0].stationRevision;
       for (let index = 0; index < sourceRows.length; index += 1) {
+        if (batch.invalidated || !inventoryAvailable.current) {
+          for (const skipped of sourceRows.slice(index)) updateRowOperation(skipped, { state: 'warning', message: '版本列表读取失败，未继续提交；请刷新后重新核对目标' });
+          break;
+        }
         const row = sourceRows[index];
         updateRowOperation(row, { state: 'running', message: action === 'query' ? '正在读取版本…' : '正在保存类型…' });
         const input: DeviceVersionMutationInput = action === 'query'
@@ -132,6 +153,7 @@ export default function DeviceVersionsPage() {
         queryClient.invalidateQueries({ queryKey: queryKeys.allManagementAudit, refetchType: 'active' }),
       ]);
     } finally {
+      if (activeBatch.current === batch) activeBatch.current = undefined;
       setBatchRunning(false);
       setSelected(new Map());
     }
@@ -165,30 +187,32 @@ export default function DeviceVersionsPage() {
     <div className="device-version-batchbar">
       <span>已选择 <strong>{selected.size}</strong> 个站点{selected.size !== selectedOnPage.length ? `（当前页 ${selectedOnPage.length} 个）` : ''}</span>
       <div>
-        <button className="button button-small button-outline" type="button" disabled={selected.size === 0 || batchRunning} onClick={() => { setTypeTargets([...selected.values()]); setNextType('domestic'); setTypeConfirmed(false); }}>批量设置类型</button>
-        <button className="button button-small button-primary" type="button" disabled={selectableDomestic.length === 0 || batchRunning} title={selected.size > 0 && selectableDomestic.length === 0 ? '只有在线、启用且已配置为国产的站点可以查询' : undefined} onClick={() => { setQueryTargets(selectableDomestic); setQueryConfirmed(false); }}>查询国产版本{selectableDomestic.length ? ` (${selectableDomestic.length})` : ''}</button>
+        <button className="button button-small button-outline" type="button" disabled={inventoryUnavailable || selected.size === 0 || batchRunning} onClick={() => { setDialogNeedsReview(false); setTypeTargets([...selected.values()]); setNextType('domestic'); setTypeConfirmed(false); }}>批量设置类型</button>
+        <button className="button button-small button-primary" type="button" disabled={inventoryUnavailable || selectableDomestic.length === 0 || batchRunning} title={selected.size > 0 && selectableDomestic.length === 0 ? '只有在线、启用且已配置为国产的站点可以查询' : undefined} onClick={() => { setDialogNeedsReview(false); setQueryTargets(selectableDomestic); setQueryConfirmed(false); }}>查询国产版本{selectableDomestic.length ? ` (${selectableDomestic.length})` : ''}</button>
         <button className="button button-small button-secondary" type="button" disabled={selected.size === 0 || batchRunning} onClick={() => setSelected(new Map())}>清除选择</button>
       </div>
     </div>
 
     <section className="table-panel content-panel">
-      {versionsQuery.error ? <ErrorState error={versionsQuery.error} onRetry={() => void versionsQuery.refetch()} /> : versionsQuery.isPending && !versionsQuery.data ? <LoadingState label="正在读取全部下级设备版本…" /> : rows.length === 0 ? <EmptyState title="没有匹配的设备版本" description={params.query || sourceId || portId || moduleType || status ? '请调整搜索或筛选条件。' : '新版下级连接并完成站点发现后，设备会显示在这里。'} /> : <>
+      {versionsQuery.error ? versionsQuery.data ? <InlineNotice tone="warning"><p role="alert"><strong>版本列表刷新失败，保留上次成功快照</strong>。{apiErrorMessage(versionsQuery.error)}<button className="table-link" type="button" disabled={versionsQuery.isFetching} onClick={() => void versionsQuery.refetch()}>重试读取</button></p></InlineNotice> : <ErrorState error={versionsQuery.error} title="无法读取设备版本" onRetry={() => void versionsQuery.refetch()} /> : null}
+      {versionsQuery.data ? <p className={versionsQuery.isError ? 'text-warning' : 'operations-muted'} role="status">版本列表最近成功读取：{formatDateTime(new Date(versionsQuery.dataUpdatedAt).toISOString())}{versionsQuery.isError ? ' · 以下是上次成功快照，不代表当前在线状态；选择、设置类型和版本查询已锁定。成功刷新后请重新核对目标。' : ''}</p> : null}
+      {versionsQuery.isPending && !versionsQuery.data ? <LoadingState label="正在读取全部下级设备版本…" /> : !versionsQuery.data ? null : rows.length === 0 ? <EmptyState title="没有匹配的设备版本" description={params.query || sourceId || portId || moduleType || status ? '请调整搜索或筛选条件。' : '新版下级连接并完成站点发现后，设备会显示在这里。'} /> : <>
         <div className={`table-scroll${versionsQuery.isFetching ? ' is-refreshing' : ''}`}>
           <table className="data-table responsive-table device-version-table">
-            <thead><tr><th className="selection-column"><input type="checkbox" aria-label="选择当前页全部站点" checked={allPageSelected} disabled={selectableRows.length === 0} onChange={(event) => setSelected((previous) => togglePage(previous, selectableRows, event.target.checked))} /></th><th>下级</th><th>串口 / 站点</th><th>模块类型</th><th>版本</th><th>状态</th><th>最后查询</th><th>操作</th></tr></thead>
+            <thead><tr><th className="selection-column"><input type="checkbox" aria-label="选择当前页全部站点" checked={allPageSelected} disabled={inventoryUnavailable || batchRunning || selectableRows.length === 0} onChange={(event) => setSelected((previous) => togglePage(previous, selectableRows, event.target.checked))} /></th><th>下级</th><th>串口 / 站点</th><th>模块类型</th><th>版本</th><th>状态</th><th>最后查询</th><th>操作</th></tr></thead>
             <tbody>{rows.map((row) => {
               const key = versionKey(row);
               const operation = rowOperations.get(key);
-              const queryDisabledReason = queryDisabled(row);
+              const queryDisabledReason = inventoryUnavailable ? '版本列表刷新失败，请成功刷新后重新核对目标' : queryDisabled(row);
               return <tr key={key} className="virtual-row">
-                <td data-label="选择" className="selection-column"><input type="checkbox" aria-label={`选择 ${row.sourceName || row.sourceId} ${row.portId} ${row.deviceName || row.deviceId}`} checked={selected.has(key)} disabled={!row.versionSupported || !row.stationRevision} title={!row.versionSupported ? '此下级不支持设备版本管理' : !row.stationRevision ? '等待下级返回站点版本状态' : undefined} onChange={(event) => setSelected((previous) => toggleRow(previous, row, event.target.checked))} /></td>
+                <td data-label="选择" className="selection-column"><input type="checkbox" aria-label={`选择 ${row.sourceName || row.sourceId} ${row.portId} ${row.deviceName || row.deviceId}`} checked={selected.has(key)} disabled={inventoryUnavailable || batchRunning || !row.versionSupported || !row.stationRevision} title={inventoryUnavailable ? queryDisabledReason : !row.versionSupported ? '此下级不支持设备版本管理' : !row.stationRevision ? '等待下级返回站点版本状态' : undefined} onChange={(event) => setSelected((previous) => toggleRow(previous, row, event.target.checked))} /></td>
                 <td data-label="下级"><strong>{row.sourceName || row.sourceId}</strong><span className="sub-cell">{row.sourceId}</span>{!row.sourceOnline ? <span className="sub-cell text-warning">下级离线</span> : null}</td>
                 <td data-label="串口 / 站点"><strong>{row.portName || row.portId}</strong>{row.portName && row.portName !== row.portId ? <span className="sub-cell">{row.portId}</span> : null}<span className="sub-cell">{row.deviceName || '站点'} · {row.deviceId}</span>{row.sourceOnline && !row.communicationOK ? <span className="sub-cell text-warning">站点通信未确认</span> : null}</td>
                 <td data-label="模块类型"><strong>配置：{moduleTypeLabel(row.configuredModuleType)}</strong><span className={row.typeMismatch ? 'sub-cell text-bad' : 'sub-cell'}>实测：{moduleTypeLabel(row.detectedModuleType, true)}{row.typeMismatch ? ' · 不一致' : ''}</span></td>
                 <td data-label="版本"><span className="version-pair"><b>通信</b><VersionValue value={row.communicationModuleVersion} raw={row.communicationModuleVersionRaw} /></span><span className="version-pair"><b>PLC</b><VersionValue value={row.plcVersion} raw={row.plcVersionRaw} /></span></td>
                 <td data-label="状态"><VersionState row={row} />{row.versionPayload ? <span className="sub-cell version-payload">载荷：{row.versionPayload}</span> : null}{row.lastVersionError ? <span className="sub-cell text-bad version-error">{humanizeTechnicalMessage(row.lastVersionError)}</span> : null}</td>
                 <td data-label="最后查询">{formatDateTime(row.lastVersionAttemptAt)}{row.lastVersionSuccessAt && row.lastVersionSuccessAt !== row.lastVersionAttemptAt ? <span className="sub-cell">最近成功：{formatDateTime(row.lastVersionSuccessAt)}</span> : null}</td>
-                <td data-label="操作"><div className="device-version-actions"><button className="table-action-link" type="button" disabled={!row.versionSupported || !row.stationRevision || !row.sourceOnline || batchRunning} title={!row.versionSupported ? '此下级不支持设备版本管理' : !row.stationRevision ? '等待下级返回站点版本状态' : !row.sourceOnline ? '下级来源离线' : undefined} onClick={() => { setTypeTargets([row]); setNextType(row.configuredModuleType); setTypeConfirmed(false); }}><Settings2 size={13} aria-hidden="true" />设置类型</button><button className="table-action-link" type="button" disabled={Boolean(queryDisabledReason) || batchRunning} title={queryDisabledReason} onClick={() => { setQueryTargets([row]); setQueryConfirmed(false); }}><RefreshCw size={13} aria-hidden="true" />查询版本</button></div>{queryDisabledReason ? <span className="sub-cell operation-disabled-reason">{queryDisabledReason}</span> : null}{operation ? <RowOperationStatus operation={operation} /> : null}</td>
+                <td data-label="操作"><div className="device-version-actions"><button className="table-action-link" type="button" disabled={inventoryUnavailable || !row.versionSupported || !row.stationRevision || !row.sourceOnline || batchRunning} title={inventoryUnavailable ? queryDisabledReason : !row.versionSupported ? '此下级不支持设备版本管理' : !row.stationRevision ? '等待下级返回站点版本状态' : !row.sourceOnline ? '下级来源离线' : undefined} onClick={() => { setDialogNeedsReview(false); setTypeTargets([row]); setNextType(row.configuredModuleType); setTypeConfirmed(false); }}><Settings2 size={13} aria-hidden="true" />设置类型</button><button className="table-action-link" type="button" disabled={Boolean(queryDisabledReason) || batchRunning} title={queryDisabledReason} onClick={() => { setDialogNeedsReview(false); setQueryTargets([row]); setQueryConfirmed(false); }}><RefreshCw size={13} aria-hidden="true" />查询版本</button></div>{queryDisabledReason ? <span className="sub-cell operation-disabled-reason">{queryDisabledReason}</span> : null}{operation ? <RowOperationStatus operation={operation} /> : null}</td>
               </tr>;
             })}</tbody>
           </table>
@@ -198,14 +222,16 @@ export default function DeviceVersionsPage() {
       {!versionsQuery.error && versionsQuery.data && !rows.length ? <Pagination onPageSizeChange={(size) => updateParams({ size, page: 1 })} page={page} pageSize={PAGE_SIZE} total={versionsQuery.data.total} onPageChange={(nextPage) => updateParams({ page: nextPage })} /> : null}
     </section>
 
-    <Modal open={typeTargets.length > 0} title={typeTargets.length === 1 ? '设置站点模块类型' : `批量设置 ${typeTargets.length} 个站点`} description="类型保存到物理站点，不影响 OPC 分组或当前选源。" onClose={closeTypeDialog} footer={<><button className="button button-secondary" type="button" disabled={batchRunning} onClick={closeTypeDialog}>取消</button><button className="button button-primary" type="button" disabled={batchRunning || (nextType === 'domestic' && !typeConfirmed)} onClick={() => void execute(typeTargets, 'set_type', nextType).finally(closeTypeDialog)}>{batchRunning ? '正在保存…' : '确认保存'}</button></>}>
+    <Modal open={typeTargets.length > 0} title={typeTargets.length === 1 ? '设置站点模块类型' : `批量设置 ${typeTargets.length} 个站点`} description="类型保存到物理站点，不影响 OPC 分组或当前选源。" onClose={closeTypeDialog} footer={<><button className="button button-secondary" type="button" disabled={batchRunning} onClick={closeTypeDialog}>取消</button><button className="button button-primary" type="button" disabled={dialogBlocked || batchRunning || (nextType === 'domestic' && !typeConfirmed)} onClick={() => void execute(typeTargets, 'set_type', nextType).finally(closeTypeDialog)}>{batchRunning ? '正在保存…' : '确认保存'}</button></>}>
+      {dialogBlocked ? <InlineNotice tone="warning">版本列表未能保持有效读取，原确认已失效。请成功刷新后取消并重新打开操作，核对最新目标。</InlineNotice> : null}
       <label className="field"><span>模块类型</span><select value={nextType} disabled={batchRunning} onChange={(event) => { setNextType(event.target.value as ModuleType); setTypeConfirmed(false); }}><option value="unknown">未配置（不发送版本请求）</option><option value="legacy_russian">俄供原模块（不发送版本请求）</option><option value="domestic">国产自研模块</option></select></label>
       {nextType === 'domestic' ? <InlineNotice tone="warning">保存为国产后，下级会在安全轮询点主动查询一次版本号；同一串口仍保持严格串行。</InlineNotice> : <InlineNotice>未知和俄供类型不会发送地址 50 10 的版本查询。</InlineNotice>}
       {nextType === 'domestic' ? <label className="operations-check"><input type="checkbox" checked={typeConfirmed} onChange={(event) => setTypeConfirmed(event.target.checked)} />我确认这些站点为国产模块，并允许下级发送一次版本请求</label> : null}
       <TargetPreview rows={typeTargets} />
     </Modal>
 
-    <Modal open={queryTargets.length > 0} title={queryTargets.length === 1 ? '查询设备版本' : `查询 ${queryTargets.length} 个国产站点`} description="请求会插入正常轮询之间，不会并发占用同一物理串口。" onClose={closeQueryDialog} footer={<><button className="button button-secondary" type="button" disabled={batchRunning} onClick={closeQueryDialog}>取消</button><button className="button button-primary" type="button" disabled={!queryConfirmed || batchRunning} onClick={() => void execute(queryTargets, 'query').finally(closeQueryDialog)}>{batchRunning ? '正在查询…' : '开始查询'}</button></>}>
+    <Modal open={queryTargets.length > 0} title={queryTargets.length === 1 ? '查询设备版本' : `查询 ${queryTargets.length} 个国产站点`} description="请求会插入正常轮询之间，不会并发占用同一物理串口。" onClose={closeQueryDialog} footer={<><button className="button button-secondary" type="button" disabled={batchRunning} onClick={closeQueryDialog}>取消</button><button className="button button-primary" type="button" disabled={dialogBlocked || !queryConfirmed || batchRunning} onClick={() => void execute(queryTargets, 'query').finally(closeQueryDialog)}>{batchRunning ? '正在查询…' : '开始查询'}</button></>}>
+      {dialogBlocked ? <InlineNotice tone="warning">版本列表未能保持有效读取，原确认已失效。请成功刷新后取消并重新打开操作，核对最新目标。</InlineNotice> : null}
       <InlineNotice tone="warning">查询使用现场串口。单站超时不会自动重试，最后成功版本会保留并标记过期。</InlineNotice>
       <label className="operations-check"><input type="checkbox" checked={queryConfirmed} onChange={(event) => setQueryConfirmed(event.target.checked)} />我确认对所选国产站点发送版本查询</label>
       <TargetPreview rows={queryTargets} />

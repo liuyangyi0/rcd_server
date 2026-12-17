@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -112,10 +112,9 @@ it('coalesces command events into the existing read instead of restarting it rep
   await waitFor(() => expect(commands).toHaveBeenCalledTimes(2));
   act(() => { for (let i = 0; i < 20; i++) TestEventSource.instances[0].emit('command.changed'); });
   expect(commands).toHaveBeenCalledTimes(2);
-  await act(async () => { next.reject(new Error('read failed during event burst')); });
-  await screen.findByText(/保留上次读取的命令记录/);
+  await act(async () => { next.resolve(commandPage('Waiting')); });
   expect(screen.getByRole('table')).toBe(table);
-  act(() => { TestEventSource.instances[0].emit('command.changed'); });
+  await within(table).findByText('成功');
   await waitFor(() => expect(commands).toHaveBeenCalledTimes(3));
   await waitFor(() => expect(screen.queryByText(/保留上次读取的命令记录/)).not.toBeInTheDocument());
 });
@@ -150,4 +149,16 @@ it('synchronizes the search editor with browser back and forward navigation', as
   await user.click(screen.getByRole('button', { name: '测试前进' }));
   await waitFor(() => expect(screen.getByTestId('command-search-location')).toHaveTextContent('?q=second'));
   expect(search).toHaveValue('second');
+});
+
+it('never shows the previous rows under a new filter while the server is busy', async () => {
+  const next = deferred<PageResult<CommandAudit>>();
+  vi.spyOn(api, 'commands').mockResolvedValueOnce(commandPage('Received')).mockReturnValueOnce(next.promise);
+  const { user } = setup();
+  await screen.findByText('ttyWCH5_Send');
+  await user.selectOptions(screen.getByLabelText('结果'), 'Failed');
+  expect(screen.queryByText('ttyWCH5_Send')).toBeNull();
+  expect(screen.getByText('正在加载…')).toBeVisible();
+  await act(async () => next.resolve(commandPage('Failed')));
+  expect(await screen.findByRole('row', { name: /ttyWCH5_Send/ })).toHaveTextContent('失败');
 });

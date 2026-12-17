@@ -1,0 +1,21 @@
+---
+- name: Use same-origin platform resources without a fixed IP
+  hosts: rcd46
+  gather_facts: false
+  tasks:
+    - name: Require current maintenance authorization
+      ansible.builtin.assert:
+        that:
+          - rcd_local_network.commands_paused is sameas true
+          - ansible_play_hosts_all | length == 1
+    - name: Schedule platform update after this native task is recorded
+      become: true
+      ansible.builtin.command:
+        argv:
+          - systemd-run
+          - --unit=rcd-platform-origin-20261110
+          - --on-active=10s
+          - /opt/semaphore/venv/bin/python3
+          - "{{ playbook_dir }}/../release/identity_platform_install.py"
+          - --same-origin
+        expand_argument_vars: false

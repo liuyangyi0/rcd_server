@@ -5,6 +5,7 @@ import { useLowerLogs } from '../../api/lowerLogs';
 import { EmptyState, ErrorState, LoadingState } from '../../components/PageState';
 import { Pagination } from '../../components/Pagination';
 import { formatDateTime } from '../../lib/format';
+import { evidenceLabel, resendCount } from './commandEvidence';
 
 interface Summary {
   schema_version: number; ack_id: string | null; port_id: string; device_id: string;
@@ -13,12 +14,6 @@ interface Summary {
   result: string; last_error: string; duration_ms: number;
   failure_count: number; failures: { attempt: number; reason: string }[];
 }
-
-const reasons: Record<string, string> = {
-  ack_timeout: '等待 ACK 超时', ack_mismatch: '收到数据但未匹配 00 50 50',
-  ack_io_error: '读取 ACK 时串口 I/O 错误', port_not_open: '串口未打开',
-  write_failed: '串口发送失败（可能只写出部分字节）', deadline_expired: '命令执行期限已到',
-};
 
 export function parseCommandSummary(message: string): Summary | undefined {
   try {
@@ -67,9 +62,9 @@ export default function SerialCommandAttempts() {
           <td data-label="串口 / 站点">{value.port_id}<span className="sub-cell">站点 {value.device_id}</span></td>
           <td data-label="下级命令编号" title={`来源 ${sourceId}；启动 ${event.bootId}；事件 ${event.sequence}`}>{value.ack_id ?? '无编号'}<span className="sub-cell">启动：{event.bootId}</span></td>
           <td data-label="命令报文"><code className="command-payload">{value.request}</code>{value.request_truncated && <span className="sub-cell">仅前 256 字节 / 共 {value.request_bytes} 字节</span>}</td>
-          <td data-label="发送 / 补发" className={retried ? 'text-warning' : ''}><strong>发送 {value.sent_count} 次 · 补发 {Math.max(0, value.sent_count - 1)} 次</strong><span className="sub-cell">尝试 {value.attempt_count} / 上限 {value.max_attempts} 次</span></td>
+          <td data-label="发送 / 补发" className={retried ? 'text-warning' : ''}><strong>发送 {value.sent_count} 次 · 补发 {resendCount(value.sent_count)} 次</strong><span className="sub-cell">尝试 {value.attempt_count} / 上限 {value.max_attempts} 次</span></td>
           <td data-label="最终结果" className={value.result === 'received' ? 'text-good' : 'text-bad'}>{result}</td>
-          <td data-label="补发原因 / 错误">{value.failures.map((failure, index) => <span className="sub-cell" key={index}>第 {failure.attempt} 次：{reasons[failure.reason] ?? failure.reason}</span>)}{value.failure_count > value.failures.length && <span className="sub-cell">共 {value.failure_count} 次异常，仅保留最后 8 次</span>}{!value.failures.length && '—'}</td>
+          <td data-label="补发原因 / 错误">{value.failures.map((failure, index) => <span className="sub-cell" key={index}>第 {failure.attempt} 次：{evidenceLabel(failure.reason)}</span>)}{value.failure_count > value.failures.length && <span className="sub-cell">共 {value.failure_count} 次异常，仅保留最后 8 次</span>}{!value.failures.length && '—'}</td>
           <td data-label="耗时">{value.duration_ms} ms</td>
         </tr>;
       })}</tbody></table></div> : <EmptyState title="暂无符合条件的串口发送明细" description="旧下级不提供次数。请确认下级已更新并启用日志推送，或选择“全部发送结果”。" />}

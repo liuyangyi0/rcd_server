@@ -72,7 +72,7 @@ func TestTrackedPendingCompletesWhenSharedRepositoryCannotReadCursor(t *testing.
 	if err != nil || detail.Command.State != domain.CommandReceived || detail.Trace == nil || detail.Trace.Snapshot == nil || detail.Trace.Snapshot.Phase != "AckReceived" {
 		t.Fatalf("lost in-memory terminal evidence: %+v %v", detail, err)
 	}
-	if r.tracking.audit.health() == "" || !detail.Trace.HistoryGap {
+	if r.tracking.audit.health() == "" || !detail.Trace.PersistencePending || detail.Trace.HistoryGap {
 		t.Fatal("storage failure was hidden after completing the control transaction")
 	}
 }

@@ -85,9 +85,12 @@ struct State {
     persisted: HashMap<String, u64>,
     error: String,
     gap: bool,
-    // A bounded tombstone filter prevents replay after degraded cache eviction.
-    // False positives reject an unknown duplicate; they never execute it twice.
+    // Only a negative hint while the journal cannot be read. A positive bit
+    // match is never evidence of a duplicate when exact lookup is available.
     seen: Vec<u8>,
+    // Lost snapshots have no journal row. Protect these identities until the
+    // writer has durably recorded their tombstones, even after storage recovers.
+    lost: HashSet<[u8; 32]>,
 }
 struct Inner {
     state: Mutex<State>,
@@ -105,7 +108,12 @@ struct Inner {
 struct Lookup {
     manager: String,
     command: String,
-    reply: mpsc::Sender<Result<Option<Snapshot>, String>>,
+    reply: mpsc::Sender<Result<LookupResult, String>>,
+}
+enum LookupResult {
+    Snapshot(Snapshot),
+    Retired,
+    Missing,
 }
 enum Request {
     Events(String, u64, usize, mpsc::Sender<Result<Value, String>>),
@@ -152,6 +160,7 @@ impl Tracker {
                 error,
                 gap: false,
                 seen: vec![0; 128 * 1024],
+                lost: HashSet::new(),
             }),
             gateway,
             boot,
@@ -224,12 +233,19 @@ impl Tracker {
     }
 
     pub fn get(&self, manager: &str, command: &str) -> Result<Option<Snapshot>, String> {
+        Ok(match self.lookup(manager, command)? {
+            LookupResult::Snapshot(value) => Some(value),
+            LookupResult::Retired | LookupResult::Missing => None,
+        })
+    }
+
+    fn lookup(&self, manager: &str, command: &str) -> Result<LookupResult, String> {
         {
             let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(value) = s.entries.get(&key(manager, command)) {
                 let mut value = value.clone();
                 value.audit_incomplete |= !s.error.is_empty();
-                return Ok(Some(value));
+                return Ok(LookupResult::Snapshot(value));
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -274,14 +290,30 @@ impl Tracker {
         );
         let _guard = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
         let start = Instant::now();
-        match self.get(manager, command) {
-            Ok(Some(existing)) => {
+        // Evictions are serialized by admission. The writer removes a lost ID
+        // only after its tombstone has committed, so check memory before SQL.
+        let digest = command_identity_digest(manager, command);
+        if self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lost
+            .contains(&digest)
+        {
+            return Err("evicted command evidence unavailable; never replayed".into());
+        }
+        let lookup_failed = match self.lookup(manager, command) {
+            Ok(LookupResult::Snapshot(existing)) => {
                 if existing.request_hash != hash {
                     return Err("command ID reused with different content".into());
                 }
                 return Ok((existing, false));
             }
-            Ok(None) => (),
+            Ok(LookupResult::Retired) => {
+                return Err("command evidence retired; never replayed".into())
+            }
+            Ok(LookupResult::Missing) => false,
             Err(error) => {
                 self.degrade(error);
                 // Continuing after failed audit writes is allowed. Treating an
@@ -295,8 +327,9 @@ impl Tracker {
                             .into(),
                     );
                 }
+                true
             }
-        }
+        };
         if self
             .0
             .historical_ids
@@ -306,13 +339,12 @@ impl Tracker {
         }
         let timestamp = now();
         let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        let digest = Sha256::digest(key(manager, command).as_bytes());
         let indexes: Vec<usize> = digest
             .chunks_exact(4)
             .take(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize % (s.seen.len() * 8))
             .collect();
-        if indexes.iter().all(|i| s.seen[i / 8] & (1 << (i % 8)) != 0) {
+        if lookup_failed && indexes.iter().all(|i| s.seen[i / 8] & (1 << (i % 8)) != 0) {
             return Err("command identity was admitted but its evidence is no longer available; never replayed".into());
         }
         if s.entries.len() >= CACHE_LIMIT {
@@ -323,7 +355,15 @@ impl Tracker {
                 .min_by_key(|(_, v)| v.revision)
                 .map(|(k, _)| k.clone())
             {
-                if s.dirty.remove(&old).is_some() {
+                if s.dirty.contains_key(&old) {
+                    if s.lost.len() >= KEEP_COUNT as usize {
+                        return Err(
+                            "unpersisted command identity capacity exhausted; never replayed"
+                                .into(),
+                        );
+                    }
+                    s.lost.insert(Sha256::digest(old.as_bytes()).into());
+                    s.dirty.remove(&old);
                     s.gap = true;
                 }
                 s.entries.remove(&old);
@@ -496,17 +536,30 @@ fn historical_command_ids(path: &PathBuf, gateway: &str) -> Result<HashSet<[u8; 
 // still remains an audit failure, never a synthetic "record not found".
 fn lookup_reader(path: PathBuf, gateway: String, rx: mpsc::Receiver<Lookup>) {
     while let Ok(request) = rx.recv() {
-        let result = lookup_journal(&path, &gateway, &request.manager, &request.command);
+        let result = lookup_identity(&path, &gateway, &request.manager, &request.command);
         let _ = request.reply.send(result);
     }
 }
 
+#[cfg(test)]
 fn lookup_journal(
     path: &PathBuf,
     gateway: &str,
     manager: &str,
     command: &str,
 ) -> Result<Option<Snapshot>, String> {
+    Ok(match lookup_identity(path, gateway, manager, command)? {
+        LookupResult::Snapshot(v) => Some(v),
+        _ => None,
+    })
+}
+
+fn lookup_identity(
+    path: &PathBuf,
+    gateway: &str,
+    manager: &str,
+    command: &str,
+) -> Result<LookupResult, String> {
     // Reopen for each cold lookup so a replaced or recovered database cannot
     // silently keep serving the previous file or a different gateway's data.
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -534,8 +587,23 @@ fn lookup_journal(
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    raw.map(|v| serde_json::from_str(&v).map_err(|e| e.to_string()))
-        .transpose()
+    if let Some(raw) = raw {
+        return serde_json::from_str(&raw)
+            .map(LookupResult::Snapshot)
+            .map_err(|e| e.to_string());
+    }
+    let retired: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM boot_retired WHERE digest=?)",
+            [command_identity_digest(manager, command).as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(if retired {
+        LookupResult::Retired
+    } else {
+        LookupResult::Missing
+    })
 }
 
 fn open_database(
@@ -578,6 +646,7 @@ fn open_database(
         CREATE TABLE IF NOT EXISTS journal_integrity(id INTEGER PRIMARY KEY CHECK(id=1),history_gap INTEGER NOT NULL);
         INSERT OR IGNORE INTO journal_integrity VALUES(1,0);
         CREATE TABLE IF NOT EXISTS journal_meta(id INTEGER PRIMARY KEY CHECK(id=1),head INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS boot_retired(digest BLOB PRIMARY KEY) WITHOUT ROWID;
         INSERT OR IGNORE INTO journal_meta VALUES(1,0);
         CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS commands(manager TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,finished INTEGER NOT NULL,updated TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(manager,id));
@@ -595,6 +664,12 @@ fn open_database(
         .map_err(|e| e.to_string())?;
     db.pragma_update(None, "user_version", 1)
         .map_err(|e| e.to_string())?;
+    // A new process has a new required boot ID. Never reset the same boot's
+    // anti-replay evidence on a transient journal reconnect.
+    if expected_gateway.is_none() {
+        db.execute("DELETE FROM boot_retired", [])
+            .map_err(|e| e.to_string())?;
+    }
     let mut revision:u64=db.query_row("SELECT MAX((SELECT head FROM journal_meta WHERE id=1),COALESCE(MAX(revision),0)) FROM events",[],|r|r.get(0)).map_err(|e|e.to_string())?;
     let values: Vec<String> = db
         .prepare("SELECT data FROM commands WHERE finished=0")
@@ -639,7 +714,22 @@ fn save(db: &Connection, v: &Snapshot) -> Result<(), String> {
 
 fn prune_journal(db: &Connection, cutoff: &str, keep_count: i64) -> Result<(), String> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM commands WHERE finished=1 AND (updated<? OR rowid IN (SELECT rowid FROM commands WHERE finished=1 ORDER BY revision DESC LIMIT -1 OFFSET ?))", params![cutoff, keep_count]).map_err(|e| e.to_string())?;
+    {
+        let mut removed = tx.prepare("DELETE FROM commands WHERE finished=1 AND (updated<? OR rowid IN (SELECT rowid FROM commands WHERE finished=1 ORDER BY revision DESC LIMIT -1 OFFSET ?)) RETURNING manager,id").map_err(|e| e.to_string())?;
+        let mut rows = removed
+            .query(params![cutoff, keep_count])
+            .map_err(|e| e.to_string())?;
+        let mut remember = tx
+            .prepare("INSERT OR IGNORE INTO boot_retired VALUES(?)")
+            .map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let manager: String = row.get(0).map_err(|e| e.to_string())?;
+            let command: String = row.get(1).map_err(|e| e.to_string())?;
+            remember
+                .execute([command_identity_digest(&manager, &command).as_slice()])
+                .map_err(|e| e.to_string())?;
+        }
+    }
     tx.execute("DELETE FROM events WHERE NOT EXISTS(SELECT 1 FROM commands c WHERE c.manager=events.manager AND c.id=events.id)", []).map_err(|e| e.to_string())?;
     // journal_meta.head deliberately survives pruning, so cursors and future
     // events never reuse a removed revision, even when all rows expire.
@@ -734,6 +824,39 @@ fn writer(
                             }
                         }
                         break;
+                    }
+                }
+            }
+            // No admission or worker locks during disk I/O.
+            if gap {
+                let batch: Vec<_> = inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lost
+                    .iter()
+                    .copied()
+                    .take(256)
+                    .collect();
+                if !batch.is_empty() {
+                    let saved = (|| -> rusqlite::Result<()> {
+                        let tx = connection.unchecked_transaction()?;
+                        for digest in &batch {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO boot_retired VALUES(?)",
+                                [digest.as_slice()],
+                            )?;
+                        }
+                        tx.commit()
+                    })();
+                    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    match saved {
+                        Ok(()) => {
+                            for id in batch {
+                                state.lost.remove(&id);
+                            }
+                        }
+                        Err(e) => state.error = e.to_string(),
                     }
                 }
             }

@@ -74,6 +74,120 @@ function RouteHarness() {
 }
 
 describe('physical lower-source operations drawer', () => {
+  it('locks the original editor on a same-page link change and waits for explicit close before switching', async () => {
+    const { fetchMock, state } = server();
+    state.sources = [source, { ...source, id: 'other', name: '另一个来源' }];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+    function Navigation() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate('/sources?operations=other&tab=process&source_revision=2&config_revision=cfg-2')}>切换链接</button>;
+    }
+    render(<QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/sources?operations=lower-1']}>
+        <Navigation /><SourcesPage />
+      </MemoryRouter>
+    </QueryClientProvider>);
+    await waitFor(() => expect(screen.getByRole('tab', { name: '配置' })).toBeEnabled());
+    const editor = await configuration();
+    await user.clear(editor);
+    await user.type(editor, 'owned draft');
+    await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
+    const save = screen.getByRole('button', { name: '保存到下级' });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: '切换链接' }));
+    expect(screen.getByText(/当前面板仍显示 lower-1/)).toBeVisible();
+    expect(editor).toHaveValue('owned draft');
+    expect(save).toBeDisabled();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/sources/other/'))).toBe(false);
+    await user.click(screen.getByRole('button', { name: '关闭详情' }));
+    await user.click(screen.getByRole('button', { name: '放弃草稿并关闭' }));
+    expect(await screen.findByText('下级运维 · other')).toBeVisible();
+    expect(screen.getByRole('tab', { name: '进程' })).toHaveAttribute('aria-selected', 'true');
+    expect(fetchMock.mock.calls.some(([url, init]) => init?.method === 'PUT' ||
+      (init?.method === 'POST' && String(url).includes('/process/')))).toBe(false);
+    client.clear();
+  });
+
+  it('opens a pinned process link read-only without selecting another source or starting a job', async () => {
+    const { fetchMock, state } = server();
+    state.sources = [{ ...source, id: 'other', name: '第一条来源' }, source];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/sources?operations=lower-1&tab=process&source_revision=2&config_revision=cfg-1']}>
+        <SourcesPage />
+      </MemoryRouter>
+    </QueryClientProvider>);
+    expect(await screen.findByRole('tab', { name: '进程' })).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByText('尚未绑定进程守护代理')).toBeVisible();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/sources/lower-1/process/binding'))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/sources/other/'))).toBe(false);
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+    client.clear();
+  });
+
+  it('explains why a validated draft cannot be saved after its baseline becomes stale', async () => {
+    const { state, fetchMock } = server();
+    const view = mount(); const user = userEvent.setup();
+    const editor = await configuration();
+    await user.clear(editor); await user.type(editor, 'reviewed draft');
+    const save = screen.getByRole('button', { name: '保存到下级' });
+    expect(save).toHaveAccessibleDescription('保存暂不可用：停止输入后自动校验，也可以手动校验。');
+    await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(screen.getByText('校验通过，可以保存')).toBeInTheDocument();
+    await act(async () => { view.client.setQueryData(operationKeys.config(target, state.document.name), { ...state.document, revision: 'another-file-revision' }); });
+    await waitFor(() => expect(save).toBeDisabled());
+    expect(save).toHaveAccessibleDescription('保存暂不可用：下级文件版本已变化，请保留草稿并核对最新文件后重新编辑。');
+    expect(screen.queryByText('校验通过，可以保存')).not.toBeInTheDocument();
+    expect(editor).toHaveValue('reviewed draft');
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+    view.client.clear();
+  });
+
+  it('does not mislabel an offline calc.toml as running in manager mode', async () => {
+    const { state } = server(); state.document = { ...state.document, name: 'calc.toml' };
+    const view = mount({ ...source, connectionState: 'Disconnected' });
+    await userEvent.click(await screen.findByRole('tab', { name: '配置' }));
+    expect(await screen.findByLabelText('配置内容 calc.toml')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存到下级' })).toHaveAccessibleDescription(/OPC 连接不可用/);
+    expect(screen.queryByText(/当前下级为 manager 模式/)).not.toBeInTheDocument();
+    view.client.clear();
+  });
+
+  it('keeps calc.toml read-only with the confirmed manager-mode explanation', async () => {
+    const { state } = server(); state.document = { ...state.document, name: 'calc.toml' };
+    state.acquisition.calculation = { active_mode: 'manager', configured_mode: 'manager', rule_count: 1, config_hash: 'central-rules' };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(<QueryClientProvider client={client}><MemoryRouter><SourceOperationsDrawer source={source} onClose={() => undefined} /></MemoryRouter></QueryClientProvider>);
+    await userEvent.click(await screen.findByRole('tab', { name: '配置' }));
+    expect(await screen.findByLabelText('配置内容 calc.toml')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存到下级' })).toHaveAccessibleDescription(/当前下级为 manager 模式/);
+    expect(screen.getByRole('link', { name: '计算中心' })).toHaveAttribute('href', '/calculations?tab=config');
+    client.clear();
+  });
+
+  it('distinguishes a disabled source from an OPC connection failure', async () => {
+    server(); const view = mount({ ...source, enabled: false });
+    await userEvent.click(await screen.findByRole('tab', { name: '配置' }));
+    await screen.findByLabelText('配置内容 serial.toml');
+    expect(screen.getByText('来源已停用')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存到下级' })).toHaveAccessibleDescription(/来源已停用/);
+    expect(screen.queryByText(/下级 OPC 当前未连接/)).not.toBeInTheDocument();
+    view.client.clear();
+  });
+
+  it('explains that communication restart applies the saved enable flags', async () => {
+    const { state } = server();
+    state.capabilities.features = ['configuration', 'communication_profiles'];
+    state.document = { ...state.document, name: 'configuration-set.toml' };
+    const view = mount();
+    await userEvent.click(await screen.findByRole('tab', { name: '配置' }));
+    await userEvent.click(await screen.findByText('重启影响与停用检查'));
+    expect(await screen.findByText(/重启后按已保存的串口、接收和发送开关运行/)).toHaveTextContent('串口、接收任务、发送三项均为停用');
+    expect(screen.queryByText(/重启不会自动启用串口/)).not.toBeInTheDocument();
+    view.client.clear();
+  });
   it('restores the original config baseline and draft after an SPA route unmount', async () => {
     const { state, fetchMock } = server();
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });

@@ -87,7 +87,13 @@ impl Registry {
                         task.id, task.protocol
                     )));
                 }
-                if port.enabled && task.enabled {
+                if port.enabled
+                    && (task.enabled
+                        || port
+                            .synchronization
+                            .as_ref()
+                            .is_some_and(|s| s.transmit_enabled))
+                {
                     let factory = self.factories.get(&task.protocol).ok_or_else(|| {
                         ConfigError::Invalid(format!(
                             "task {}: request and decoder pending; acquisition cannot be enabled",

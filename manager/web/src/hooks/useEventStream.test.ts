@@ -194,7 +194,9 @@ describe('SSE query refreshes', () => {
     for (const state of ['Pending', 'Completed']) {
       invalidate.mockClear();
       act(() => source.emit('command.changed', { group_id: 'device-a', state }));
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.groups });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.groups, refetchType: 'active' }, { cancelRefetch: false });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.overview, refetchType: 'active' }, { cancelRefetch: false });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['source-operations'], predicate: expect.any(Function), refetchType: 'active' }, { cancelRefetch: false });
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.allCommands, refetchType: 'active' }, { cancelRefetch: false });
       expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.allPoints, refetchType: 'active' });
     }

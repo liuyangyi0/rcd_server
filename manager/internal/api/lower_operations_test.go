@@ -90,6 +90,14 @@ func TestLowerOperationsHTTPRejectsMissingAndStaleTokensWithoutDispatch(t *testi
 	}
 }
 
+func TestConfigValidationPinsSourceRevision(t *testing.T) {
+	f := &operationServiceStub{}
+	w := operationHTTP(t, f, http.MethodPost, "/api/v1/sources/a/operations/config/validate", `{"source_revision":7,"name":"config.toml","content":"enabled = true"}`, "")
+	if w.Code != http.StatusOK || f.source != "a" || f.revision != 7 || f.request.Action != "validate_config" || f.calls != 1 {
+		t.Fatalf("validation target mismatch: HTTP %d source=%q revision=%d calls=%d", w.Code, f.source, f.revision, f.calls)
+	}
+}
+
 func TestLowerOperationsHTTPConfigSupportsTwoMiBAndRejectsExtras(t *testing.T) {
 	content := strings.Repeat("x", domain.MaxOperationConfigBytes)
 	body, _ := json.Marshal(map[string]any{"name": "config.toml", "content": content, "source_revision": 2})

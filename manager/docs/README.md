@@ -12,6 +12,7 @@
 - [下级配置、串口和站点操作](guides/lower-operations.md)
 - [采集点表 CSV 填写与校验规则](guides/acquisition-csv-rules.md)
 - [下级进程启停与重启](guides/lower-process-management.md)
+- [通信程序角色下拉、自动点表、串口参数及保存后重启](../../communicate/docs/web-configuration.md)
 - [集中日志](guides/central-lower-logs.md)
 - [命令全链路记录（开发版）](guides/command-tracking.md)
 - [设备版本管理](guides/设备版本管理说明.md)
@@ -29,7 +30,17 @@
 
 ## 测试与历史验收
 
-- [数据流监视（2026-10-24，46隔离测试与实际动效，未替换现场程序）](validation/public-flow-20261024.md)
+- [通信串口排空、发送后避让与最新值合并（2026-10-29，46隔离验证，未部署）](validation/communication-tx-completion-20261029.md)
+- [通信变化发送、默认补齐与有效期网页配置（2026-10-29，46隔离验证，未部署）](validation/communication-send-policy-20261029.md)
+
+- [审查修复版三台平台发布（2026-10-28，0.6.25-review，管理端＋采集，短时验收）](validation/review-deployment-20261028.md)
+- [第二轮多 Agent 审查：审计并发、串口旧 ACK、计算质量及配置草稿（2026-10-28，隔离证据；后续程序已发布）](validation/adversarial-review-round2-20261028.md)
+- [第一轮多 Agent 审查：目录恢复、权限、历史扫描及发布保护（2026-10-28，管理端已发布，受控脚本未发布）](validation/adversarial-review-fixes-20261028.md)
+- [通信角色、串口配置和独立Agent安全重启（2026-10-27，46隔离验证，2号侧布局待确认，未部署）](validation/communication-web-roles-20261027.md)
+- [使用说明扩充版三台平台发布（2026-10-26，0.6.21-help，22篇/25图实测通过）](validation/help-center-deployment-20261026.md)
+- [使用说明扩充：22篇、25张真实截图与阅读流程（2026-10-26，隔离阶段；后续已发布）](validation/help-center-20261026.md)
+- [帮助中心功能覆盖审查：逐菜单、操作流程和OPC接口对应（2026-10-26）](validation/help-feature-coverage-20261026.md)
+- [数据流监视（2026-10-24隔离验证；2026-10-25三台管理端正式部署）](validation/public-flow-20261024.md)
 - [GitHub发布前敏感信息与命名审查（2026-10-24）](../../docs/development/repository-publication-review-20261024.md)
 - [46通信程序版本补登（2026-10-24，0.2.0，未替换或重启程序）](validation/communication-version-registration-20261024.md)
 - [图文帮助完整打包及三台平台部署（2026-10-23，0.6.19-help，10主题/19图片实测通过）](validation/help-center-deployment-20261023.md)

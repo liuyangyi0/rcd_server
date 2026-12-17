@@ -94,6 +94,13 @@ export function operationLabel(value: string): string {
 export function humanizeTechnicalMessage(value?: string): string {
   if (!value) return '—';
   const substitutions: Array<[RegExp, string]> = [
+    [/^ack_timeout$/i, '等待 ACK 超时'],
+    [/^ack_mismatch$/i, '收到的响应与 ACK 不匹配'],
+    [/^ack_io_error$/i, '读取 ACK 失败'],
+    [/^write_failed$/i, '串口写入失败'],
+    [/deadline_expired_before_send/i, '下级确认首次发送前已过期'],
+    [/deadline_expired_before_admission/i, '下级受理前已过期'],
+    [/command deadline expired/i, '下级执行超时，发送结果待确认'],
     [/station version query timed out after (\d+) ms/i, '设备版本查询在 $1 ms 后超时'],
     [/frame header mismatch/i, '返回帧头不匹配'],
     [/checksum mismatch/i, '返回帧校验失败'],

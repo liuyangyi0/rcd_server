@@ -28,7 +28,7 @@ pub enum FrameError {
 
 impl Limits {
     pub fn validate(self) -> Result<(), FrameError> {
-        if !(10..=u16::MAX as usize).contains(&self.frame)
+        if !(11..=u16::MAX as usize).contains(&self.frame)
             || !(1..=u16::MAX as usize).contains(&self.payload)
         {
             return Err(FrameError::Length);
@@ -43,12 +43,15 @@ fn valid_header(bytes: &[u8], limits: Limits) -> bool {
     let total = u16_at(bytes, 0);
     let plain = u16_at(bytes, 2);
     let compressed = u16_at(bytes, 4);
-    (10..=limits.frame).contains(&total) && plain <= limits.payload && compressed + 10 == total
+    (11..=limits.frame).contains(&total)
+        && (1..=limits.payload).contains(&plain)
+        && compressed != 0
+        && compressed + 10 == total
 }
 
 pub fn encode(payload: &[u8], limits: Limits) -> Result<Vec<u8>, FrameError> {
     limits.validate()?;
-    if payload.len() > limits.payload {
+    if payload.is_empty() || payload.len() > limits.payload {
         return Err(FrameError::Length);
     }
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(2));
@@ -76,7 +79,7 @@ pub fn encode(payload: &[u8], limits: Limits) -> Result<Vec<u8>, FrameError> {
 
 pub fn decode(frame: &[u8], limits: Limits) -> Result<Vec<u8>, FrameError> {
     limits.validate()?;
-    if frame.len() < 10 || !valid_header(frame, limits) || u16_at(frame, 0) != frame.len() {
+    if frame.len() < 11 || !valid_header(frame, limits) || u16_at(frame, 0) != frame.len() {
         return Err(FrameError::Length);
     }
     let end = frame.len() - 4;
@@ -104,8 +107,14 @@ pub fn decode(frame: &[u8], limits: Limits) -> Result<Vec<u8>, FrameError> {
 #[derive(Default, Debug)]
 pub struct FeedResult {
     pub payloads: Vec<Vec<u8>>,
+    pub traces: Vec<FrameTrace>,
     pub rejected_frames: u64,
     pub discarded_bytes: u64,
+}
+#[derive(Debug)]
+pub struct FrameTrace {
+    pub wire: Vec<u8>,
+    pub error: Option<String>,
 }
 pub struct FrameDecoder {
     limits: Limits,
@@ -128,6 +137,26 @@ impl FrameDecoder {
         !self.buffer.is_empty()
     }
 
+    /// An unsolicited stream may pause between its first byte and its body.
+    /// At a soft deadline, only abandon that prefix for a complete, verified
+    /// successor. The caller still enforces an absolute retention deadline.
+    /// Request/reply transactions must keep using recover_expired instead.
+    pub fn recover_stream_partial(&mut self) -> FeedResult {
+        let successor = (1..self.buffer.len().saturating_sub(9)).find(|&start| {
+            let tail = &self.buffer[start..];
+            valid_header(tail, self.limits)
+                && u16_at(tail, 0) <= tail.len()
+                && decode(&tail[..u16_at(tail, 0)], self.limits).is_ok()
+        });
+        let Some(start) = successor else {
+            return FeedResult::default();
+        };
+        self.buffer.drain(..start);
+        let mut result = self.parse_buffer();
+        result.discarded_bytes += start as u64;
+        result
+    }
+
     /// Once a candidate's deadline has expired, search past it for complete,
     /// CRC-verified frames. Never publish an unverified suffix or keep expired
     /// fragments indefinitely. A plausible noise header must not hide a peer frame.
@@ -141,11 +170,23 @@ impl FrameDecoder {
                 if total <= tail.len() {
                     match decode(&tail[..total], self.limits) {
                         Ok(payload) => {
+                            result.traces.push(FrameTrace {
+                                wire: tail[..total].to_vec(),
+                                error: None,
+                            });
                             result.payloads.push(payload);
                             start += total;
                             continue;
                         }
-                        Err(_) => result.rejected_frames += 1,
+                        Err(error) => {
+                            result.rejected_frames += 1;
+                            if result.traces.len() < 8 {
+                                result.traces.push(FrameTrace {
+                                    wire: tail[..total].to_vec(),
+                                    error: Some(error.to_string()),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -167,6 +208,10 @@ impl FrameDecoder {
             return Err(FrameError::BufferLimit);
         }
         self.buffer.extend_from_slice(chunk);
+        Ok(self.parse_buffer())
+    }
+
+    fn parse_buffer(&mut self) -> FeedResult {
         let mut result = FeedResult::default();
         let mut start = 0;
         while self.buffer.len() - start >= 6 {
@@ -182,17 +227,27 @@ impl FrameDecoder {
             }
             match decode(&tail[..total], self.limits) {
                 Ok(payload) => {
+                    result.traces.push(FrameTrace {
+                        wire: tail[..total].to_vec(),
+                        error: None,
+                    });
                     result.payloads.push(payload);
                     start += total;
                 }
-                Err(_) => {
+                Err(error) => {
                     result.rejected_frames += 1;
+                    if result.traces.len() < 8 {
+                        result.traces.push(FrameTrace {
+                            wire: tail[..total].to_vec(),
+                            error: Some(error.to_string()),
+                        });
+                    }
                     start += 1;
                     result.discarded_bytes += 1;
                 }
             }
         }
         self.buffer.drain(..start);
-        Ok(result)
+        result
     }
 }

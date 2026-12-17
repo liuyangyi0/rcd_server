@@ -11,6 +11,7 @@ pub(super) fn register_tracked_command_submit(
     ids: Arc<AtomicU64>,
 ) {
     let tracker = operations.command_tracker();
+    let command_interval_ms = operations.command_interval_ms();
     let senders = senders.clone();
     // Avoid Operations -> callback -> Operations ownership cycles.
     let weak = operations.downgrade();
@@ -24,10 +25,21 @@ pub(super) fn register_tracked_command_submit(
             .as_u64()
             .unwrap_or(5000)
             .clamp(1, 30000);
-        let deadline = received_at
-            + context
-                .command_pending_timeout
-                .min(Duration::from_millis(timeout));
+        // The independent interval allowance is granted only for explicit
+        // requests and only up to one configured physical-port interval.
+        // Old managers and synchronous Calls retain their exact deadline.
+        let pacing = request["pacing_budget_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(command_interval_ms);
+        let deadline = CommandDeadline {
+            received_at,
+            execution_end: received_at
+                + context
+                    .command_pending_timeout
+                    .min(Duration::from_millis(timeout)),
+            max_pacing: Duration::from_millis(pacing),
+        };
         if request["schema_version"].as_u64() != Some(1) {
             return Err(OperationError::new(
                 "invalid_request",
@@ -109,6 +121,60 @@ pub(super) fn register_tracked_command_submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_command_interval_is_boot_bound_and_requires_explicit_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = "TEST-NOT-A-SERIAL-DEVICE";
+        let ports = vec![SerialPortConfig::new(port.into(), 9600, false, vec![])];
+        let ops =
+            Operations::new(dir.path().into(), dir.path().into(), "test".into(), &ports).unwrap();
+        assert!(ops.set_command_interval_ms(60_001).is_err());
+        ops.set_command_interval_ms(60_000).unwrap();
+        assert!(ops.set_command_interval_ms(1).is_err());
+        ops.report_runtime(port, true, false, []);
+        let (tx, rx) = mpsc::channel();
+        let (ack_tx, _ack_rx) = mpsc::channel();
+        let context = SendNodeWriteContext {
+            system_record: Arc::new(Mutex::new(BoundedVecDeque::new(10))),
+            pending_commands: Arc::new(Mutex::new(HashMap::new())),
+            local_ack_status_tx: ack_tx,
+            command_pending_timeout: Duration::from_secs(5),
+            operations: Some(ops.clone()),
+        };
+        register_tracked_command_submit(
+            &ops,
+            &HashMap::from([(port.into(), tx)]),
+            context,
+            Arc::new(AtomicU64::new(1)),
+        );
+        let identity = ops
+            .execute(&json!({"action":"command_tracking_status","schema_version":1}))
+            .unwrap();
+        assert_eq!(identity["command_interval_ms"], 60_000);
+        let mut request = json!({"action":"submit_command","schema_version":1,
+            "manager_instance_id":"manager-a","command_id":"original","port_id":port,
+            "hex_data":"11 08","expected_gateway_instance_id":identity["gateway_instance_id"],
+            "expected_boot_id":identity["boot_id"],"timeout_ms":5000});
+        for (ack, extra, expected) in [(1, 0, 0), (2, 2_000, 2_000), (3, 70_000, 60_000)] {
+            request["command_id"] = json!(format!("command-{ack}"));
+            if extra > 0 {
+                request["pacing_budget_ms"] = json!(extra);
+            }
+            assert_eq!(ops.execute(&request).unwrap()["command"]["accepted"], true);
+            let cmd = rx.try_recv().unwrap();
+            let deadline = cmd.expires_at.unwrap();
+            assert_eq!(deadline.max_pacing, Duration::from_millis(expected));
+            assert_eq!(
+                deadline.execution_end - deadline.received_at,
+                Duration::from_secs(5)
+            );
+            drop(cmd);
+            ops.command_tracker().update(port, Some(ack), |v| {
+                v.phase = "AckReceived".into();
+            });
+        }
+    }
 
     #[test]
     fn tracked_receipt_deadline_includes_journal_and_pending_lock_waits() {

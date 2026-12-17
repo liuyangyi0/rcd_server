@@ -48,8 +48,9 @@ func (f Filter) Validate() error {
 // Repository uses Semaphore's existing connection and migrations, not a second
 // database. Bind is the native dialect's placeholder converter.
 type Repository struct {
-	DB   *sql.DB
-	Bind func(string) string
+	DB      *sql.DB
+	Bind    func(string) string
+	Dialect string
 }
 
 const packageColumns = "id,manifest,archive_sha256,archive_size,enabled,revision,uploaded_at,uploaded_by"

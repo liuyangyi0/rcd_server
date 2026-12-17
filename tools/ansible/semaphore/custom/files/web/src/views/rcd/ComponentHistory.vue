@@ -58,6 +58,7 @@
     </template>
     <ReleaseWizard
       v-model="wizard"
+      :receipt="receipt"
       :project-id="projectId"
       :initial-device-ids="[device.id]"
       :initial-package="chosen"
@@ -70,11 +71,14 @@ import axios from 'axios';
 import PermissionsCheck from '@/components/PermissionsCheck';
 import { USER_PERMISSIONS } from '@/lib/constants';
 import ReleaseWizard from './ReleaseWizard.vue';
+import receiptStore from './operationReceipt';
 
 export default {
   components: { ReleaseWizard },
   mixins: [PermissionsCheck],
-  props: { projectId: Number, device: Object, component: String },
+  props: {
+    projectId: Number, device: Object, component: String, receipt: Object,
+  },
   data() {
     return {
       items: [],
@@ -156,11 +160,12 @@ export default {
       }
     },
     restore(p) {
-      if (this.loading || this.error) return;
+      if (this.loading || this.error || receiptStore.blocked(this.receipt)) return;
       this.chosen = p;
       this.wizard = true;
     },
     restoreReason(row) {
+      if (receiptStore.blocked(this.receipt)) return receiptStore.blocked(this.receipt);
       if (row.restore_disabled_reason) return row.restore_disabled_reason;
       if (!row.package?.manifest) return '软件包不可用，不能恢复';
       const current = (this.device.components || []).find((c) => c.component === this.component);

@@ -67,7 +67,7 @@ fn metadata(profile: Profile, key: &str) -> (&str, &str, Vec<Value>, bool) {
         ),
         "settings.command_interval_ms" => (
             "控制命令最小间隔（ms）",
-            "0 关闭；范围 0–60000。各物理串口独立，从上一条控制事务结束到下一条首次发送；不改变普通轮询或同条命令重试。保存后重启生效。",
+            "0 关闭，范围 0–60000。从各串口上一事务结束算起，不改变普通轮询和重试。排队、间隔和执行共用管理端总期限（默认 30 秒）。60 秒间隔需显式调大 --command-pending-timeout，例如 70s，连续多条需另计排队。保存后重启下级生效。",
             vec![],
             false,
         ),
@@ -191,6 +191,12 @@ fn metadata(profile: Profile, key: &str) -> (&str, &str, Vec<Value>, bool) {
         "logging.opcua_transport_errors" => {
             ("记录 OPC 传输错误", "用于排查客户端断连。", vec![], false)
         }
+        _ if profile == Profile::Communicate && key.starts_with("opc.") => (
+            key,
+            "固定OPC运维连接，只读；更改需同步来源与Agent绑定，不能通过网页保存或安全重启更改。",
+            vec![],
+            true,
+        ),
         "opc.bind_ip" => (
             "OPC 监听地址",
             "修改可能使管理端无法再连接，请核对访问地址。",
@@ -226,7 +232,7 @@ fn metadata(profile: Profile, key: &str) -> (&str, &str, Vec<Value>, bool) {
                 false,
             ),
             "baud_rate" => ("波特率", "范围 300–4000000。", vec![], false),
-            "parity" => ("校验位", "", options(&["none", "even", "odd"]), false),
+            "parity" => ("校验位", "N=无；O=奇；E=偶；M=Mark固定1；S=Space固定0。按对方串口设置选择，不自动尝试切换。", options(&["none", "odd", "even", "mark", "space"]), false),
             "data_bits" => (
                 "数据位",
                 "",
@@ -235,7 +241,8 @@ fn metadata(profile: Profile, key: &str) -> (&str, &str, Vec<Value>, bool) {
             ),
             "stop_bits" => ("停止位", "", vec![json!(1), json!(2)], false),
             "first_byte_timeout_ms" => ("首字节超时（ms）", "1–60000。", vec![], false),
-            "frame_timeout_ms" => ("完整帧超时（ms）", "不得小于首字节超时。", vec![], false),
+            "first_byte_gap_ms" => ("首字节发送间隔（ms）", "默认50，范围5–500。首字节使用Mark，确认发送队列排空并等待单字节线速时间及本间隔后，切Space发送包身；不同于接收超时或整包发送周期。保存后重启生效。", vec![], false),
+            "frame_timeout_ms" => ("帧等待／重同步周期（ms）", "不得小于首字节超时。机组同步到期先查找后续有效包，无有效包则保留分片至对方数据过期时间；查询型任务仍为严格完整帧截止时间。", vec![], false),
             "write_timeout_ms" => ("发送超时（ms）", "1–60000。", vec![], false),
             "late_frame_guard_ms" => (
                 "迟到帧隔离（ms）",
@@ -271,9 +278,21 @@ fn metadata(profile: Profile, key: &str) -> (&str, &str, Vec<Value>, bool) {
                 false,
             ),
             "transmit_enabled" => (
-                "启用周期同步发送",
-                "没有有效本方快照时不发送，不使用样例代替现场值。",
+                "启用同步发送",
+                "总开关；关闭后周期和值变化均不发送。已写入的值持续发送，其余点按缺项策略处理。保存后重启生效。",
                 vec![],
+                false,
+            ),
+            "send_on_change" => (
+                "值变化触发发送",
+                "启用后输入值变化将尽快发送最新整包，并保留周期发送；仍等待接收完成和串口静默，连续变化可合并。保存后重启生效。",
+                vec![],
+                false,
+            ),
+            "missing_input_policy" => (
+                "未写入点的处理",
+                "必须齐全：任一点尚未写入则暂停整包；补齐：1→9使用历史接收样本（包含故障及未知编码），9→1楼宇状态用1、其余补零。这是发送默认值，不是设备真实观测；补齐不改OPC输入缓存。保存后重启生效。",
+                options(&["require_complete", "fill_normal"]),
                 false,
             ),
             "send_interval_ms" => (
@@ -296,19 +315,7 @@ fn metadata(profile: Profile, key: &str) -> (&str, &str, Vec<Value>, bool) {
             ),
             "receive_timeout_ms" => (
                 "对方数据过期时间（ms）",
-                "超时将接收点清零并标记通信中断。",
-                vec![],
-                false,
-            ),
-            "snapshot_max_age_ms" => (
-                "OPC输入超时（ms）",
-                "默认15000；任一必需输入超时停止发送，须大于刷新间隔。",
-                vec![],
-                false,
-            ),
-            "input_refresh_interval_ms" => (
-                "OPC客户端刷新间隔（ms）",
-                "默认5000；客户端须按此周期刷新全部发送输入，变化立即写入；不会自动配置外部客户端。",
+                "没有有效完整包达到此时间，接收点清零并标记通信中断；恢复后解除当前超时提示。机组同步的残片也最多从首字节保留此时长，零散字节不续期。",
                 vec![],
                 false,
             ),
@@ -338,6 +345,16 @@ fn walk(
         return Err("参数嵌套过深，请使用配置原文编辑".into());
     }
     for (name, item) in table.iter() {
+        // These keys remain valid in legacy TOML but no longer control sending.
+        if profile == Profile::Communicate
+            && matches!(path.as_slice(), [Segment::Key(ports), Segment::Index(_), Segment::Key(sync)] if ports == "ports" && sync == "synchronization")
+            && matches!(
+                name,
+                "input_expiry_enabled" | "snapshot_max_age_ms" | "input_refresh_interval_ms"
+            )
+        {
+            continue;
+        }
         path.push(Segment::Key(name.into()));
         if let Some((kind, value)) = scalar(item) {
             let key = path
@@ -424,9 +441,10 @@ fn fields(doc: &DocumentMut, profile: Profile) -> Result<Vec<Field>, String> {
                 let Some(sync) = port.get("synchronization").and_then(Item::as_table) else {
                     continue;
                 };
-                for (name, value) in [
-                    ("input_refresh_interval_ms", 5000),
-                    ("snapshot_max_age_ms", 15000),
+                for (name, kind, value) in [
+                    ("first_byte_gap_ms", "integer", json!(50)),
+                    ("send_on_change", "boolean", json!(false)),
+                    ("missing_input_policy", "string", json!("fill_normal")),
                 ] {
                     if sync.contains_key(name) {
                         continue;
@@ -443,8 +461,8 @@ fn fields(doc: &DocumentMut, profile: Profile) -> Result<Vec<Field>, String> {
                         label: label.into(),
                         hint: hint.into(),
                         key,
-                        kind: "integer",
-                        value: json!(value),
+                        kind,
+                        value,
                         options,
                         inherited: true,
                         readonly,
@@ -588,30 +606,100 @@ mod tests {
     }
 
     #[test]
-    fn communicate_refresh_defaults_are_visible_and_editable_without_read_mutation() {
+    fn communicate_legacy_deadlines_are_preserved_in_text_but_not_editable() {
+        let text = "[[ports]]\nid='sync'\n[ports.synchronization]\ninput_expiry_enabled=true\nsnapshot_max_age_ms=15000\ninput_refresh_interval_ms=5000\n";
+        let form = prepare(text, &[], Profile::Communicate).unwrap();
+        assert_eq!(form.content, text);
+        for key in [
+            "input_expiry_enabled",
+            "snapshot_max_age_ms",
+            "input_refresh_interval_ms",
+        ] {
+            assert!(!form.fields.iter().any(|f| f.key.ends_with(key)));
+            let edit = serde_json::from_value(
+                json!({"path":["ports",0,"synchronization",key],"value":false}),
+            )
+            .unwrap();
+            assert!(prepare(text, &[edit], Profile::Communicate).is_err());
+        }
+    }
+
+    #[test]
+    fn communicate_send_policy_defaults_are_typed_and_do_not_rewrite_config_on_read() {
         let text = "[[ports]]\nid='sync'\n[ports.synchronization]\ntransmit_enabled=false # keep\n";
         let form = prepare(text, &[], Profile::Communicate).unwrap();
         assert_eq!(form.content, text);
-        let refresh = form
-            .fields
-            .iter()
-            .find(|f| f.key.ends_with(".input_refresh_interval_ms"))
-            .unwrap();
-        assert!(refresh.inherited);
-        assert_eq!(refresh.value, json!(5000));
-        let timeout = form
-            .fields
-            .iter()
-            .find(|f| f.key.ends_with(".snapshot_max_age_ms"))
-            .unwrap();
-        assert_eq!(timeout.value, json!(15000));
-        let edit: Edit = serde_json::from_value(
-            json!({"path":["ports",0,"synchronization","input_refresh_interval_ms"],"value":4000}),
-        )
+        for (name, kind, expected) in [
+            ("send_on_change", "boolean", json!(false)),
+            ("missing_input_policy", "string", json!("fill_normal")),
+        ] {
+            let field = form.fields.iter().find(|f| f.key.ends_with(name)).unwrap();
+            assert!(field.inherited);
+            assert_eq!(field.kind, kind);
+            assert_eq!(field.value, expected);
+            assert!(!field.label.contains("ports."));
+        }
+        let edits: Vec<Edit> = serde_json::from_value(json!([
+            {"path":["ports",0,"synchronization","send_on_change"],"value":true},
+            {"path":["ports",0,"synchronization","missing_input_policy"],"value":"require_complete"}
+        ]))
         .unwrap();
-        let changed = prepare(text, &[edit], Profile::Communicate).unwrap();
-        assert!(changed.content.contains("input_refresh_interval_ms = 4000"));
+        let changed = prepare(text, &edits, Profile::Communicate).unwrap();
+        assert!(changed.content.contains("send_on_change = true"));
+        assert!(changed
+            .content
+            .contains("missing_input_policy = \"require_complete\""));
         assert!(changed.content.contains("# keep"));
+        assert!(!changed.content.contains("snapshot_max_age_ms ="));
+        assert_eq!(
+            changed
+                .fields
+                .iter()
+                .filter(|f| f.key.ends_with("send_on_change"))
+                .count(),
+            1
+        );
+        assert!(!prepare(text, &[], Profile::Acquisition)
+            .unwrap()
+            .fields
+            .iter()
+            .any(|f| f.key.ends_with("send_on_change")));
+    }
+
+    #[test]
+    fn communicate_send_policy_rejects_unsupported_modes_and_wrong_types() {
+        let text = "[[ports]]\nid='sync'\n[ports.synchronization]\ntransmit_enabled=false\n";
+        for (name, value) in [
+            ("send_on_change", json!("true")),
+            ("input_expiry_enabled", json!(1)),
+            ("missing_input_policy", json!("guess_normal")),
+        ] {
+            let edit = serde_json::from_value(json!({
+                "path":["ports",0,"synchronization",name],"value":value
+            }))
+            .unwrap();
+            assert!(prepare(text, &[edit], Profile::Communicate).is_err());
+        }
+    }
+    #[test]
+    fn communicate_receive_help_distinguishes_partial_retention_from_data_liveness() {
+        let text =
+            "[[ports]]\nframe_timeout_ms=1500\n[ports.synchronization]\nreceive_timeout_ms=15000\n";
+        let form = prepare(text, &[], Profile::Communicate).unwrap();
+        assert_eq!(form.content, text);
+        let frame = form
+            .fields
+            .iter()
+            .find(|f| f.key.ends_with("frame_timeout_ms"))
+            .unwrap();
+        assert!(frame.label.contains("重同步"));
+        assert!(frame.hint.contains("查询型任务仍为严格"));
+        let receive = form
+            .fields
+            .iter()
+            .find(|f| f.key.ends_with("receive_timeout_ms"))
+            .unwrap();
+        assert!(receive.hint.contains("零散字节不续期"));
     }
     #[test]
     fn preserves_comments_and_does_not_materialize_defaults_on_read() {

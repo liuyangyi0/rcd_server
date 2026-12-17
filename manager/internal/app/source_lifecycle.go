@@ -50,6 +50,8 @@ func (r *Runtime) startLower(source domain.Source) error {
 		return fleetErr
 	}
 	client, err := r.options.LowerFactory(opc.LowerConfig{
+		LocalEndpoint:     r.options.LocalBindings.Sources[source.ID],
+		LocalHostIP:       r.options.LocalHostIP,
 		ExpectedGatewayID: gateway,
 		Source:            source, Password: password, CertificateFile: r.options.CertificateFile,
 		PrivateKeyFile: r.options.PrivateKeyFile, PublishingInterval: r.options.PublishingInterval,

@@ -1,5 +1,6 @@
 // Read-only acceptance of the authorized 46 platform update. Credentials are
 // provided on stdin, never in CLI, environment variables or evidence files.
+const { liveDevice } = require('./browser_live_checks.cjs');
 const { chromium } = require(process.env.RCD_PLAYWRIGHT_MODULE || 'playwright');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -8,7 +9,7 @@ const assert = require('node:assert/strict');
 (async () => {
   const input = JSON.parse(fs.readFileSync(0, 'utf8'));
   const [output] = process.argv.slice(2);
-  const base = 'http://192.168.10.46:3000';
+  const base = 'http://127.0.0.1:3000';
   fs.mkdirSync(output, { recursive: false });
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'zh-CN' });
@@ -54,11 +55,12 @@ const assert = require('node:assert/strict');
     }
     checks.push('three fresh real four-component/resource snapshots; desktop and mobile layout');
     await page.setViewportSize({ width: 1366, height: 768 });
-    await page.getByRole('row').filter({ hasText: '192.168.10.46' })
+    const target = liveDevice(devices, '46');
+    await page.getByRole('row').filter({ hasText: target.address })
       .getByRole('button', { name: '查看详情', exact: true }).click();
     await page.getByRole('heading', { name: '主机资源快照', exact: true }).waitFor();
     await page.getByRole('heading', { name: '网络接口', exact: true }).waitFor();
-    await page.getByText('192.168.10.46/24', { exact: false }).waitFor();
+    await page.getByText(target.address + '/', { exact: false }).waitFor();
     await page.getByRole('heading', { name: '网络接口', exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(output, 'live-host-network-detail.png'), animations: 'disabled' });
     await page.getByRole('button', { name: '关闭详情', exact: true }).click();

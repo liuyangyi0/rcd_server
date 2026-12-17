@@ -23,15 +23,32 @@ type statusHistory struct {
 	writerMu    sync.Mutex
 	sequence    uint64
 	events      []domain.SourceEvent
+	backlog     persistenceBacklog
 	alarms      map[string]alarmStatusWork
 	eventError  string
 	alarmErrors map[string]string
 }
 
+func sourceEventBytes(event domain.SourceEvent) int {
+	return len(event.SourceID) + len(event.Kind) + len(event.Previous) + len(event.Current) + len(event.Message)
+}
+
 func (s *statusHistory) enqueue(events []domain.SourceEvent, status opc.LowerStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.events = append(s.events, events...)
+	for _, event := range events {
+		// Never evict an admitted transition, including the head currently
+		// being written. Current alarm state is independent of event loss.
+		if !s.backlog.admit(len(s.events), sourceEventBytes(event)) {
+			continue
+		}
+		event.SourceID = strings.Clone(event.SourceID)
+		event.Kind = strings.Clone(event.Kind)
+		event.Previous = strings.Clone(event.Previous)
+		event.Current = strings.Clone(event.Current)
+		event.Message = strings.Clone(event.Message)
+		s.events = append(s.events, event)
+	}
 	if s.alarms == nil {
 		s.alarms = make(map[string]alarmStatusWork)
 	}
@@ -39,9 +56,15 @@ func (s *statusHistory) enqueue(events []domain.SourceEvent, status opc.LowerSta
 	s.alarms[status.SourceID] = alarmStatusWork{status: status, version: s.sequence}
 }
 
-func (s *statusHistory) state() (events, alarms int, health string) {
+func (s *statusHistory) usage() (events, alarms int, backlog persistenceBacklog) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return len(s.events), len(s.alarms), s.backlog
+}
+
+func (s *statusHistory) state() (events, alarms int, health string) {
+	s.mu.Lock()
+	events, alarms = len(s.events), len(s.alarms)
 	parts := make([]string, 0, len(s.alarmErrors)+1)
 	if s.eventError != "" {
 		parts = append(parts, "events: "+s.eventError)
@@ -49,17 +72,26 @@ func (s *statusHistory) state() (events, alarms int, health string) {
 	for id, message := range s.alarmErrors {
 		parts = append(parts, "alarms/"+id+": "+message)
 	}
+	s.mu.Unlock()
 	sort.Strings(parts)
-	return len(s.events), len(s.alarms), strings.Join(parts, "; ")
+	return events, alarms, strings.Join(parts, "; ")
 }
 
 func (s *statusHistory) flush(ctx context.Context, appendEvent func(context.Context, domain.SourceEvent) error, reconcile func(context.Context, opc.LowerStatus) error) (eventsWritten, alarmsWritten bool) {
+	return s.flushBatch(ctx, persistenceBatchSize, appendEvent, reconcile)
+}
+
+func (s *statusHistory) drain(ctx context.Context, appendEvent func(context.Context, domain.SourceEvent) error, reconcile func(context.Context, opc.LowerStatus) error) (eventsWritten, alarmsWritten bool) {
+	return s.flushBatch(ctx, persistenceMaxRecords, appendEvent, reconcile)
+}
+
+func (s *statusHistory) flushBatch(ctx context.Context, limit int, appendEvent func(context.Context, domain.SourceEvent) error, reconcile func(context.Context, opc.LowerStatus) error) (eventsWritten, alarmsWritten bool) {
 	s.writerMu.Lock()
 	defer s.writerMu.Unlock()
 	s.mu.Lock()
 	// New arrivals belong to the next pass; a continuous event stream must not
 	// postpone alarm recovery forever. Shutdown (after workers stop) drains all.
-	batch := len(s.events)
+	batch := min(len(s.events), limit)
 	s.mu.Unlock()
 	for i := 0; i < batch; i++ {
 		s.mu.Lock()
@@ -71,10 +103,11 @@ func (s *statusHistory) flush(ctx context.Context, appendEvent func(context.Cont
 		}
 		s.mu.Lock()
 		if err != nil {
-			s.eventError = err.Error()
+			s.eventError = persistenceFailure(err)
 			s.mu.Unlock()
 			break
 		}
+		s.backlog.bytes -= sourceEventBytes(event)
 		s.events[0] = domain.SourceEvent{}
 		s.events = s.events[1:]
 		if len(s.events) == 0 {
@@ -108,7 +141,7 @@ func (s *statusHistory) flush(ctx context.Context, appendEvent func(context.Cont
 			if s.alarmErrors == nil {
 				s.alarmErrors = make(map[string]string)
 			}
-			s.alarmErrors[id] = err.Error()
+			s.alarmErrors[id] = persistenceFailure(err)
 		} else {
 			delete(s.alarmErrors, id)
 			// Content (including timestamps/epoch) can repeat. Only this exact

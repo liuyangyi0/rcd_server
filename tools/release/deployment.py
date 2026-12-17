@@ -106,7 +106,9 @@ def host_directory(release):
 
 
 def require_no_unfinished_release(release, allow_agent_recovery=False):
-    from release_probe import read_json
+    from release_probe import read_json, COMMUNICATION_ENTRY, require_communication_migration_ready
+    if host_directory(release) == COMMUNICATION_ENTRY.parent:
+        require_communication_migration_ready()
     lifecycle = host_directory(release) / '.rcd-host-control' / 'lifecycle.json'
     if lifecycle.exists():
         data = read_json(lifecycle, 65536)

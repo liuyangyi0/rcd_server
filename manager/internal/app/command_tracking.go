@@ -15,20 +15,23 @@ import (
 
 // Owns capability/sync state independently of Runtime's sample/catalog lock.
 type commandTrackingService struct {
-	repo          *store.Repository
-	managerID     string
-	mu            sync.Mutex
-	capabilities  map[string]commandCapability
-	errors        map[string]string
-	wake          chan struct{}
-	audit         *commandAuditService
-	dirtySources  map[string]bool
-	nextPoll      map[string]time.Time
-	inFlight      map[string]bool
-	pendingFlight map[string]bool
-	historyErrors map[string]error
-	pendingErrors map[string]error
-	backfillAfter map[string]string
+	repo              *store.Repository
+	managerID         string
+	mu                sync.Mutex
+	capabilities      map[string]commandCapability
+	errors            map[string]string
+	wake              chan struct{}
+	audit             *commandAuditService
+	dirtySources      map[string]bool
+	nextPoll          map[string]time.Time
+	inFlight          map[string]bool
+	pendingFlight     map[string]bool
+	historyErrors     map[string]error
+	pendingErrors     map[string]error
+	backfillAfter     map[string]string
+	historyRepairs    map[string]*commandHistoryRepair
+	nextHistoryRepair map[string]time.Time
+	historyBefore     map[string]historyPosition
 }
 type commandCapability struct {
 	epoch     uint64
@@ -67,13 +70,7 @@ func (s *commandTrackingService) beginSync(source string, epoch uint64) bool {
 }
 
 func (s *commandTrackingService) beginPendingSync(source string) bool {
-	pending := false
-	for _, detail := range s.audit.pending(source) {
-		if detail.Trace != nil && detail.Trace.Protocol == "tracked" {
-			pending = true
-			break
-		}
-	}
+	pending := s.audit.hasPending(source)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingFlight[source] {
@@ -127,6 +124,9 @@ func (s *commandTrackingService) prune(sources []domain.Source) {
 			delete(s.capabilities, source)
 			delete(s.nextPoll, source)
 			delete(s.dirtySources, source)
+			delete(s.historyRepairs, source)
+			delete(s.nextHistoryRepair, source)
+			delete(s.historyBefore, source)
 		}
 	}
 }
@@ -163,7 +163,7 @@ func (r *Runtime) dispatchCommand(ctx context.Context, command domain.PendingCom
 		return client.WriteLegacyCommandAtEpoch(ctx, route.SendKey, payload, target.localEpoch, func() bool {
 			r.mu.RLock()
 			current := r.statuses[command.SourceID].Epoch == target.globalEpoch && r.connections.current(command.SourceID, target.generation)
-			sequence := r.ackSequences[command.SourceID+"\x00"+route.Port]
+			sequence := r.acks[command.SourceID][route.Port].sequence
 			r.mu.RUnlock()
 			return current && r.commands.resetLegacyBaseline(command.ID, sequence)
 		})
@@ -174,9 +174,6 @@ func (r *Runtime) dispatchCommand(ctx context.Context, command domain.PendingCom
 	}
 	trace := domain.CommandTrace{Protocol: "tracked", GatewayInstanceID: info.GatewayInstanceID, BootID: info.BootID, PhysicalPort: physical, RequestHash: domain.CommandRequestHash(physical, payload)}
 	r.tracking.audit.trace(command, trace)
-	if !r.commands.markTracked(command.ID) {
-		return domain.StatusBadTimeout, fmt.Errorf("command ended before dispatch")
-	}
 	// Queueing, capability discovery and audit I/O have already consumed part
 	// of this command's budget. Never give the lower a fresh full timeout: it
 	// could otherwise start a serial write after our original deadline expired.
@@ -186,6 +183,12 @@ func (r *Runtime) dispatchCommand(ctx context.Context, command domain.PendingCom
 	}
 	request := map[string]any{"action": "submit_command", "schema_version": 1, "manager_instance_id": r.tracking.managerID, "command_id": command.ID,
 		"port_id": physical, "hex_data": payload, "expected_gateway_instance_id": info.GatewayInstanceID, "expected_boot_id": info.BootID, "timeout_ms": timeout.Milliseconds()}
+	if pacing := r.commandPacingBudget(command, info, timeout); pacing > 0 {
+		request["pacing_budget_ms"] = pacing
+	}
+	if !r.commands.markTracked(command.ID) {
+		return domain.StatusBadTimeout, fmt.Errorf("command ended before dispatch")
+	}
 	value, err := target.client.(opc.TrackedCommandClient).SubmitTrackedCommand(ctx, target.localEpoch, request)
 	r.tracking.notify(command.SourceID)
 	if err != nil {
@@ -212,7 +215,7 @@ func (r *Runtime) trackedCommandBudget(ctx context.Context, command domain.Pendi
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	remaining := r.options.CommandTimeout
+	remaining := min(r.options.CommandTimeout, 30*time.Second)
 	if deadline, ok := ctx.Deadline(); ok {
 		if budget := time.Until(deadline); budget < remaining {
 			remaining = budget
@@ -227,6 +230,17 @@ func (r *Runtime) trackedCommandBudget(ctx context.Context, command domain.Pendi
 		return 0, context.DeadlineExceeded
 	}
 	return remaining, nil
+}
+
+// Only an accepted asynchronous Write can outlive the short admission RPC.
+// The worker may credit actual cooldown time once, never renew a retry or
+// spend more than the remaining queue lifetime. Old gateways advertise zero.
+func (r *Runtime) commandPacingBudget(command domain.PendingCommand, info domain.CommandTrackingHealth, execution time.Duration) int64 {
+	if command.Kind != "Write" || info.CommandIntervalMS == 0 || info.CommandIntervalMS > 60_000 {
+		return 0
+	}
+	remaining := time.Until(command.StartedAt.Add(r.options.CommandPendingTTL))
+	return max(0, min(int64(info.CommandIntervalMS), (remaining-execution).Milliseconds()))
 }
 
 func (r *Runtime) commandPhysicalPort(route commandRoute) string {
@@ -259,9 +273,10 @@ func (r *Runtime) acceptCommandEvidence(source string, v domain.TrackedCommand) 
 	case "Expired":
 		terminal.state = domain.CommandTimedOut
 		terminal.status = domain.StatusBadTimeout
-		// The lower watchdog can expire a command while the serial worker
-		// still owns the port. Timer evidence does not prove I/O has drained.
-		terminal.uncertain = true
+		// Only explicit pre-I/O proof permits the next queued command.
+		// Zero counts alone are insufficient: the independent watchdog can
+		// fire while the worker is still inside the serial transaction.
+		terminal.uncertain = !confirmedBeforeSend(v)
 	case "Failed":
 		if v.Error == "ack_timeout" {
 			terminal.state = domain.CommandTimedOut
@@ -275,6 +290,15 @@ func (r *Runtime) acceptCommandEvidence(source string, v domain.TrackedCommand) 
 		r.finishCommand(v.CommandID, terminal.state, terminal.status, terminal.message)
 	}
 }
+
+func confirmedBeforeSend(v domain.TrackedCommand) bool {
+	if v.AuditIncomplete || v.AttemptCount != 0 || v.SentCount != 0 || len(v.Attempts) != 0 {
+		return false
+	}
+	return (v.Accepted && v.Error == "deadline_expired_before_send") ||
+		(!v.Accepted && v.Error == "deadline_expired_before_admission")
+}
+
 func (r *Runtime) commandPort(id string) string {
 	detail, err := r.tracking.audit.detail(context.Background(), id)
 	if err != nil {
@@ -424,12 +448,12 @@ func (r *Runtime) syncCommandHistory(ctx context.Context, source string, target 
 			if detail.Command.SourceID != source || detail.Trace == nil {
 				continue
 			} // shared gateway or no durable pinned identity
-			if evidenceErr := r.tracking.audit.evidence(ctx, source, v); evidenceErr != nil {
+			if evidenceErr := r.tracking.audit.mergeEvidence(ctx, source, v, true); evidenceErr != nil {
 				return evidenceErr
 			}
 			r.acceptCommandEvidence(source, v)
 		}
-		batchErr = r.tracking.audit.commitPage(ctx, source, gateway, batch.Items, &next, batch.HistoryGap)
+		batchErr = r.tracking.audit.commitPage(ctx, source, gateway, batch.Items, &next, batch.HistoryGap || batch.Health.HistoryGap)
 		changed = batchErr == nil && next > cursor && len(batch.Items) > 0
 	}
 	// Recovery also covers already-finished commands and survives manager
@@ -446,6 +470,15 @@ func (r *Runtime) syncCommandHistory(ctx context.Context, source string, target 
 	}
 	if batchErr != nil {
 		return batchErr
+	}
+	if !batch.HistoryGap && !batch.Health.HistoryGap && !batch.Health.AuditDegraded {
+		restored, repairErr := r.repairCommandHistoryPage(ctx, source, target, gateway)
+		if restored {
+			r.broker.Publish(api.Event{Type: "command.changed", SourceID: source})
+		}
+		if repairErr != nil {
+			return repairErr
+		}
 	}
 	if batch.Health.AuditDegraded {
 		return fmt.Errorf("命令审计降级，控制继续执行：%s", batch.Health.AuditError)
@@ -486,7 +519,7 @@ func (r *Runtime) backfillCommandEvidence(ctx context.Context, source string, ta
 			if v.CommandID != id {
 				return changed, fmt.Errorf("lower returned a different recovery command ID")
 			}
-			if err := r.tracking.audit.evidence(ctx, owner, *v); err != nil {
+			if err := r.tracking.audit.mergeEvidence(ctx, owner, *v, true); err != nil {
 				return changed, err
 			}
 			if err := r.tracking.audit.commitPage(ctx, owner, gateway, []domain.TrackedCommand{*v}, nil, false); err != nil {

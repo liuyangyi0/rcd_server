@@ -36,15 +36,15 @@ func (r *Service) IngestLowerLogs(ctx context.Context, batch domain.LowerLogBatc
 	accepted := cursor.AcceptedThrough
 	lastSequence := batch.Events[len(batch.Events)-1].Sequence
 	if lastSequence <= accepted {
-		return domain.LowerLogAck{SourceID: batch.SourceID, BootID: batch.BootID, AcceptedThrough: accepted, ReceivedAt: cursor.UpdatedAt}, nil
+		// A retry after a lost ACK may use a smaller batch. Acknowledge
+		// only this request, without rewinding the durable stream cursor.
+		return domain.LowerLogAck{SourceID: batch.SourceID, BootID: batch.BootID, AcceptedThrough: lastSequence, ReceivedAt: cursor.UpdatedAt}, nil
 	}
 	expected := accepted + 1
 	firstNew := 0
-	for firstNew < len(batch.Events) && batch.Events[firstNew].Sequence <= accepted {
+	// The last event is newer than accepted, so a first new event exists.
+	for batch.Events[firstNew].Sequence <= accepted {
 		firstNew++
-	}
-	if firstNew >= len(batch.Events) {
-		return domain.LowerLogAck{SourceID: batch.SourceID, BootID: batch.BootID, AcceptedThrough: accepted, ReceivedAt: cursor.UpdatedAt}, nil
 	}
 	if batch.Events[firstNew].Sequence != expected {
 		return domain.LowerLogAck{}, &domain.LowerLogSequenceError{Expected: expected, Actual: batch.Events[firstNew].Sequence}

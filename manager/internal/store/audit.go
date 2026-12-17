@@ -109,7 +109,23 @@ func (r *Repository) AppendAudit(ctx context.Context, entry domain.AuditEntry) (
 	if err != nil {
 		return domain.AuditEntry{}, fmt.Errorf("append management audit: %w", err)
 	}
-	entry.ID, err = result.LastInsertId()
+	// SQLite LastInsertId may refer to an unrelated insert on this connection
+	// when OR IGNORE deduplicates a retry.
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return domain.AuditEntry{}, err
+	}
+	if inserted == 0 {
+		var actor, savedDetails string
+		err = r.db.QueryRowContext(ctx, `SELECT id, actor, details FROM management_audit
+			WHERE kind=? AND target=? AND revision=? AND occurred_at=?`,
+			entry.Kind, entry.Target, entry.Revision, encodeTime(entry.OccurredAt)).Scan(&entry.ID, &actor, &savedDetails)
+		if err == nil && (actor != entry.Actor || savedDetails != string(details)) {
+			return domain.AuditEntry{}, fmt.Errorf("management audit identity collision at row %d", entry.ID)
+		}
+	} else {
+		entry.ID, err = result.LastInsertId()
+	}
 	return entry, err
 }
 

@@ -61,7 +61,7 @@ def main():
     args = p.parse_args()
     for value in (args.operation_id, args.device_id, args.host_alias): identifier(value)
     if args.task_id < 1: p.error('native task id required')
-    r = Release(json.loads(args.profile.read_text()), args.host, args.component)
+    r = Release(json.loads(args.profile.read_text()), args.host, args.component, args.host_alias)
     if r.application and (r.p['application']['project_id'] != args.project_id or r.p['application']['definition_sha256'] != args.definition_sha256):
         raise ValueError('registered project/application identity does not match installed target')
     if not r.application and (args.project_id is not None or args.definition_sha256 is not None):

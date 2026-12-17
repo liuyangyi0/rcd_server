@@ -188,6 +188,78 @@ func TestLifecycleStoppedSurvivesAgentRestart(t *testing.T) {
 	safeAction(t, restored, "start", "manager-58")
 }
 
+func TestLifecycleRepairsOnlyItsOwnInterruptedMirror(t *testing.T) {
+	for _, kind := range []string{"same", "lock_busy", "other_owner", "other_fence", "other_actor", "unreadable"} {
+		t.Run(kind, func(t *testing.T) {
+			s, peer := lifecycleFixture(t, "graceful")
+			safeAction(t, s, "start", "manager-30")
+			req := safeAction(t, s, "stop", "manager-30")
+			path, cfg := s.lifecycleMarker(), s.cfg
+			s.Close()
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var previous lifecycleState
+			if err := json.Unmarshal(data, &previous); err != nil {
+				t.Fatal(err)
+			}
+			stale := previous
+			stale.State, stale.Phase = "running", "stopping"
+			switch kind {
+			case "other_owner":
+				stale.Owner = "another-agent"
+			case "other_actor":
+				stale.Actor = "another-actor"
+			case "other_fence":
+				stale.FenceID = "different"
+			}
+			data, _ = json.Marshal(stale)
+			if kind == "unreadable" {
+				data = []byte("{")
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var guard *os.File
+			if kind == "lock_busy" {
+				guard, err = lockLifecycle(filepath.Join(cfg.HostReleaseDir, ".rcd-host-release.lock"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			restored := newTestSupervisor(t, cfg)
+			if guard != nil {
+				guard.Close()
+				if _, err := restored.Resolve(req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restored.maintenancePeer = peer
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v := restored.Snapshot(); v.PID != 0 || !v.ManualStopped {
+				t.Fatalf("stop replayed or lost: %+v", v)
+			}
+			if kind == "same" || kind == "lock_busy" {
+				var m lifecycleState
+				if json.Unmarshal(got, &m) != nil || m.State != "succeeded" || m.RequestID != previous.RequestID || m.FenceID != previous.FenceID {
+					t.Fatalf("unrepaired marker: %s", got)
+				}
+				safeAction(t, restored, "start", "manager-58")
+			} else {
+				if string(data) != string(got) {
+					t.Fatal("foreign marker changed")
+				}
+				_, err := restored.SubmitLifecycle(safeRequest(restored, "start", "manager-58"))
+				requireCode(t, err, "busy")
+			}
+		})
+	}
+}
+
 func TestLifecycleConcurrentManagersOnlyOneAccepted(t *testing.T) {
 	s, _ := lifecycleFixture(t, "graceful")
 	a, b := safeRequest(s, "start", "manager-30"), safeRequest(s, "start", "manager-58")

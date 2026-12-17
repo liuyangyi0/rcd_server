@@ -84,7 +84,9 @@ def image_inventory(entry, running_image, name, images):
     return result
 
 
-def inspect(component, unit, scope, instance, run_as=None, release_roots=(), images=None):
+def inspect(component, unit, scope, instance, run_as=None, release_roots=(), images=None, agent_managed=False):
+    if agent_managed and (component != 'communicate' or unit != 'rcd-communicate-agent.service'):
+        raise ValueError('communication Agent requires its dedicated fixed service')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@-]*\.service', unit):
         raise ValueError('one explicit systemd service unit is required')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', instance):
@@ -100,9 +102,26 @@ def inspect(component, unit, scope, instance, run_as=None, release_roots=(), ima
                 raise ValueError('cross-user inspection requires root')
             args = ['runuser', '-u', run_as, '--', 'env', 'XDG_RUNTIME_DIR=/run/user/' + str(uid),
                     'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' + str(uid) + '/bus'] + args
-    output = subprocess.run(args + ['show', unit, '-p', 'LoadState', '-p', 'ActiveState',
+    def observe(target):
+        return subprocess.run(args + ['show', target, '-p', 'LoadState', '-p', 'ActiveState',
                                       '-p', 'SubState', '-p', 'MainPID', '-p', 'NRestarts', '-p', 'UnitFileState'],
-                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    if component == 'communicate' and unit == 'rcd-communicate.service' and not agent_managed:
+        # Old inventories know only manager/lower. The dedicated fixed unit is
+        # a local machine binding; do not require the business account to read
+        # the installer's private root-owned migration/profile files.
+        candidate = observe('rcd-communicate-agent.service')
+        binding = dict(line.split('=', 1) for line in candidate.stdout.splitlines() if '=' in line)
+        if not candidate.returncode and binding.get('LoadState') == 'loaded':
+            unit, agent_managed = 'rcd-communicate-agent.service', True
+            output = candidate
+        elif (binding.get('LoadState') == 'not-found' and binding.get('MainPID') == '0'
+                and binding.get('ActiveState') == 'inactive'):
+            output = observe(unit)
+        else:
+            raise RuntimeError('communication ownership binding could not be inspected')
+    else:
+        output = observe(unit)
     service = dict(line.split('=', 1) for line in output.stdout.splitlines() if '=' in line)
     if output.returncode and service.get('LoadState') != 'not-found':
         raise RuntimeError('systemd inspection could not confirm service state')
@@ -113,20 +132,28 @@ def inspect(component, unit, scope, instance, run_as=None, release_roots=(), ima
               'scope': scope, 'service': service, 'processes': []}
     name = {'manager': 'RcdManager', 'lower-stack': 'RcdAgent', 'communicate': 'rcd_communicate'}.get(component, component)
     entry = (Path('/opt/rcd/apps') / component / 'bin' / component) if application_id(component) else Path('/opt/rcd/bin') / name
-    result['processes'].append(image_inventory(entry,
+    if not agent_managed:
+        result['processes'].append(image_inventory(entry,
                                Path('/proc') / str(main_pid) / 'exe' if main_pid else None, name, images))
-    if main_pid == 0 and service.get('LoadState') == 'not-found':
+    if not agent_managed and main_pid == 0 and service.get('LoadState') == 'not-found':
         try:
             entry.lstat()
         except FileNotFoundError:
             result['processes'][0].update(installed=False, entry_error='', running=False)
         except OSError:
             pass
-    if component == 'lower-stack':
+    if component == 'lower-stack' or agent_managed:
         # Inspect only children of the exact service PID. Do not adopt, signal,
         # or expose their command line/environment.
         children = set()
         children_known = main_pid == 0
+        if agent_managed and main_pid:
+            try:
+                parent = os.readlink(Path('/proc') / str(main_pid) / 'exe')
+                if (parent[:-10] if parent.endswith(' (deleted)') else parent) != '/opt/rcd/bin/RcdCommunicateAgent':
+                    raise RuntimeError('unexpected communication Agent process image')
+            except OSError as error:
+                raise RuntimeError('communication Agent identity unavailable') from error
         for task in (Path('/proc') / str(main_pid) / 'task').glob('*/children'):
             try:
                 children.update(int(pid) for pid in task.read_text().split())
@@ -143,14 +170,16 @@ def inspect(component, unit, scope, instance, run_as=None, release_roots=(), ima
             except OSError:
                 children_known = False
                 continue
-            if filename == 'rcd_server':
-                item = image_inventory(Path('/opt/rcd/bin/rcd_server'), image, 'rcd_server', images)
+            child_name = 'rcd_communicate' if agent_managed else 'rcd_server'
+            if filename == child_name:
+                item = image_inventory(Path('/opt/rcd/bin') / child_name, image, child_name, images)
                 item['pid'] = pid
                 result['processes'].append(item)
                 lower_count += 1
         result['owned_lower_count'] = lower_count
         if not lower_count:
-            item = image_inventory(Path('/opt/rcd/bin/rcd_server'), None, 'rcd_server', images)
+            child_name = 'rcd_communicate' if agent_managed else 'rcd_server'
+            item = image_inventory(Path('/opt/rcd/bin') / child_name, None, child_name, images)
             # An absent Agent is not proof that no unowned collector is alive.
             # Only a readable, running Agent's child set can confirm "stopped".
             if not children_known or not main_pid:
@@ -217,7 +246,8 @@ def inspect_host(services, roots, applications=None):
     for service in services:
         try:
             probes.append(inspect(service['component'], service['unit'], service['scope'],
-                                  service['instance'], service.get('run_as'), roots, images))
+                                  service['instance'], service.get('run_as'), roots, images,
+                                  **({'agent_managed': True} if service.get('agent_managed') is True else {})))
         except Exception:
             component = service['component']
             names = ['agent', 'lower'] if component == 'lower-stack' else [component]

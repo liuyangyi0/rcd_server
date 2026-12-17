@@ -11,12 +11,14 @@
         <v-btn outlined :disabled="!canManage || !canInspect"
           title="通过已加密SSH凭据接入主机；首次安装后保持停止待配置"
           @click="addHost">添加主机</v-btn>
-        <v-btn v-if="canInspect" color="primary" depressed @click="upgrade(null)">升级软件</v-btn>
+        <v-btn v-if="canInspect" color="primary" depressed :disabled="!!operationBlock"
+          @click="upgrade(null)">升级软件</v-btn>
         <v-btn outlined :loading="loading" title="读取已保存的结果，不发起远端检查" @click="load"
           >刷新列表</v-btn
         >
       </div>
     </header>
+    <PendingOperation :receipt="receipt" />
     <v-alert v-if="error" type="error" text role="alert">{{ error }}</v-alert>
     <p v-if="!canInspect" class="muted" role="status">
       当前账号没有执行任务权限，可查看版本与主机快照，不能发起检查、升级或启停。
@@ -24,11 +26,12 @@
     <v-alert v-if="detailError && !selected" type="warning" text role="alert">
       {{ detailError }}
     </v-alert>
-    <p v-if="error && items.length" class="rcd-warning">
-      当前显示上次读取的历史快照，不能据此确认设备仍在线；连接恢复后自动重试。
+    <p v-if="error && items.length" class="rcd-warning" role="status">
+      本次筛选或第 {{ requestedPage }} 页尚未确认，下方保留上次成功读取的第 {{ page }} 页。
+      请刷新重试，历史快照无法证明设备仍在线。
     </p>
     <v-alert v-if="notice" type="info" text role="status">{{ notice }}</v-alert>
-    <form @submit.prevent="searchNow">
+    <form class="list-query" @submit.prevent="searchNow">
       <v-text-field
         v-model="search"
         label="搜索设备名称或 IP"
@@ -36,7 +39,7 @@
         dense
         hide-details
         clearable
-        @click:clear="searchNow"
+        @click:clear="clearSearch"
       />
       <v-select
         v-model="state"
@@ -45,11 +48,17 @@
         outlined
         dense
         hide-details
-        @change="searchNow"
+        @change="firstPage"
       />
-      <v-btn type="submit" outlined :disabled="loading">查询</v-btn>
+      <v-btn type="submit" outlined>查询</v-btn>
+      <v-btn type="button" text :disabled="!filtersActive" @click="clearFilters">清除筛选</v-btn>
     </form>
-    <p v-if="loading" role="status" class="muted">正在读取版本快照…</p>
+    <div class="query-status" role="status">
+      <span v-if="draftChanged" class="draft">搜索词尚未提交，按回车或点击查询</span>
+      <span v-if="displayedSummary">{{ displayedSummary }}</span>
+      <span v-if="loading">正在读取版本快照…</span>
+      <span v-else-if="lastUpdatedAt">列表更新于 {{ date(lastUpdatedAt) }} · 刷新不会发起检查</span>
+    </div>
     <div class="table-wrap" :aria-busy="loading">
       <table>
         <thead>
@@ -111,7 +120,8 @@
             </td>
             <td class="actions" data-label="操作">
               <v-btn small outlined @click="showDetails(device)">查看详情</v-btn>
-              <v-btn v-if="canInspect" small outlined @click="upgrade(device)">升级软件</v-btn>
+              <v-btn v-if="canInspect" small outlined :disabled="!!operationBlock"
+                @click="upgrade(device)">升级软件</v-btn>
               <v-btn
                 v-if="canInspect"
                 small
@@ -130,7 +140,6 @@
             <td colspan="6" class="empty">
               <strong>{{ emptyTitle }}</strong>
               <p>{{ emptyHint }}</p>
-              <v-btn v-if="search || state" small outlined @click="clearFilters">清除筛选</v-btn>
             </td>
           </tr>
         </tbody>
@@ -146,10 +155,10 @@
           outlined
           dense
           hide-details
-          @change="searchNow"
+          @change="firstPage"
         />
-        <v-btn outlined :disabled="loading || page <= 1" @click="changePage(-1)">上一页</v-btn>
-        <v-btn outlined :disabled="loading || page >= totalPages" @click="changePage(1)"
+        <v-btn outlined :disabled="!canPage || page <= 1" @click="changePage(-1)">上一页</v-btn>
+        <v-btn outlined :disabled="!canPage || page >= totalPages" @click="changePage(1)"
           >下一页</v-btn
         >
       </div>
@@ -231,7 +240,7 @@
           <ServiceControl v-if="['manager', 'agent'].includes(c.value) || application(c.value)"
             :key="`service:${selected.id}:${c.value}`"
             :project-id="projectId" :device="detailDevice" :component="c.value"
-            :application="application(c.value)" :allowed="canInspect" />
+            :application="application(c.value)" :allowed="canInspect" :receipt="receipt" />
           <p v-else-if="c.value === 'lower'">
             下级日常启停请打开 OPC 管理网页，由目标机器的 Agent 安全执行。
           </p>
@@ -241,6 +250,7 @@
           </p>
           <p v-else>该软件尚未登记受控定义，不能根据任意服务名或命令启停。</p>
           <ComponentHistory
+            :receipt="receipt"
             v-if="observation(selected, c.value).state !== 'not_installed'"
             :key="`${projectId}:${selected.id}:${c.value}`"
             :project-id="projectId"
@@ -252,7 +262,8 @@
         </section>
       </section>
     </v-navigation-drawer>
-    <ReleaseWizard v-model="wizard" :project-id="projectId" :initial-device-ids="upgradeIds" />
+    <ReleaseWizard v-model="wizard" :project-id="projectId" :initial-device-ids="upgradeIds"
+      :receipt="receipt" />
     <v-dialog v-model="hostSetupsOpen" max-width="1000">
       <v-card class="host-records" data-testid="host-setup-records">
         <v-card-title>接入与首装记录</v-card-title>
@@ -262,14 +273,16 @@
             {{ hostSetupsError }}
           </v-alert>
           <p v-if="hostSetupsLoading" role="status">正在读取原作业记录…</p>
-          <form class="record-filters" @submit.prevent="loadHostSetups(1)">
+          <form class="record-filters" @submit.prevent="searchHostSetups">
             <v-text-field v-model="hostSetupSearch" label="搜索主机或作业编号" outlined dense
               hide-details clearable maxlength="128"
-              @click:clear="$nextTick(() => loadHostSetups(1))" />
+              @click:clear="hostSetupSearch = ''; searchHostSetups()" />
             <v-select v-model="hostSetupFilter" :items="hostSetupFilters" label="接入状态"
               outlined dense hide-details @change="loadHostSetups(1)" />
             <v-btn type="submit" outlined :disabled="hostSetupsLoading">查询记录</v-btn>
           </form>
+          <p v-if="(hostSetupSearch || '').trim() !== hostSetupSubmitted" role="status"
+            class="rcd-warning">搜索词尚未提交，按回车或点击查询记录。</p>
           <div class="table-wrap">
             <table class="records-table">
               <thead><tr><th>主机 / 地址</th><th>类型 / 状态</th><th>最近更新</th><th>操作</th></tr></thead>
@@ -336,12 +349,21 @@ import ServiceControl from './ServiceControl.vue';
 import MachineBinding from './MachineBinding.vue';
 import HostStatus from './HostStatus.vue';
 import HostEnrollment from './HostEnrollment.vue';
+import PendingOperation from './PendingOperation.vue';
+import receiptStore from './operationReceipt';
+import listQuery from './listQuery';
 
 export default {
   components: {
-    ReleaseWizard, ComponentHistory, ServiceControl, MachineBinding, HostStatus, HostEnrollment,
+    PendingOperation,
+    ReleaseWizard,
+    ComponentHistory,
+    ServiceControl,
+    MachineBinding,
+    HostStatus,
+    HostEnrollment,
   },
-  mixins: [PermissionsCheck],
+  mixins: [PermissionsCheck, receiptStore.page, listQuery],
   props: { projectId: Number },
   data() {
     return {
@@ -350,9 +372,7 @@ export default {
       totalPages: 0,
       page: 1,
       requestedPage: 1,
-      pageSize: 20,
-      search: '',
-      state: '',
+      pollAllowed: true,
       error: '',
       notice: '',
       loading: false,
@@ -372,6 +392,7 @@ export default {
       hostSetupsError: '',
       hostSetupSequence: 0,
       hostSetupSearch: '',
+      hostSetupSubmitted: '',
       hostSetupFilter: '',
       hostSetupPage: 1,
       hostSetupPageSize: 20,
@@ -426,11 +447,12 @@ export default {
     canManage() { return this.can(USER_PERMISSIONS.manageProjectResources); },
     emptyTitle() {
       if (this.error) return '设备列表暂时无法读取';
-      return this.search || this.state ? '没有符合筛选条件的设备' : '尚未添加主机';
+      return this.displayedQuery?.q || this.displayedQuery?.state
+        ? '没有符合筛选条件的设备' : '尚未添加主机';
     },
     emptyHint() {
       if (this.error) return '请重试读取，不要因此重复接入已有主机。';
-      return this.search || this.state ? '可调整条件或清除筛选；不会修改已登记的主机。'
+      return this.displayedQuery?.q || this.displayedQuery?.state ? '可调整条件或清除筛选，不会修改已登记的主机。'
         : '点击“添加主机”开始；之前受理的接入任务可从“接入与首装记录”找回。';
     },
     detailDevice() {
@@ -461,12 +483,15 @@ export default {
       this.hostSetupPage = 1;
       this.hostSetupRequestedPage = 1;
       this.hostSetupQueryKey = '';
+      this.hostSetupSearch = '';
+      this.hostSetupSubmitted = '';
+      this.hostSetupFilter = '';
       this.hostSetupsLoading = false;
       this.hostSetupsError = '';
       this.hostSetupSequence += 1;
       this.applications = [];
       this.loadApplications();
-      this.searchNow();
+      this.resetList();
     },
   },
   created() {
@@ -490,7 +515,6 @@ export default {
       this.enrollmentDevice = null; this.enrollmentComponent = ''; this.enrollmentSetupId = '';
       this.enrollmentOpen = true;
     },
-    clearFilters() { this.search = ''; this.state = ''; this.searchNow(); },
     firstInstallBlocked(id) {
       if (!this.canManage || !this.canInspect) return '当前账号没有首次安装权限。';
       if (!this.detailConfirmed) return '等待独立详情确认后才能首次安装。';
@@ -513,11 +537,15 @@ export default {
       this.hostSetupsOpen = true;
       await this.loadHostSetups();
     },
+    searchHostSetups() {
+      this.hostSetupSubmitted = (this.hostSetupSearch || '').trim();
+      return this.loadHostSetups(1);
+    },
     async loadHostSetups(targetPage = this.hostSetupRequestedPage) {
       const project = this.projectId;
       const query = {
         page_size: this.hostSetupPageSize,
-        q: (this.hostSetupSearch || '').trim(),
+        q: this.hostSetupSubmitted,
         state: this.hostSetupFilter,
       };
       const queryKey = JSON.stringify(query);
@@ -624,7 +652,10 @@ export default {
       this.detailLoading = true;
       // Keep a previous error visible until a successful read replaces it.
       try {
-        const { data } = await axios.get(`${this.endpoint}/${encodeURIComponent(id)}`);
+        const { data } = await axios.get(
+          `${this.endpoint}/${encodeURIComponent(id)}`,
+          { timeout: 15000 },
+        );
         if (!current()) return;
         if (data.id !== id) throw new Error('device identity mismatch');
         this.selected = data;
@@ -633,6 +664,7 @@ export default {
       } catch (err) {
         if (current()) {
           this.detailConfirmed = false;
+          if ([401, 403].includes(err.response?.status)) this.pollAllowed = false;
           this.detailError = err.response?.status === 404
             ? '该设备已不存在或当前账号无法访问，请关闭详情并重新检查列表。'
             : this.errorText(err);
@@ -642,6 +674,7 @@ export default {
       }
     },
     upgrade(device) {
+      if (!this.canInspect || this.operationBlock) return;
       this.upgradeIds = device ? [device.id] : [];
       this.wizard = true;
     },
@@ -710,11 +743,9 @@ export default {
     date(value) {
       return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '尚未确认';
     },
-    searchNow() {
-      this.requestedPage = 1;
-      this.$nextTick(this.load);
-    },
+    firstPage() { return this.load(1); },
     changePage(delta) {
+      if (!this.canPage) return;
       this.load(this.page + delta);
     },
     errorText(err) {
@@ -722,49 +753,54 @@ export default {
         ? '登录已失效，请重新登录。'
         : err.response?.data?.error || '请求失败，请重试；没有因此执行升级。';
     },
-    async load(targetPage) {
+    async load(targetPage, background = false) {
       const requestedPage = Number.isInteger(targetPage) ? targetPage : this.requestedPage;
+      const query = this.queryParams;
       this.requestedPage = requestedPage;
       this.sequence += 1;
       const seq = this.sequence;
       clearTimeout(this.timer);
-      this.loading = true;
-      this.error = '';
+      if (!background) this.loading = true;
+      this.pollAllowed = true;
       // A selected device is independent of the filtered/paginated list.
       // Start both reads so a list failure cannot freeze the open drawer.
       const detail = this.refreshDetail();
       try {
         const { data } = await axios.get(this.endpoint, {
-          params: {
-            page: requestedPage,
-            page_size: this.pageSize,
-            q: this.search || '',
-            state: this.state,
-          },
+          params: { ...query, page: requestedPage },
+          timeout: 15000,
         });
         if (seq !== this.sequence) return;
+        if (requestedPage > Math.max(1, data.total_pages)) {
+          this.load(Math.max(1, data.total_pages));
+          return;
+        }
         this.items = data.items;
         this.total = data.total;
         this.totalPages = data.total_pages;
-        if (requestedPage > Math.max(1, this.totalPages)) {
-          this.load(Math.max(1, this.totalPages));
-          return;
-        }
         this.page = requestedPage;
+        this.displayedQuery = query;
+        this.lastUpdatedAt = new Date().toISOString();
+        this.error = '';
         if (this.items.some((d) => d.last_task_id === this.requestedTaskId)) {
           this.notice = '';
         }
       } catch (err) {
-        if (seq === this.sequence) this.error = this.errorText(err);
+        if (seq === this.sequence) {
+          this.error = this.errorText(err);
+          if ([401, 403].includes(err.response?.status)) this.pollAllowed = false;
+        }
       } finally {
         await detail;
         if (seq === this.sequence) {
           this.loading = false;
-          this.timer = setTimeout(
-            this.load,
-            this.items.some((d) => d.pending_task_id) || this.selected?.pending_task_id
-              ? 3000 : 30000,
-          );
+          if (this.pollAllowed) {
+            this.timer = setTimeout(
+              () => this.load(undefined, true),
+              this.items.some((d) => d.pending_task_id) || this.selected?.pending_task_id
+                ? 3000 : 30000,
+            );
+          }
         }
       }
     },
@@ -1037,3 +1073,4 @@ footer .v-input {
   }
 }
 </style>
+<style scoped src="./ListQuery.css"></style>

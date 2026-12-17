@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"rcd_manager/internal/localnet"
 )
 
 const (
@@ -21,7 +23,9 @@ const (
 // Config contains process-level settings. Groups and lower OPC sources live in SQLite
 // so they can be changed without restarting the service.
 type Config struct {
-	FleetConfigFile string
+	LocalBindingsFile       string
+	LocalHostIP             string
+	FleetConfigFile         string
 	DataDir                 string
 	DatabasePath            string
 	PKIDir                  string
@@ -77,7 +81,9 @@ func Load(args []string) (Config, error) {
 	applyEnv(&cfg)
 
 	fs := flag.NewFlagSet("rcd-manager", flag.ContinueOnError)
-	fs.StringVar(&cfg.FleetConfigFile,"fleet-config",cfg.FleetConfigFile,"path to machine inventory sync settings (separate from business configuration)")
+	fs.StringVar(&cfg.LocalBindingsFile, "local-bindings", cfg.LocalBindingsFile, "identity-based local endpoints file, independent of NIC addresses")
+	fs.StringVar(&cfg.LocalHostIP, "local-host-ip", cfg.LocalHostIP, "this machine's fixed IP; matching downstream connections use loopback even without a NIC")
+	fs.StringVar(&cfg.FleetConfigFile, "fleet-config", cfg.FleetConfigFile, "path to machine inventory sync settings (separate from business configuration)")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "directory for database, logs and PKI")
 	fs.StringVar(&cfg.OPCListen, "opc-listen", cfg.OPCListen, "OPC UA listen address")
 	fs.StringVar(&cfg.OPCAdvertiseHost, "opc-advertise-host", cfg.OPCAdvertiseHost, "host advertised in OPC UA endpoint URLs")
@@ -106,7 +112,15 @@ func Load(args []string) (Config, error) {
 }
 
 func (c Config) Validate() error {
-	if c.FleetConfigFile != "" && !filepath.IsAbs(c.FleetConfigFile) { return errors.New("fleet configuration path must be absolute") }
+	if c.LocalBindingsFile != "" && !filepath.IsAbs(c.LocalBindingsFile) {
+		return errors.New("local bindings path must be absolute")
+	}
+	if err := localnet.Validate(c.LocalHostIP); err != nil {
+		return err
+	}
+	if c.FleetConfigFile != "" && !filepath.IsAbs(c.FleetConfigFile) {
+		return errors.New("fleet configuration path must be absolute")
+	}
 	if strings.TrimSpace(c.DataDir) == "" {
 		return errors.New("data directory is required")
 	}
@@ -169,18 +183,28 @@ func (c Config) ServiceArguments() ([]string, error) {
 	if c.Development {
 		args = append(args, "--dev")
 	}
-	if c.FleetConfigFile != "" { args=append(args,"--fleet-config",c.FleetConfigFile) }
+	if c.LocalHostIP != "" {
+		args = append(args, "--local-host-ip", c.LocalHostIP)
+	}
+	if c.LocalBindingsFile != "" {
+		args = append(args, "--local-bindings", c.LocalBindingsFile)
+	}
+	if c.FleetConfigFile != "" {
+		args = append(args, "--fleet-config", c.FleetConfigFile)
+	}
 	return args, nil
 }
 
 func applyEnv(cfg *Config) {
-	cfg.FleetConfigFile=os.Getenv("RCD_MANAGER_FLEET_CONFIG")
+	cfg.FleetConfigFile = os.Getenv("RCD_MANAGER_FLEET_CONFIG")
 	setString := func(name string, dst *string) {
 		if value, ok := os.LookupEnv(name); ok && strings.TrimSpace(value) != "" {
 			*dst = value
 		}
 	}
 	setString("RCD_MANAGER_DATA_DIR", &cfg.DataDir)
+	setString("RCD_MANAGER_LOCAL_HOST_IP", &cfg.LocalHostIP)
+	setString("RCD_MANAGER_LOCAL_BINDINGS", &cfg.LocalBindingsFile)
 	setString("RCD_MANAGER_OPC_LISTEN", &cfg.OPCListen)
 	setString("RCD_MANAGER_OPC_ADVERTISE_HOST", &cfg.OPCAdvertiseHost)
 	setString("RCD_MANAGER_OPC_USERNAME", &cfg.OPCUsername)

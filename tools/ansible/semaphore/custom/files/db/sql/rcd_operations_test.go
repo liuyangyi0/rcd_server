@@ -55,8 +55,14 @@ func TestRCDOperationIdempotencyCASOrderingAndHostExclusion(t *testing.T) {
 	if err != nil || created || nonce2 != "" || again.ID != o.ID {
 		t.Fatal(again, created, err)
 	}
-	if _, _, _, err = repo.CreateOperation(ctx, 1, "another", req, "operator", 1); !errors.Is(err, rcd.ErrConflict) {
-		t.Fatal("host lock", err)
+	if conflict, secret, inserted, e := repo.CreateOperation(ctx, 1, "another", req, "operator", 1); !errors.Is(e, rcd.ErrConflict) || conflict.ID != "" || secret != "" || inserted {
+		t.Fatal("host lock returned a phantom operation", conflict, inserted, e)
+	}
+	if _, e := repo.OperationForRequest(ctx, 1, 1, "another"); !errors.Is(e, rcd.ErrNotFound) {
+		t.Fatal("rejected operation has a receipt", e)
+	}
+	if conflict, _, _, e := repo.CreateOperation(ctx, 1, "once", req, "other-user", 2); !errors.Is(e, rcd.ErrConflict) || conflict.ID != "" {
+		t.Fatal("another user reused the original request", conflict, e)
 	}
 	if _, err = repo.AuthorizeSubmission(ctx, 1, o.ID, "wrong"); !errors.Is(err, rcd.ErrConflict) {
 		t.Fatal("nonce", err)

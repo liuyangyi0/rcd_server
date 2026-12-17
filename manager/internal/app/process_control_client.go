@@ -15,6 +15,7 @@ import (
 
 	"rcd_manager/internal/buildinfo"
 	"rcd_manager/internal/domain"
+	"rcd_manager/internal/localnet"
 )
 
 const processRequestTimeout = 5 * time.Second
@@ -29,7 +30,10 @@ type ProcessAgentClient interface {
 	Log(context.Context, domain.ProcessBinding, int) (domain.ProcessLog, error)
 }
 
-type processAgentHTTPClient struct{ client *http.Client }
+type processAgentHTTPClient struct {
+	client        *http.Client
+	localBindings map[string]string
+}
 
 func (c *processAgentHTTPClient) SoftwareVersion(ctx context.Context, binding domain.ProcessBinding) (buildinfo.Info, error) {
 	var info buildinfo.Info
@@ -40,9 +44,12 @@ func (c *processAgentHTTPClient) SoftwareVersion(ctx context.Context, binding do
 	return info, err
 }
 
-func newProcessAgentHTTPClient() ProcessAgentClient {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
+func newProcessAgentHTTPClient(localHosts ...string) ProcessAgentClient {
+	var host string
+	if len(localHosts) != 0 {
+		host = localHosts[0]
+	}
+	transport := localnet.Transport(host)
 	transport.MaxIdleConnsPerHost = 4
 	return &processAgentHTTPClient{client: &http.Client{Timeout: processRequestTimeout, Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -65,7 +72,11 @@ func (c *processAgentHTTPClient) exchange(ctx context.Context, binding domain.Pr
 			return err
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, method, domain.NormalizeProcessAgentURL(binding.AgentURL)+path, bytes.NewReader(payload))
+	endpoint := binding.AgentURL
+	if local := c.localBindings[binding.InstanceID]; local != "" {
+		endpoint = local
+	}
+	request, err := http.NewRequestWithContext(ctx, method, domain.NormalizeProcessAgentURL(endpoint)+path, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}

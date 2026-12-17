@@ -2,6 +2,7 @@ package app
 
 import (
 	"rcd_manager/internal/api"
+	"rcd_manager/internal/domain"
 )
 
 // Only immutable routing and transport identity are retained. The payload is
@@ -31,35 +32,42 @@ func (r *Runtime) startQueuedWrite(source, port string) {
 }
 
 // Cancellation never recursively dispatches another entry from the same queue.
-func (r *Runtime) cancelQueuedPort(source, port, reason string) {
-	for _, queued := range r.routes.QueuedCommands() {
-		if queued.SourceID != source || queued.Port != port {
-			continue
-		}
-		command, changes, err := r.commands.cancelQueued(queued.ID, reason, r.finishCommandHistory)
-		if err != nil {
-			continue
-		}
-		r.tracking.audit.record(command)
-		r.broker.Publish(api.Event{Type: "command.changed", Data: command})
-		for _, change := range changes {
-			r.queueSessionRefresh(change.SessionID, change.Route.GroupID)
-		}
+func (r *Runtime) cancelQueuedCommand(id, reason string) {
+	command, changes, err := r.commands.cancelQueued(id, reason, r.finishCommandHistory)
+	if err != nil {
+		return // already dispatched or removed
+	}
+	r.tracking.audit.record(command)
+	r.broker.Publish(api.Event{Type: "command.changed", Data: command})
+	for _, change := range changes {
+		r.queueSessionRefresh(change.SessionID, change.Route.GroupID)
 	}
 }
 
 func (r *Runtime) cancelDisconnectedQueued() {
-	for _, command := range r.routes.QueuedCommands() {
-		r.commands.mu.Lock()
-		meta := r.commands.meta[command.ID]
-		r.commands.mu.Unlock()
-		if meta.queued == nil {
+	r.cancelDisconnectedSnapshot(r.routes.QueuedCommands())
+}
+
+// A reconnect may already have queued new writes to the same physical port.
+// Only cancel the exact reservation whose captured epoch was checked.
+func (r *Runtime) cancelDisconnectedSnapshot(snapshot []domain.PendingCommand) {
+	affected := make(map[[2]string]bool)
+	for _, command := range snapshot {
+		queued, present := r.commands.queuedTarget(command.ID)
+		if !present {
 			continue
 		}
 		target, ok := r.captureLowerCommandTarget(command.SourceID, command.Port, true)
-		if r.closing.Load() || !ok || target.globalEpoch != meta.queued.target.globalEpoch ||
-			target.generation != meta.queued.target.generation {
-			r.cancelQueuedPort(command.SourceID, command.Port, "queued command connection lost; not sent")
+		if r.closing.Load() || !ok || target.globalEpoch != queued.globalEpoch || target.generation != queued.generation {
+			r.cancelQueuedCommand(command.ID, "queued command connection lost; not sent")
+			affected[[2]string{command.SourceID, command.Port}] = true
+		}
+	}
+	// Status callbacks may hold configMu. A newly exposed head (e.g. after
+	// dropping an unready old write) must be claimed outside the callback.
+	for key := range affected {
+		if _, ok := r.routes.QueueHead(key[0], key[1]); ok && !r.closing.Load() {
+			go r.startQueuedWrite(key[0], key[1])
 		}
 	}
 }

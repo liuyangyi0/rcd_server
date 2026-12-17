@@ -260,7 +260,7 @@ def main():
     p.add_argument('--project-id', type=int)
     p.add_argument('--definition-sha256')
     args = p.parse_args()
-    r = Release(read_json(args.profile), args.host, args.component)
+    r = Release(read_json(args.profile), args.host, args.component, args.host_alias)
     if r.application and (r.p['application']['project_id'] != args.project_id or r.p['application']['definition_sha256'] != args.definition_sha256):
         raise ValueError('registered project/application identity does not match installed service')
     binding = {'schema_version': 1, 'operation_id': args.operation_id, 'task_id': args.task_id,

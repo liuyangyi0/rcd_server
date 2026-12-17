@@ -1,5 +1,6 @@
 // Post-update read-only UI checks on 46. Credentials arrive over stdin, never
 // CLI/environment/evidence. Only native login may POST; no release is submitted.
+const { liveDevice } = require('./browser_live_checks.cjs');
 const { chromium } = require(process.env.RCD_PLAYWRIGHT_MODULE || 'playwright');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -8,7 +9,7 @@ const assert = require('node:assert/strict');
 (async () => {
   const input = JSON.parse(fs.readFileSync(0, 'utf8'));
   const [output] = process.argv.slice(2);
-  const base = 'http://192.168.10.46:3000';
+  const base = 'http://127.0.0.1:3000';
   fs.mkdirSync(output, { recursive: false });
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'zh-CN' });
@@ -42,7 +43,11 @@ const assert = require('node:assert/strict');
     await wizard.getByRole('button', { name: '下一步', exact: true }).click();
     await wizard.getByRole('button', { name: '刷新设备与兼容性', exact: true }).waitFor();
     await wizard.getByRole('button', { name: '刷新设备与兼容性', exact: true }).click();
-    await wizard.getByText('RCD 30 · 192.168.10.30', { exact: true }).waitFor();
+    const response = await context.request.get(`${base}/api/project/1/rcd/devices?page_size=100`);
+    assert.ok(response.ok());
+    const devices = (await response.json()).items;
+    const first = liveDevice(devices, '30');
+    await wizard.getByText(first.name + ' · ' + first.address, { exact: true }).waitFor();
     await page.screenshot({ path: path.join(output, 'live-target-checks.png') });
     await wizard.getByRole('button', { name: '取消', exact: true }).click();
     checks.push('live package details open the correct upgrade wizard; target refresh is GET-only; cancelled without submission');
@@ -60,9 +65,9 @@ const assert = require('node:assert/strict');
     checks.push('original successful task, manual detail refresh, actual stage results, 1366/1920 layout');
     await page.goto(`${base}/project/1/rcd/devices`);
     await page.getByRole('heading', { name: '设备与版本', exact: true }).waitFor();
-    await page.getByText('192.168.10.30', { exact: true }).waitFor();
-    await page.getByText('192.168.10.58', { exact: true }).waitFor();
-    await page.getByText('192.168.10.46', { exact: true }).waitFor();
+    for (const alias of ['30', '58', '46']) {
+      await page.getByText(liveDevice(devices, alias).address, { exact: true }).waitFor();
+    }
     await page.screenshot({ path: path.join(output, 'live-devices.png') });
     checks.push('three registered devices and preserved real component snapshots');
     assert.deepEqual(errors, []);

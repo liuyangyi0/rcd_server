@@ -158,9 +158,11 @@ class SoftwareAcceptanceError(RuntimeError):
 
 
 class Release:
-    def __init__(self, profile, host, component):
-        self.p = profile
-        if profile['host'] != host or profile['component'] != component:
+    def __init__(self, profile, host, component, host_alias=None):
+        from release_probe import matches_target, communication_guard
+        # Keep the original profile byte-for-byte for recovery fingerprints.
+        self.p, self.target_host, self.host_alias = profile, host, host_alias
+        if not matches_target(profile, host, component, host_alias):
             raise ValueError('profile target does not match explicit host/component')
         if not component_slug(component):
             raise ValueError('invalid component')
@@ -204,25 +206,38 @@ class Release:
             raise ValueError('run_as requires an explicit systemd user account')
         if control.get('kind') in ('systemd-user', 'systemd-system') and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@-]*\.service', control.get('unit', '')):
             raise ValueError('one explicit systemd service unit is required')
-        for url in [control.get('url'), profile.get('health_url')]:
+        agent_guard = communication_guard(profile) or {}
+        if agent_guard and (component != 'communicate' or set(agent_guard) != {'url', 'instance_id'} or
+                            not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', agent_guard.get('instance_id', ''))):
+            raise ValueError('fixed communication Agent guard required')
+        for url in [control.get('url'), profile.get('health_url'), agent_guard.get('url')]:
             if url:
                 parsed = urllib.parse.urlparse(url)
+                if parsed.scheme == 'https' and host != profile['host'] and parsed.hostname == profile['host']:
+                    raise ValueError('HTTPS endpoint still names the former host; bind a valid local endpoint')
                 if (parsed.scheme not in ('http', 'https') or parsed.username or parsed.password or
-                        parsed.query or parsed.fragment or parsed.hostname not in {'127.0.0.1', 'localhost', host}):
+                        parsed.query or parsed.fragment or parsed.hostname not in {'127.0.0.1', 'localhost', host, profile['host']}):
                     raise ValueError('control and health endpoints must belong to the explicitly named host without credentials/query')
 
     def local_host(self):
-        if platform.system() != 'Linux' or self.p['host'] not in run('hostname', '-I').split():
+        if platform.system() != 'Linux' or self.target_host not in run('hostname', '-I').split():
             raise RuntimeError('run this tool ON the explicitly named Linux host')
 
-    def json_request(self, suffix, payload=None):
-        c = self.p['control']
+    def local_url(self, url):
+        endpoint = urllib.parse.urlsplit(url)
+        if endpoint.scheme == 'http' and endpoint.hostname in {self.p['host'], self.target_host}:
+            port = ':' + str(endpoint.port) if endpoint.port else ''
+            return endpoint._replace(netloc='127.0.0.1' + port).geturl()
+        return url
+
+    def json_request(self, suffix, payload=None, control=None):
+        c = self.p['control'] if control is None else control
         headers = {'X-RCD-Instance-ID': c['instance_id']}
         data = None
         if payload is not None:
             headers.update({'Content-Type': 'application/json', 'If-Match': '"' + payload['expected_revision'] + '"'})
             data = json.dumps(payload).encode()
-        request = urllib.request.Request(c['url'].rstrip('/') + suffix, data=data, headers=headers)
+        request = urllib.request.Request(self.local_url(c['url']).rstrip('/') + suffix, data=data, headers=headers)
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 raise RuntimeError('process agent redirect refused')
@@ -334,6 +349,15 @@ class Release:
         return values
 
     def require_stopped_communicate(self):
+        from release_probe import (COMMUNICATION_ENTRY, COMMUNICATION_ROOT, communication_guard,
+                                   require_communication_migration_ready, validate_communication_profile)
+        migration = None
+        if self.entry == COMMUNICATION_ENTRY or self.runtime == COMMUNICATION_ROOT:
+            migration = require_communication_migration_ready()
+            if migration is not None:
+                validate_communication_profile(self.p)
+                if migration['phase'] == 'completed' and not communication_guard(self.p):
+                    raise RuntimeError('completed communication migration requires its fixed Agent guard')
         if self.p.get('control', {}).get('kind') not in ('systemd-user', 'systemd-system'):
             raise RuntimeError('communicate must use its own fixed systemd service, never the lower Agent')
         output = self.systemctl('show', self.p['control']['unit'], '--property=LoadState,ActiveState,SubState,MainPID,Job')
@@ -342,6 +366,18 @@ class Release:
                 and values.get('ActiveState') in ('inactive', 'failed')
                 and values.get('SubState') in ('dead', 'failed') and values.get('Job') in ('', '0')):
             raise RuntimeError('通信程序尚不支持可信的活动通信排空；服务未确认停止，发布器不会自动停止或重启它')
+        guard = communication_guard(self.p)
+        if guard:
+            # The legacy unit is disabled after Agent adoption. Its zero PID
+            # alone can no longer prove that the actual child is stopped.
+            state = self.json_request('/api/v1/process', control=guard)
+            if (state.get('instance_id') != guard['instance_id'] or state.get('gateway_instance_id') != 'communicate-46'
+                    or state.get('executable') != str(self.entry)
+                    or state.get('work_dir') != self.p.get('work_dir', str(self.runtime))
+                    or state.get('state') != 'stopped' or state.get('desired_state') != 'stopped'
+                    or state.get('pid') or state.get('pending_request_id')
+                    or (state.get('lifecycle') and state['lifecycle'].get('state') not in ('succeeded', 'failed'))):
+                raise RuntimeError('通信Agent尚未确认人为停止；请先在管理网页安全停止通信程序，不能覆盖运行映像')
 
     def validate_state_inventory(self):
         # A maintenance generation is control state, not disposable cache.
@@ -392,6 +428,7 @@ class Release:
             test_env['RCD_VERIFY_WEB_HELP'] = '1'
             run('go', 'test', './...', cwd=self.source / 'manager', env=test_env)
             run('go', 'build', '-trimpath', '-ldflags', identity_ldflags(identity), '-o', str(artifact), './cmd/rcd-manager', cwd=self.source / 'manager')
+            run(str(artifact), 'check-web')
         elif self.p['component'] == 'communicate':
             project = self.source / 'communicate'
             run('cargo', 'test', '--locked', '-j2', cwd=project)
@@ -468,7 +505,7 @@ class Release:
                             return {'pid': pid, 'binary_sha256': expected, 'normal_process_ready': True}
                         continue
                     if self.p.get('health_url'):
-                        with urllib.request.urlopen(self.p['health_url'], timeout=3) as response:
+                        with urllib.request.urlopen(self.local_url(self.p['health_url']), timeout=3) as response:
                             if not json.load(response).get('ok'):
                                 raise RuntimeError('not ready')
                     if self.p['component'] == 'agent':

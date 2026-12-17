@@ -6,13 +6,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
+const { prepareView, prepareDefinition } = require('./ui_state_helpers.cjs');
 
 function deferred() {
   let resolve; let reject;
   const promise = new Promise((a, b) => { resolve = a; reject = b; });
   return { promise, resolve, reject };
 }
-function component(name, axios = {}) {
+function component(name, axios = {}, stored = new Map()) {
   const source = fs.readFileSync(path.join(__dirname, 'files/web/src/views/rcd', `${name}.vue`), 'utf8');
   const code = source.match(/<script>([\s\S]*?)<\/script>/)[1]
     .replace(/^import .*;\r?$/gm, '').replace('export default', 'module.exports =');
@@ -24,9 +25,11 @@ function component(name, axios = {}) {
     sessionStorage: { getItem() { return null; }, setItem() {} },
     document: { title: '' },
     clearTimeout() {}, setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; } };
+  const helpers = prepareView(context, stored);
   vm.runInNewContext(code, context, { filename: `${name}.vue` });
-  const definition = context.module.exports;
+  const definition = prepareDefinition(context);
   const state = { ...(definition.data ? definition.data() : {}), projectId: 1,
+    receipt: helpers.receiptStore.open(1, 7),
     initialDeviceIds: [], initialComponent: 'lower',
     initialPackage: null, action: 'upgrade', value: true, $emit() {},
     $route: { query: {} }, $router: { async replace() {}, async push() {} },
@@ -35,10 +38,10 @@ function component(name, axios = {}) {
   for (const [key, get] of Object.entries(definition.computed || {})) {
     Object.defineProperty(state, key, { get: get.bind(state) });
   }
-  return { state, definition, timers };
+  return { state, definition, timers, ...helpers };
 }
 function pkg(id = 'p1', comp = 'lower') { return { id, revision: 1, manifest: { component: comp, version: id } }; }
-function device() { return { id: 'd1', revision: 2, state: 'checked', last_success_at: new Date().toISOString(), release_template_id: 1, components: [{ component: 'lower', state: 'running' }] }; }
+function device() { return { id: 'd1', revision: 2, state: 'checked', last_success_at: new Date().toISOString(), release_template_id: 1, inventory_id: 5, components: [{ component: 'lower', state: 'running' }] }; }
 
 test('partial completion is explicitly labelled, filterable and not a total pre-install failure', () => {
   const {state:s}=component('Operations');
@@ -58,17 +61,44 @@ test('service control has no package, pins one target and resolves with original
   const calls = [];
   const { state: s } = component('ServiceControl', { post: async (url, body, options) => {
     calls.push({url, body:JSON.stringify(body), key:options.headers['Idempotency-Key']});
-    if (calls.length === 1) throw new Error('reply lost');
-    return {data:{id:'original-operation'}};
+    throw new Error('reply lost');
+  }, get: async (url, options) => {
+    calls.push({url, key:options.params.request_id});
+    return {data:{id:'a'.repeat(64),user_id:7}};
   } });
   s.component = 'manager';s.allowed = true;s.device = {...device(),control_template_id:21,components:[{component:'manager',state:'running'}]};
   s.open('restart');s.paused = true;await s.submit();
   assert.equal(s.pending.action,'restart');assert.equal(s.opened,true);
   s.device = {...s.device,revision:99,active_operation_id:'original-operation'};
   await s.submit();assert.equal(s.pending,null);assert.equal(calls.length,2);
-  assert.equal(calls[0].body,calls[1].body);assert.equal(calls[0].key,calls[1].key);
+  assert.equal(calls[1].url,'/api/project/1/rcd/operations/lookup');
+  assert.equal(calls[0].key,calls[1].key);
   assert.equal(JSON.parse(calls[0].body).package_id,undefined);
   assert.equal(JSON.parse(calls[0].body).targets[0].revision,2);
+});
+
+test('missing service lookup stays read-only after exiting the dialog', async () => {
+  const posts = []; const reads = [];
+  const { state: s } = component('ServiceControl', {
+    post: async (_, body, options) => {
+      posts.push(options.headers['Idempotency-Key']);
+      throw new Error('never reached the server');
+    },
+    get: async (_, config) => {
+      reads.push(config.params.request_id);
+      throw { response: { status: 404 } };
+    },
+  });
+  s.component = 'manager'; s.allowed = true;
+  s.device = { ...device(), control_template_id: 3, components: [{ component: 'manager', state: 'running' }] };
+  s.open('restart'); s.paused = true; await s.submit();
+  const original = s.pending;
+  await s.submit(); await s.submit();
+  assert.equal(s.pending, original); assert.match(s.error, /尚未查到/);
+  assert.equal(posts.length, 1); assert.deepEqual(reads, [posts[0], posts[0]]);
+  s.close(); assert.equal(s.opened, false); assert.equal(s.pending, null);
+  s.open('restart'); assert.equal(s.opened, false); await s.submit(); assert.equal(posts.length, 1);
+  assert.equal(s.paused, false); assert.equal(s.key, '');
 });
 
 test('service controls refuse stale evidence, wrong state or missing permission', () => {
@@ -76,6 +106,200 @@ test('service controls refuse stale evidence, wrong state or missing permission'
   s.device={...device(),control_template_id:21,components:[{component:'agent',state:'running'}]};
   assert.notEqual(s.reason('recover'),'');s.device.components[0].state='stopped';assert.equal(s.reason('recover'),'');
   s.device.state='stale';assert.notEqual(s.reason('recover'),'');s.device.state='checked';s.allowed=false;assert.notEqual(s.reason('recover'),'');
+});
+
+for (const action of ['upgrade', 'restore', 'restart']) {
+  test(`${action} reserves only an opaque key before sending; reload recovers for the same actor only`, async () => {
+    const posts = []; const reads = []; const routes = []; const slot = 'rcd:operation:v1:1:7';
+    const http = {
+      post: async (url, body, { headers }) => {
+        posts.push({ url, body, headers, before: [...view.stored.entries()] });
+        throw new Error('lost response');
+      },
+      get: async (url, options) => {
+        reads.push({ url, options });
+        return { data: { id: 'a'.repeat(64), user_id: 7 } };
+      },
+    };
+    const view = action === 'restart' ? component('ServiceControl', http) : ready(http);
+    const { state: s, receiptStore, stored } = view;
+    if (action === 'restart') {
+      s.component = 'manager'; s.allowed = true;
+      s.device = { ...device(), control_template_id: 7, components: [{ component: 'manager', state: 'running' }] };
+      s.open(action); s.paused = true;
+    } else {
+      s.action = action; s.initialDeviceIds = ['d1'];
+    }
+    await s.submit();
+    assert.equal(posts.length, 1); assert.equal(posts[0].body.action, action);
+    const key = posts[0].headers['Idempotency-Key'];
+    assert.match(key, /^[a-f0-9]{40}$/); assert.equal(posts[0].headers['X-RCD-Operator-ID'], '7');
+    assert.deepEqual(posts[0].before, [[slot, key]]);
+    assert.deepEqual([...stored.entries()], [[slot, key]]);
+    assert.equal(receiptStore.open(2, 7).key, ''); assert.equal(receiptStore.open(1, 8).key, '');
+    assert.equal(receiptStore.reserve(receiptStore.open(1, 7), 1), '');
+    const { state: reload } = component('PendingOperation', http, stored);
+    reload.$router.push = (route) => { routes.push(route); };
+    await reload.lookup(); assert.equal(reads.length, 1);
+    assert.equal(reads[0].url, '/api/project/1/rcd/operations/lookup');
+    assert.equal(reads[0].options.params.request_id, key);
+    assert.equal(reads[0].options.headers['X-RCD-Operator-ID'], '7');
+    assert.equal(stored.get(slot), key);
+    reload.show(); assert.equal(routes[0].query.operation, 'a'.repeat(64));
+    assert.equal(stored.size, 0); assert.equal(posts.length, 1);
+  });
+}
+
+test('failed storage, absent actor and a conflicting receipt block POST before transport', async () => {
+  for (const mode of ['blocked', 'ignored', 'corrupt', 'no user', 'another receipt']) {
+    let posts = 0;
+    const { state: s, receiptStore, storage, stored } = ready({ post: async () => { posts += 1; } });
+    if (mode === 'blocked') storage.setItem = () => { throw new Error('denied'); };
+    if (mode === 'ignored') storage.setItem = () => {};
+    if (mode === 'no user') s.receipt = receiptStore.open(1, null);
+    if (mode === 'corrupt') {
+      stored.set(s.receipt.slot, 'bad-key'); s.receipt = receiptStore.open(1, 7);
+    }
+    if (mode === 'another receipt') stored.set(s.receipt.slot, 'b'.repeat(40));
+    await s.submit();
+    assert.equal(posts, 0, mode); assert.equal(s.busy, false); assert.ok(receiptStore.blocked(s.receipt));
+  }
+});
+
+test('404 requires explicit human review before local dismissal, never retransmits', async () => {
+  const slot = 'rcd:operation:v1:1:7'; const key = 'a'.repeat(40);
+  const stored = new Map([[slot, key]]);
+  const calls = [];
+  const { state: s } = component('PendingOperation', {
+    get: async (url) => { calls.push(url); throw { response: { status: 404 } }; },
+    post: async () => { calls.push('unexpected POST'); },
+  }, stored);
+  await s.lookup(); s.dismiss(); assert.equal(stored.get(slot), key);
+  s.reviewed = true; s.dismiss();
+  assert.equal(stored.size, 0); assert.deepEqual(calls, ['/api/project/1/rcd/operations/lookup']);
+});
+
+test('auth errors, invalid replies and a late lookup cannot acknowledge another receipt', async () => {
+  const slot = 'rcd:operation:v1:1:7'; const key = 'c'.repeat(40);
+  const stored = new Map([[slot, key]]);
+  const late = deferred(); let i = 0;
+  const { state: s, receiptStore } = component('PendingOperation', {
+    get: async () => {
+      i += 1;
+      if (i === 1) throw { response: { status: 403 } };
+      if (i === 2) return { data: { id: 'c'.repeat(64), user_id: 3 } };
+      if (i === 3) return { data: { id: 'malformed', user_id: 7 } };
+      return late.promise;
+    },
+  }, stored);
+  for (let j = 0; j < 3; j += 1) {
+    await s.lookup(); s.reviewed = true; s.dismiss();
+    assert.equal(s.operationId, ''); assert.equal(stored.get(slot), key);
+  }
+  const old = s.receipt; const lookup = s.lookup();
+  s.receipt = receiptStore.open(2, 7);
+  stored.set(slot, 'd'.repeat(40));
+  late.resolve({ data: { id: 'e'.repeat(64), user_id: 7 } }); await lookup;
+  assert.equal(s.operationId, ''); assert.equal(receiptStore.clear(old, key), false);
+  assert.equal(stored.get(slot), 'd'.repeat(40));
+});
+
+for (const name of ['Devices', 'Operations']) {
+  test(`${name} refresh, polling and pagination preserve the unsubmitted draft`, async () => {
+    const calls = []; let offline = false;
+    const { state: s, timers } = component(name, { get: async (url, { params }) => {
+      calls.push(params);
+      if (offline) throw new Error('offline');
+      return { data: { items: [{ id: params.q }], total: 120, total_pages: 3 } };
+    } });
+    s.search = '  saved  '; await s.searchNow();
+    s.search = 'draft'; assert.equal(s.draftChanged, true);
+    await timers.at(-1).fn(); await s.load();
+    if (name === 'Operations') await s.load(false, 2); else await s.load(2);
+    assert.equal(calls.length, 4); assert.ok(calls.every((params) => params.q === 'saved'));
+    assert.equal(s.search, 'draft'); assert.match(s.displayedSummary, /saved/);
+    s.pageSize = 50; await s.firstPage();
+    assert.equal(calls.at(-1).q, 'saved'); assert.equal(calls.at(-1).page, 1);
+    offline = true; await s.searchNow();
+    assert.equal(s.canPage, false); assert.equal(s.items[0].id, 'saved');
+    assert.match(s.displayedSummary, /saved/); assert.ok(s.error);
+    s.search = 'next draft'; offline = false; await s.load();
+    assert.equal(calls.at(-1).q, 'draft'); assert.equal(s.search, 'next draft');
+    assert.equal(s.items[0].id, 'draft'); assert.equal(s.canPage, true);
+    await s.clearFilters();
+    assert.equal(calls.at(-1).q, ''); assert.equal(s.search, ''); assert.equal(s.page, 1);
+  });
+
+  test(`${name} late polling response cannot overwrite an explicit new query`, async () => {
+    const late = deferred();
+    const { state: s } = component(name, { get: async (url, { params }) => {
+      if (!params.q) return late.promise;
+      return { data: { items: [{ id: params.q }], total: 1, total_pages: 1 } };
+    } });
+    const prior = name === 'Devices' ? s.load(undefined, true) : s.load(true);
+    assert.equal(s.loading, false);
+    s.search = 'new'; await s.searchNow(); s.search = 'draft';
+    late.resolve({ data: { items: [], total: 0, total_pages: 0 } }); await prior;
+    assert.equal(s.items[0].id, 'new'); assert.equal(s.search, 'draft');
+    assert.equal(s.displayedQuery.q, 'new');
+  });
+}
+
+test('an open service confirmation pins the selected target, action and evidence until cancelled', async () => {
+  const writes = [];
+  const { state: s, definition } = component('ServiceControl', {
+    post: async (url, body, config) => {
+      writes.push({ body, revision: config.headers['If-Match'] });
+      return { data: { id: 'b'.repeat(64), user_id: 7 } };
+    },
+  });
+  const baseline = { ...device(), name: 'Machine A', address: '192.168.10.46', control_template_id: 9,
+    components: [{ component: 'manager', state: 'running' }] };
+  s.component = 'manager'; s.allowed = true;
+  for (const change of [
+    () => { s.device.revision += 1; },
+    () => { s.device.id = 'd2'; },
+    () => { s.device.address = '192.168.10.58'; },
+    () => { s.component = 'agent'; },
+    () => { s.device.state = 'check_failed'; },
+    () => { s.allowed = false; },
+    () => { s.device.active_operation_id = 'lock'; },
+    () => { s.now += 181000; s.device.last_success_at = new Date(s.now).toISOString(); },
+  ]) {
+    s.now = Date.now(); s.device = { ...baseline }; s.component = 'manager'; s.allowed = true;
+    s.open('restart'); s.paused = true;
+    assert.equal(s.canSubmit, true);
+    change(); s.open('stop');
+    assert.equal(s.confirmation.action, 'restart');
+    assert.equal(s.confirmation.component, 'manager');
+    assert.equal(s.confirmation.id, baseline.id);
+    assert.equal(s.confirmation.revision, baseline.revision);
+    assert.equal(s.confirmation.address, baseline.address);
+    assert.ok(s.confirmationReason); assert.equal(s.canSubmit, false);
+    definition.watch.confirmationReason.call(s, s.confirmationReason);
+    assert.equal(s.paused, false);
+    s.paused = true; await s.submit();
+    assert.equal(s.paused, false); assert.equal(writes.length, 0);
+    s.close();
+  }
+  s.device = { ...baseline, revision: 8 }; s.now = Date.now();
+  s.open('restart'); assert.equal(s.canSubmit, false);
+  s.paused = true; await s.submit();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].body.targets[0].revision, 8); assert.equal(writes[0].revision, '"8"');
+});
+
+test('application confirmation clears both consents after binding changes', () => {
+  const { state: s, definition } = component('ServiceControl');
+  s.allowed = true; s.component = 'viewer';
+  s.application = { component: 'viewer', name: '现场查看器' };
+  s.device = { ...device(), control_template_id: 1, components: [{ component: 'viewer', state: 'stopped' }] };
+  s.open('start'); s.paused = true; s.applicationConfirmed = true;
+  assert.equal(s.canSubmit, true);
+  s.device = { ...s.device, revision: 3 };
+  definition.watch.confirmationReason.call(s, s.confirmationReason);
+  assert.equal(s.canSubmit, false); assert.equal(s.paused, false);
+  assert.equal(s.applicationConfirmed, false);
 });
 
 test('closed device deep link stays closed when a delayed detail response arrives', async () => {
@@ -96,7 +320,7 @@ test('selected device refreshes independently when filters exclude it from the l
   s.selected = device(); s.detailConfirmed = true; s.state = 'checked';
   await s.load();
   assert.equal(calls.filter((c) => c.url.endsWith('/d1')).length, 1);
-  assert.equal(calls.find((c) => c.options).options.params.state, 'checked');
+  assert.equal(calls.find((c) => c.options?.params).options.params.state, 'checked');
   assert.equal(s.items.length, 0); assert.equal(s.selected, latest);
   assert.equal(s.detailDevice.state, 'check_failed'); assert.equal(s.detailError, '');
   assert.equal(s.version(s.selected, 'lower'), '—');
@@ -210,23 +434,27 @@ test('closing a wizard invalidates its pending initialization', async () => {
   a.resolve({ data: { items: [device()] } }); await loading;
   assert.equal(s.devices.length, 0);
 });
-test('uncertain submission retries the identical request and prevents concurrent double-clicks', async () => {
-  const a = deferred(); const requests = [];
-  const { state: s } = ready({ post: (_, body, options) => { requests.push({ body: JSON.stringify(body), key: options.headers['Idempotency-Key'] }); return a.promise; } });
+test('uncertain submission only looks up the original key and prevents concurrent double-clicks', async () => {
+  const a = deferred(); const b = deferred(); const requests = []; const reads = [];
+  const { state: s } = ready({
+    post: (_, body, options) => { requests.push(options.headers['Idempotency-Key']); return a.promise; },
+    get: (url, config) => { reads.push({ url, key: config.params.request_id }); return b.promise; },
+  });
   const first = s.submit(); await s.submit(); assert.equal(requests.length, 1);
   a.reject(new Error('lost response')); await first;
-  assert.ok(s.pendingRequest); s.selectedIds = []; s.packageId = ''; // retry must not consult mutable form fields
-  await s.submit(); assert.equal(requests.length, 2); assert.deepEqual(requests[0], requests[1]);
+  assert.ok(s.pendingRequest); s.selectedIds = []; s.packageId = '';
+  const lookup = s.submit(); await s.submit();
+  assert.deepEqual(reads, [{ url: '/api/project/1/rcd/operations/lookup', key: requests[0] }]);
+  b.resolve({ data: { id: 'a'.repeat(64), user_id: 7 } }); await lookup;
+  assert.equal(requests.length, 1); assert.equal(s.pendingRequest, null);
 });
 test('definitive first rejection permits editing; auth failure after ambiguity does not', async () => {
   const { state: s } = ready({ post: async () => { throw { response: { status: 409 } }; } });
   await s.submit(); assert.equal(s.pendingRequest, null); assert.equal(s.requestKey, '');
-  let calls = 0;
-  const other = ready({ post: async () => {
-    calls += 1;
-    if (calls === 1) throw new Error('network');
-    throw { response: { status: 401 } };
-  } }).state;
+  const other = ready({
+    post: async () => { throw new Error('network'); },
+    get: async () => { throw { response: { status: 401 } }; },
+  }).state;
   await other.submit(); const pending = other.pendingRequest;
   await other.submit(); assert.equal(other.pendingRequest, pending);
   assert.equal(other.loginRequired, true);
@@ -294,7 +522,9 @@ test('duplicate disabled package stays disabled at the upload next-step entry', 
 
 test('release confirmation sorts selected machines exactly as the executor, not list order', () => {
   const { state: s } = ready({});
-  s.devices = ['46', '30', '58'].map((n) => ({ ...device(), id: `d${n}`, address: `192.168.10.${n}` }));
+  s.devices = ['46', '30', '58'].map((n) => ({
+    ...device(), id: `d${n}`, host_alias: `rcd${n}`, address: `192.168.10.${n === '46' ? '31' : n}`,
+  }));
   s.selectedIds = s.devices.map((d) => d.id); s.compatibility = { d30: '', d46: '', d58: '' };
   assert.deepEqual(Array.from(s.selectedDevices, (d) => d.id), ['d30', 'd58', 'd46']);
   assert.deepEqual(s.devices.map((d) => d.id), ['d46', 'd30', 'd58']);
@@ -667,7 +897,7 @@ test('first installation rejects unknown, stopped, stale or busy device evidence
 
 test('registered generic lifecycle requires its own impact confirmation and cannot control communicate', async () => {
   const calls = []; const { state: s } = component('ServiceControl', { post: async (url, body) => {
-    calls.push(body); return { data: { id: 'service-app' } };
+    calls.push(body); return { data: { id: 'c'.repeat(64), user_id: 7 } };
   } });
   s.component = 'plant-viewer'; s.allowed = true; s.application = { component: 'plant-viewer', name: '厂区可视软件' };
   s.device = { ...device(), control_template_id: 21, components: [{ component: 'plant-viewer', state: 'stopped' }] };
@@ -813,7 +1043,7 @@ test('unmounted service control cannot navigate to an obsolete project after a l
   s.device = { ...device(), control_template_id: 3, components: [{ component: 'manager', state: 'stopped' }] };
   s.$router.push = async (route) => { routes.push(route); };
   s.open('start'); s.paused = true; const request = s.submit();
-  definition.beforeDestroy.call(s); response.resolve({ data: { id: 'obsolete-operation' } }); await request;
+  definition.beforeDestroy.call(s); response.resolve({ data: { id: 'd'.repeat(64), user_id: 7 } }); await request;
   assert.deepEqual(routes, []);
 });
 

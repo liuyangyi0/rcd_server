@@ -167,6 +167,13 @@ func BuildCatalogUnion(catalogs []SourceCatalog) (CatalogUnion, error) {
 					Kind: ConflictTypeMismatch, GroupID: groupID, Identifier: identifier,
 					SourceIDs: ids, Message: "same-name nodes have incompatible class, type, rank, or method signature",
 				})
+			} else if node.Writable {
+				// The public node covers every compatible source. Keep its access
+				// permissive enough for any selected source; the write backend still
+				// checks that Session's actual source node before dispatching.
+				merged := result.Groups[groupID][identifier]
+				merged.Writable = true
+				result.Groups[groupID][identifier] = merged
 			}
 			owner.sourceIDs = append(owner.sourceIDs, catalog.SourceID)
 		}

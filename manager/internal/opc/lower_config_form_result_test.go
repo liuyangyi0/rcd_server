@@ -21,6 +21,9 @@ func TestPreparedConfigurationRejectsInvalidFieldSchemas(t *testing.T) {
 		{"missing_options", func(f map[string]any) { delete(f, "options") }, false},
 		{"negative_index", func(f map[string]any) { f["path"] = []any{"ports", -1, "enabled"} }, false},
 		{"missing_readonly", func(f map[string]any) { delete(f, "readonly") }, false},
+		{"disabled_wrong_shape", func(f map[string]any) { f["disabled_options"] = map[string]bool{"x": true} }, false},
+		{"disabled_wrong_type", func(f map[string]any) { f["disabled_options"] = []any{"three"} }, false},
+		{"disabled_option", func(f map[string]any) { f["options"] = []any{3, 4}; f["disabled_options"] = []any{4} }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := field()

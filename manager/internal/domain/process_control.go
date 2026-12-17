@@ -148,6 +148,10 @@ func (r ProcessActionRequest) Validate() error {
 	return nil
 }
 
+func ValidConfigurationGuardName(name string) bool {
+	return ValidOperationResourceName(name) && (name == "config.toml" || name == "calc.toml" || name == "configuration-set.toml" || name == "points.csv" || (strings.HasPrefix(name, "rcd") && strings.HasSuffix(name, ".csv")))
+}
+
 func ParseConfigurationGuard(raw string) (map[string]string, error) {
 	invalid := &FieldError{Field: "configuration_guard", Message: "requires bounded canonical file revisions"}
 	if len(raw) > 48<<10 {
@@ -162,7 +166,7 @@ func ParseConfigurationGuard(raw string) (map[string]string, error) {
 		return nil, invalid
 	}
 	for name, hash := range expected {
-		if !ValidOperationResourceName(name) || (name != "config.toml" && name != "calc.toml" && !(strings.HasPrefix(name, "rcd") && strings.HasSuffix(name, ".csv"))) || len(hash) != 64 {
+		if !ValidConfigurationGuardName(name) || len(hash) != 64 {
 			return nil, invalid
 		}
 		if _, err := hex.DecodeString(hash); err != nil {

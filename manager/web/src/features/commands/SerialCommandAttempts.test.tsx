@@ -30,8 +30,10 @@ it('shows three sends as two retries with final ACK success and server-side filt
   expect(screen.getByText('第 1 次：等待 ACK 超时')).toBeInTheDocument();
   expect(screen.getByText('18446744073709551615')).toBeInTheDocument();
   const user = userEvent.setup();
+  fetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
   await user.click(screen.getByRole('button', { name: '下一页' }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('offset=25'))).toBe(true));
+  expect(screen.queryByText('18446744073709551615')).not.toBeInTheDocument();
   await user.selectOptions(screen.getByRole('combobox', { name: '发送情况' }), 'three');
   await waitFor(() => expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('command_attempts=three'));
   expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('offset=0');

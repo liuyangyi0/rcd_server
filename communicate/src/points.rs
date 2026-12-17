@@ -115,6 +115,7 @@ struct State {
 
 pub struct PointStore {
     pub synchronization: crate::synchronization::Mailboxes,
+    pub diagnostics: crate::diagnostics::Diagnostics,
     definitions: BTreeMap<String, PointDefinition>,
     tasks: BTreeMap<String, Vec<String>>,
     task_ports: BTreeMap<String, String>,
@@ -132,7 +133,12 @@ impl PointStore {
         let mut initial = BTreeMap::new();
         let mut ports = BTreeMap::new();
         for port in &config.ports {
-            let active = port.enabled && port.tasks.iter().any(|t| t.enabled);
+            let active = port.enabled
+                && (port.tasks.iter().any(|t| t.enabled)
+                    || port
+                        .synchronization
+                        .as_ref()
+                        .is_some_and(|s| s.transmit_enabled));
             ports.insert(
                 port.id.clone(),
                 PortSnapshot {
@@ -187,11 +193,28 @@ impl PointStore {
             tasks,
             task_ports,
             state: RwLock::new(State { samples, ports }),
+            diagnostics: crate::diagnostics::Diagnostics::new(config),
         }
     }
 
     pub fn definitions(&self) -> impl Iterator<Item = &PointDefinition> {
         self.definitions.values()
+    }
+    pub(crate) fn samples_for(
+        &self,
+        definitions: &[&PointDefinition],
+    ) -> Result<Vec<Sample>, StoreError> {
+        let state = self.state.read().map_err(|_| StoreError::Poisoned)?;
+        definitions
+            .iter()
+            .map(|d| {
+                state
+                    .samples
+                    .get(&d.name)
+                    .cloned()
+                    .ok_or_else(|| StoreError::Unknown(d.name.clone()))
+            })
+            .collect()
     }
     pub fn sample(&self, name: &str) -> Result<Sample, StoreError> {
         self.state
@@ -315,6 +338,14 @@ impl PointStore {
         {
             port.successes = port.successes.saturating_add(1);
             port.last_success_at = Some(Utc::now());
+            // This timeout belongs to the sole unsolicited task on a sync port.
+            // Clear its active warning after recovery, but do not hide transport,
+            // transmit or other task failures. Cumulative counters stay intact.
+            if port.last_error == "peer snapshot timeout"
+                && updates.iter().all(|u| u.quality == Quality::Good)
+            {
+                port.last_error.clear();
+            }
         }
         Ok(())
     }

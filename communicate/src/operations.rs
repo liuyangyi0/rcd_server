@@ -1,8 +1,9 @@
-//! Configuration-only Operations v1. No acquisition, restart or maintenance
-//! capability is claimed. Writes are CAS, validated across both bound files,
+//! Operations v1 configuration and Agent-coordinated maintenance. Writes are
+//! CAS, validated across both bound files,
 //! backed up and atomic. They never change the running serial/OPC state.
 use crate::config::{self, LoadedConfig};
 mod config_set;
+mod profiles;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -46,13 +47,18 @@ impl From<io::Error> for Error {
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone)]
-pub struct Operations(Arc<Mutex<Repository>>);
+pub struct Operations(
+    Arc<Mutex<Repository>>,
+    crate::maintenance::Gate,
+    Option<(Arc<config::Config>, Arc<crate::points::PointStore>)>,
+);
 struct Repository {
     files: BTreeMap<&'static str, PathBuf>,
     active: BTreeMap<&'static str, String>,
     backups: PathBuf,
     instance_id: String,
     points_file: PathBuf,
+    opc: config::OpcConfig,
 }
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -181,16 +187,43 @@ impl Operations {
         .render()?;
         active.insert(config_set::NAME, digest(set.as_bytes()));
         let backups = directory(&state.join("config-backups"))?;
-        Ok(Self(Arc::new(Mutex::new(Repository {
-            files,
-            active,
-            backups,
-            instance_id: loaded.config.instance_id.clone(),
-            points_file: loaded.config.points_file.clone(),
-        }))))
+        let gate = crate::maintenance::Gate::open(
+            state.join("maintenance.json"),
+            &loaded.config.instance_id,
+        )
+        .map_err(|e| Error::new("unavailable", e))?;
+        Ok(Self(
+            Arc::new(Mutex::new(Repository {
+                files,
+                active,
+                backups,
+                instance_id: loaded.config.instance_id.clone(),
+                points_file: loaded.config.points_file.clone(),
+                opc: loaded.config.opc.clone(),
+            })),
+            gate,
+            None,
+        ))
     }
     pub fn capabilities() -> Value {
-        json!({"schema_version":1,"features":["configuration","configuration_forms","configuration_set"],"max_config_bytes":MAX_BYTES,"max_log_bytes":0,"configuration_apply":"restart"})
+        json!({"schema_version":1,"features":["configuration","configuration_forms","configuration_set","communication_profiles","maintenance_gate_v1","maintenance_config_guard_v1","maintenance_identity_v1"],"max_config_bytes":MAX_BYTES,"max_log_bytes":0,"configuration_apply":"restart"})
+    }
+    pub fn with_diagnostics(
+        mut self,
+        config: config::Config,
+        store: Arc<crate::points::PointStore>,
+    ) -> Self {
+        self.2 = Some((Arc::new(config), store));
+        self
+    }
+    pub fn published_capabilities(&self) -> Value {
+        let mut value = Self::capabilities();
+        if self.2.is_some() {
+            if let Some(features) = value["features"].as_array_mut() {
+                features.push(json!("communication_diagnostics"));
+            }
+        }
+        value
     }
     pub fn execute_json(&self, input: &str) -> String {
         let result = if input.len() > 13 * 1024 * 1024 {
@@ -207,10 +240,155 @@ impl Operations {
         .to_string()
     }
     pub fn execute(&self, request: &Value) -> Result<Value> {
+        if matches!(
+            request["action"].as_str(),
+            Some("communication_status" | "communication_points" | "communication_frames")
+        ) {
+            return self.communication(request);
+        }
+        match request["action"].as_str() {
+            Some("maintenance_identity") => return Ok(self.1.identity()),
+            Some("maintenance_status") => return Ok(self.1.snapshot()),
+            Some("enter_maintenance") => {
+                return self
+                    .1
+                    .change(request, true)
+                    .map_err(|e| Error::new("busy", e))
+            }
+            Some("leave_maintenance") => {
+                return self
+                    .1
+                    .change(request, false)
+                    .map_err(|e| Error::new("conflict", e))
+            }
+            Some("validate_maintenance_configs") => {
+                self.1
+                    .check_owner(request)
+                    .map_err(|e| Error::new("conflict", e))?;
+                let expected = request["expected_config_revisions"]
+                    .as_object()
+                    .filter(|v| !v.is_empty() && v.len() <= 3)
+                    .ok_or_else(|| Error::new("invalid_request", "需要保存后的配置版本"))?;
+                let repo = self
+                    .0
+                    .lock()
+                    .map_err(|_| Error::new("unavailable", "配置锁不可用"))?;
+                // A durable pending intent can change the files during startup.
+                // Never approve today's hash while recovery will load another set.
+                ensure_configuration_complete(&repo.files["config.toml"])?;
+                for (name, revision) in expected {
+                    if !repo.files.contains_key(name.as_str()) && name != config_set::NAME {
+                        return Err(Error::new("invalid_request", "未公布的配置文件"));
+                    }
+                    if revision.as_str() != Some(digest(repo.current(name)?.as_bytes()).as_str()) {
+                        return Err(Error::new("conflict", "保存后配置已变化，未重启程序"));
+                    }
+                }
+                let set = config_set::Contents::parse(&repo.current(config_set::NAME)?)?;
+                config::parse(&set.config_toml, &set.points_csv)
+                    .and_then(|c| repo.validate_bindings(&c.config))
+                    .map_err(|e| Error::new("invalid_request", e.to_string()))?;
+                return Ok(self.1.snapshot());
+            }
+            _ => {}
+        }
+        let _admission = if request["action"] == "write_config" {
+            Some(self.1.admit(false).map_err(|e| Error::new("busy", e))?)
+        } else {
+            None
+        };
         self.0
             .lock()
             .map_err(|_| Error::new("unavailable", "配置锁不可用"))?
             .execute(request)
+    }
+    pub fn maintenance(&self) -> crate::maintenance::Gate {
+        self.1.clone()
+    }
+    fn communication(&self, request: &Value) -> Result<Value> {
+        let (config, store) = self
+            .2
+            .as_ref()
+            .ok_or_else(|| Error::new("unsupported", "此进程未接入通信诊断"))?;
+        if request["action"] == "communication_status" {
+            return crate::diagnostics::status(config, store)
+                .map_err(|e| Error::new("unavailable", e));
+        }
+        let port = text(request, "port_id")?;
+        if !config.ports.iter().any(|p| p.id == port) {
+            return Err(Error::new("not_found", "未知通信串口"));
+        }
+        let direction = request
+            .get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(direction, "" | "rx" | "tx") {
+            return Err(Error::new("invalid_request", "方向必须为rx或tx"));
+        }
+        let number = |name: &str, default: u64, max: u64| -> Result<usize> {
+            let value = request
+                .get(name)
+                .map(|v| {
+                    v.as_u64()
+                        .ok_or_else(|| Error::new("invalid_request", "分页参数必须为非负整数"))
+                })
+                .transpose()?
+                .unwrap_or(default);
+            if value > max {
+                return Err(Error::new("invalid_request", "分页参数超限"));
+            }
+            Ok(value as usize)
+        };
+        let offset = number("offset", 0, 25_000)?;
+        let limit = number(
+            "limit",
+            25,
+            if request["action"] == "communication_frames" {
+                50
+            } else {
+                200
+            },
+        )?;
+        if limit == 0 {
+            return Err(Error::new("invalid_request", "每页数量必须大于0"));
+        }
+        if request["action"] == "communication_points" {
+            if request
+                .get("generation")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty() && v != store.diagnostics.generation)
+            {
+                return Err(Error::new("unavailable", "通信程序已重启，请刷新状态"));
+            }
+            let query = request.get("query").and_then(Value::as_str).unwrap_or("");
+            if query.len() > 256 {
+                return Err(Error::new("too_large", "搜索条件超限"));
+            }
+            return crate::diagnostics::points(
+                config, store, port, direction, query, offset, limit,
+            )
+            .map_err(|e| Error::new("unavailable", e));
+        }
+        let before = request
+            .get("before_sequence")
+            .map(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok().filter(|n| n.to_string() == s))
+                    .ok_or_else(|| Error::new("invalid_request", "无效报文快照编号"))
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let generation = request
+            .get("generation")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if generation.len() > 128 {
+            return Err(Error::new("invalid_request", "无效进程代次"));
+        }
+        store
+            .diagnostics
+            .frames(port, direction, offset, limit, before, generation)
+            .map_err(|e| Error::new("conflict", e))
     }
 }
 
@@ -297,24 +475,30 @@ impl Repository {
         self.validate_pair(config_text, points_text)
     }
     fn validate_pair(&self, config_text: &str, points_text: &str) -> Result<Value> {
-        let result = config::parse(config_text, points_text).and_then(|loaded| {
-            if loaded.config.instance_id != self.instance_id
-                || loaded.config.points_file != self.points_file
-            {
-                return Err(config::ConfigError::Invalid(
-                    "远程修改不得改变 instance_id 或 points_file 文件绑定".into(),
-                ));
-            }
-            config::validate_adapters(&loaded.config)
-        });
+        let result = config::parse(config_text, points_text)
+            .and_then(|loaded| self.validate_bindings(&loaded.config));
         let errors = result
             .err()
             .map(|error| error.to_string().chars().take(1024).collect::<String>())
             .into_iter()
             .collect::<Vec<_>>();
-        Ok(
-            json!({"valid":errors.is_empty(),"errors":errors,"warnings":["保存只修改文件；需显式重启后生效。"],"restart_required":true}),
-        )
+        Ok(json!({"valid":errors.is_empty(),"errors":errors,"warnings":[],"restart_required":true}))
+    }
+    fn validate_bindings(
+        &self,
+        candidate: &config::Config,
+    ) -> std::result::Result<(), config::ConfigError> {
+        if candidate.instance_id != self.instance_id || candidate.points_file != self.points_file {
+            return Err(config::ConfigError::Invalid(
+                "远程修改不得改变 instance_id 或 points_file 文件绑定".into(),
+            ));
+        }
+        if candidate.opc != self.opc {
+            return Err(config::ConfigError::Invalid(
+                "OPC监听、广告地址、端口及安全配置属于固定运维连接，不能通过网页保存或安全重启更改；需维护人员成套调整来源与Agent绑定".into(),
+            ));
+        }
+        config::validate_adapters(candidate)
     }
     fn execute(&mut self, request: &Value) -> Result<Value> {
         ensure_configuration_complete(&self.files["config.toml"])?;
@@ -341,6 +525,12 @@ impl Repository {
                     text(request, "content")?,
                     text(request, "expected_revision")?,
                 ),
+                "prepare_config" => {
+                    let edits: Vec<rcd_config_form::Edit> =
+                        serde_json::from_value(request.get("edits").cloned().unwrap_or(json!([])))
+                            .map_err(|_| Error::new("invalid_request", "参数格式无效"))?;
+                    profiles::prepare(text(request, "content")?, edits)
+                }
                 _ => Err(Error::new("unsupported", "成套配置请编辑原文、校验后保存")),
             };
         }

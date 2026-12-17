@@ -44,7 +44,7 @@ const path = require('node:path');
     });
     const devices = ['30', '58', '46'].map((n, i) => ({ id: `d${n}`, name: `RCD ${n}`,
       address: `192.168.10.${n}`, revision: 1, state: 'checked', template_id: 20,
-      release_template_id: 21, control_template_id: 22, last_success_at: now,
+      release_template_id: 21, inventory_id: 5, control_template_id: 22, last_success_at: now,
       host_status: metrics(i), components: ['lower', 'manager', 'agent', 'communicate'].map((c) => ({
         component: c, state: c === 'communicate' && n !== '46' ? 'not_installed' : 'running',
         running_build: c === 'communicate' && n !== '46' ? null : { version: c === 'communicate' ? 'sync-fixture-v1' : 'software-fixture-v1' },

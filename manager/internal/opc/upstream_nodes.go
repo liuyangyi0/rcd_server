@@ -101,7 +101,12 @@ func (s *UpstreamServer) addBusinessVariableLocked(spec domain.CatalogNode) (*bu
 	if spec.BrowseName == "" {
 		spec.BrowseName = spec.Key.Identifier
 	}
-	id := awu.NewNodeIDString(s.businessNS, spec.Key.Identifier)
+	publicName := domain.PublishedIdentifier(spec.Key)
+	id := awu.NewNodeIDString(s.businessNS, publicName)
+	browseName := spec.BrowseName
+	if publicName != spec.Key.Identifier {
+		browseName = publicName
+	}
 	dataType, err := awcullenDataType(spec.DataType)
 	if err != nil {
 		return nil, err
@@ -111,13 +116,14 @@ func (s *UpstreamServer) addBusinessVariableLocked(spec domain.CatalogNode) (*bu
 		access |= awu.AccessLevelsCurrentWrite
 	}
 	entry := &businessEntry{spec: spec}
+	entry.writable.Store(spec.Writable)
 	description := ""
 	if strings.HasPrefix(spec.Key.Identifier, "DATA.Buildings.") && strings.HasSuffix(spec.Key.Identifier, ".Fire") && spec.DataType == domain.DataTypeUInt32 {
 		description = SynchronizationFireDescription
 	}
 	node := awserver.NewVariableNode(
-		s.server, id, awu.NewQualifiedName(s.businessNS, spec.BrowseName),
-		awu.NewLocalizedText(spec.BrowseName, ""), awu.NewLocalizedText(description, ""), nil,
+		s.server, id, awu.NewQualifiedName(s.businessNS, browseName),
+		awu.NewLocalizedText(browseName, ""), awu.NewLocalizedText(description, ""), nil,
 		[]awu.Reference{
 			awu.NewReference(awu.ReferenceTypeIDHasTypeDefinition, false, awu.NewExpandedNodeID(awu.VariableTypeIDBaseDataVariableType)),
 			awu.NewReference(awu.ReferenceTypeIDHasComponent, true, awu.NewExpandedNodeID(s.devicesID)),
@@ -128,22 +134,23 @@ func (s *UpstreamServer) addBusinessVariableLocked(spec domain.CatalogNode) (*bu
 	node.SetReadValueHandler(func(session *awserver.Session, _ awu.ReadValueID) awu.DataValue {
 		return readBusinessValue(s.backend, sessionID(session), spec, entry.retired.Load(), time.Now())
 	})
-	if spec.Writable {
-		node.SetWriteValueHandler(func(session *awserver.Session, req awu.WriteValue) (awu.DataValue, awu.StatusCode) {
-			if IsSynchronizationInput(spec.Key) && req.IndexRange != "" {
-				return awu.DataValue{}, awu.BadIndexRangeInvalid
-			}
-			if IsSynchronizationInput(spec.Key) && uint32(req.Value.StatusCode)&0xC0000000 != 0 {
-				return awu.DataValue{}, awu.BadInvalidArgument
-			}
-			if entry.retired.Load() {
-				return awu.NewDataValue(req.Value.Value, awu.BadOutOfService, time.Time{}, 0, time.Now(), 0), awu.BadOutOfService
-			}
-			ctx, cancel := s.commandContext()
-			defer cancel()
-			return writeBusinessCommand(ctx, s.backend, sessionID(session), spec.Key, req.Value.Value, time.Now())
-		})
-	}
+	node.SetWriteValueHandler(func(session *awserver.Session, req awu.WriteValue) (awu.DataValue, awu.StatusCode) {
+		if !entry.writable.Load() {
+			return awu.DataValue{}, awu.BadNotWritable
+		}
+		if IsSynchronizationInput(spec.Key) && req.IndexRange != "" {
+			return awu.DataValue{}, awu.BadIndexRangeInvalid
+		}
+		if IsSynchronizationInput(spec.Key) && uint32(req.Value.StatusCode)&0xC0000000 != 0 {
+			return awu.DataValue{}, awu.BadInvalidArgument
+		}
+		if entry.retired.Load() {
+			return awu.NewDataValue(req.Value.Value, awu.BadOutOfService, time.Time{}, 0, time.Now(), 0), awu.BadOutOfService
+		}
+		ctx, cancel := s.commandContext()
+		defer cancel()
+		return writeBusinessCommand(ctx, s.backend, sessionID(session), spec.Key, req.Value.Value, time.Now())
+	})
 	if err := s.server.NamespaceManager().AddNode(node); err != nil {
 		return nil, err
 	}
@@ -158,7 +165,10 @@ func (s *UpstreamServer) addBusinessMethodLocked(spec domain.CatalogNode) (*busi
 	if !validProxyMethod(spec) {
 		return nil, fmt.Errorf("method %q does not match HexData String -> Result String", spec.Key.Identifier)
 	}
-	id := awu.NewNodeIDString(s.businessNS, spec.Key.Identifier)
+	id := awu.NewNodeIDString(s.businessNS, domain.PublishedIdentifier(spec.Key))
+	if domain.PublishedIdentifier(spec.Key) != spec.Key.Identifier {
+		spec.BrowseName = domain.PublishedIdentifier(spec.Key)
+	}
 	entry := &businessEntry{spec: spec}
 	node := awserver.NewMethodNode(
 		s.server, id, awu.NewQualifiedName(s.businessNS, spec.BrowseName),
@@ -183,8 +193,8 @@ func (s *UpstreamServer) addBusinessMethodLocked(spec domain.CatalogNode) (*busi
 		defer cancel()
 		return callBusinessCommand(ctx, s.backend, sessionID(session), spec.Key, hexData)
 	})
-	inputID := awu.NewNodeIDString(s.businessNS, spec.Key.Identifier+"_Input")
-	outputID := awu.NewNodeIDString(s.businessNS, spec.Key.Identifier+"_Output")
+	inputID := awu.NewNodeIDString(s.businessNS, domain.PublishedIdentifier(spec.Key)+"_Input")
+	outputID := awu.NewNodeIDString(s.businessNS, domain.PublishedIdentifier(spec.Key)+"_Output")
 	input := methodArgumentNode(s.server, inputID, id, "InputArguments", []awu.Argument{{
 		Name: "HexData", DataType: awu.DataTypeIDString, ValueRank: awu.ValueRankScalar,
 		Description: awu.NewLocalizedText("HexData", ""),
@@ -525,7 +535,7 @@ func (s *UpstreamServer) addGroupManagementLocked(group domain.Group, members, p
 		{name: "PointNodeIds", dataType: awu.DataTypeIDString, valueRank: awu.ValueRankOneDimension,
 			minimumSamplingInterval: 1000,
 			read: func(_ string) (any, awu.StatusCode) {
-				return pointSnapshot.current.Load().identifiers, awu.Good
+				return publishedPointIdentifiers(pointSnapshot.current.Load().identifiers), awu.Good
 			}},
 		{name: "PointNodeCount", dataType: awu.DataTypeIDUInt32, valueRank: awu.ValueRankScalar,
 			read: func(_ string) (any, awu.StatusCode) {

@@ -21,7 +21,7 @@ const fs = require('node:fs'); const path = require('node:path'); const assert =
     const base=`/api/project/${project}/rcd`; const location=`/project/${project}/rcd`;
     const hash='a'.repeat(64); const now=new Date().toISOString();
     const devices=['30','58','46'].map(n => ({id:`d${n}`,name:`RCD ${n}`,address:`192.168.10.${n}`,host_alias:`rcd${n}`,revision:2,
-      state:'checked',control_template_id:21,release_template_id:22,template_id:23,last_success_at:now,last_task_id:1,
+      state:'checked',control_template_id:21,release_template_id:22,inventory_id:5,template_id:23,last_success_at:now,last_task_id:1,
       opc_endpoint:`opc.tcp://192.168.10.${n}:4841`,agent_url:`http://192.168.10.${n}:8090`,web_url:`http://192.168.10.${n}:8087`,
       agent_instance_id:`agent-${n}`,gateway_instance_id:`gateway-${n}`,manager_instance_id:`manager-${n}`,
       components:['lower','manager','agent'].map(component => ({component,state:component==='agent'?'stopped':'running',disk_sha256:hash,running_sha256:hash,
@@ -29,16 +29,15 @@ const fs = require('node:fs'); const path = require('node:path'); const assert =
     // A fixture-only pending inspection selects the normal three-second poll;
     // it creates no native task and avoids advancing the browser's clock.
     devices[0].pending_task_id=123;
-    let operation; let loseReply=true; let hideSelectedDevice=false; let detailUnavailable=false;
+    let operation; let lookupKey; let hideSelectedDevice=false; let detailUnavailable=false;
     await page.route(`**${base}/**`,async r => {
       const request=r.request(); const u=new URL(request.url()); const method=request.method();
       let value;
       if(method==='POST'&&u.pathname===base+'/operations'){
         const body=request.postDataJSON(); const key=request.headers()['idempotency-key'];
         calls.push({body,key}); assert.equal(body.kind,'service_control');assert.equal(body.component,'manager');assert.equal(body.targets[0].device_id,'d46');assert.equal(body.package_id,undefined);
-        operation={id:'original-op',request:body,package:{component:'',version:''},state:'unknown',revision:1,created_at:now,actor:'rcd-test',targets:[{device_id:'d46',name:'RCD 46',state:'unknown',stages:[]}],error:'隔离示例：结果待确认，不重复执行'};
-        if(loseReply){loseReply=false;return r.fulfill({status:503,json:{error:'隔离示例：回复丢失'}});}
-        return r.fulfill({json:operation});
+        operation={id:'a'.repeat(64),user_id:Number(request.headers()['x-rcd-operator-id']),request:body,package:{component:'',version:''},state:'unknown',revision:1,created_at:now,actor:'rcd-test',targets:[{device_id:'d46',name:'RCD 46',state:'unknown',stages:[]}],error:'隔离示例：结果待确认，不重复执行'};
+        return r.fulfill({status:503,json:{error:'隔离示例：回复丢失'}});
       }
       if(method==='PUT'&&u.pathname.endsWith('/machine-binding')){
         const body=request.postDataJSON();const d=devices[2];assert.equal(body.revision,d.revision);assert.equal(body.agent_instance_id,d.agent_instance_id);
@@ -50,7 +49,11 @@ const fs = require('node:fs'); const path = require('node:path'); const assert =
         value={items,total:items.length,total_pages:1,page:1,page_size:20};
       }
       else if(u.pathname===base+'/operations')value={items:operation?[operation]:[],total:operation?1:0,total_pages:operation?1:0,page:1,page_size:20};
-      else if(u.pathname.endsWith('/operations/original-op'))value=operation;
+      else if(u.pathname===base+'/operations/lookup'){
+        assert.equal(request.headers()['x-rcd-operator-id'],String(operation.user_id));
+        lookupKey=u.searchParams.get('request_id'); value=operation;
+      }
+      else if(u.pathname===base+'/operations/'+operation?.id)value=operation;
       else if(u.pathname===base+'/applications')value={items:[]};
       else if(u.pathname===base+'/packages')value={items:[],total:0,total_pages:0,page:1,page_size:20};
       else if(/\/devices\/d\d+$/.test(u.pathname)) {
@@ -129,7 +132,7 @@ const fs = require('node:fs'); const path = require('node:path'); const assert =
     const binding=page.getByRole('dialog').filter({hasText:'统一机器绑定'});
     await binding.getByLabel('机器显示名称').fill('RCD 46 · 隔离名称');
     assert.equal(await binding.getByLabel('Agent 稳定 ID（只读检查确认）').evaluate(el=>el.readOnly),true);
-    await binding.getByRole('button',{name:'核对身份并保存',exact:true}).click();
+    await binding.getByRole('button',{name:'保存显示名称',exact:true}).click();
     await page.getByRole('heading',{name:'RCD 46 · 隔离名称',exact:true}).waitFor();
     checks.push('verified machine-binding form preserves fixed identities');
     const manager=page.locator('.component-detail').filter({has:page.getByRole('heading',{name:'OPC 管理端',exact:true})});
@@ -141,12 +144,17 @@ const fs = require('node:fs'); const path = require('node:path'); const assert =
     await dialog.getByText('隔离示例：回复丢失',{exact:true}).waitFor();
     assert.equal(await dialog.getByRole('checkbox').isDisabled(),true);
     await page.screenshot({path:path.join(output,'lost-reply-original-operation.png')});
-    await dialog.getByRole('button',{name:'确认原请求结果',exact:true}).click();
+    await dialog.getByRole('button',{name:'退出查询',exact:true}).click();
+    await page.goto(config.url+location+'/devices');
+    const pending=page.getByRole('region',{name:'待确认请求'});
+    await pending.getByText(/已找到原任务/).waitFor();
+    assert.equal(await page.getByRole('button',{name:'升级软件',exact:true}).first().isDisabled(),true);
+    await pending.getByRole('button',{name:'查看原操作任务',exact:true}).click();
     await page.getByRole('heading',{name:'操作任务',exact:true}).waitFor();
     await page.getByText('隔离示例：结果待确认，不重复执行',{exact:true}).waitFor();
-    assert.equal(calls.length,2);assert.deepEqual(calls[0],calls[1]);
+    assert.equal(calls.length,1);assert.equal(lookupKey,calls[0].key);
     assert.equal(calls[0].body.targets[0].revision,3);
-    checks.push('pause confirmation, lost reply immutable target/revision/idempotency, original task detail');
+    checks.push('service reply loss, close and reload, GET-only recovery, immutable target/revision');
     await page.screenshot({path:path.join(output,'service-task-unknown.png')});
     operation={...operation,revision:2,state:'partial_failed',
       request:{kind:'',action:'upgrade',component:''},package:{component:'manager',version:'isolated-partial'},
@@ -165,7 +173,7 @@ const fs = require('node:fs'); const path = require('node:path'); const assert =
       await targets.nth(1).getByText('安装前失败',{exact:true}).waitFor();
       await targets.nth(2).getByText('未开始',{exact:true}).waitFor();
       assert.equal(await page.getByRole('button',{name:'补查原事务',exact:true}).count(),0);
-      assert.equal(calls.length,2,'rendering partial results must not resubmit operations');
+      assert.equal(calls.length,1,'rendering partial results must not resubmit operations');
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
       await page.screenshot({path:path.join(output,`release-partial-${width}.png`)});
     }

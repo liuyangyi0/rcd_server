@@ -16,6 +16,7 @@ import (
 	"rcd_manager/internal/api"
 	"rcd_manager/internal/calculation"
 	"rcd_manager/internal/domain"
+	"rcd_manager/internal/localnet"
 	"rcd_manager/internal/lowerlogs"
 	"rcd_manager/internal/opc"
 	"rcd_manager/internal/store"
@@ -25,6 +26,8 @@ type LowerFactory func(opc.LowerConfig, opc.LowerSink) (opc.LowerClient, error)
 type CatalogPublisher func(domain.CatalogUnion, []domain.Group, []domain.Source) error
 
 type RuntimeOptions struct {
+	LocalBindings      localnet.Bindings
+	LocalHostIP        string
 	FleetConfigFile    string
 	OPCEndpoint        string
 	HTTPListen         string
@@ -134,8 +137,7 @@ type Runtime struct {
 	calculations         *calculationService
 	lowerLogs            *lowerlogs.Service
 	quarantinedSources   map[string]string
-	ackSequences         map[string]uint64
-	ackEpochs            map[string]uint64
+	acks                 ackObservations
 	commandHistory       map[string]commandHistoryEntry
 	commandResultHandler func(string, domain.NodeKey, domain.Sample)
 	conflictCount        int
@@ -165,6 +167,14 @@ type Runtime struct {
 }
 
 func NewRuntime(ctx context.Context, repo *store.Repository, options RuntimeOptions) (*Runtime, error) {
+	if options.LocalBindings.SchemaVersion != 0 {
+		if err := options.LocalBindings.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if err := localnet.Validate(options.LocalHostIP); err != nil {
+		return nil, err
+	}
 	if repo == nil {
 		return nil, errors.New("repository is required")
 	}
@@ -201,7 +211,9 @@ func NewRuntime(ctx context.Context, repo *store.Repository, options RuntimeOpti
 		}
 	}
 	if options.ProcessAgentClient == nil {
-		options.ProcessAgentClient = newProcessAgentHTTPClient()
+		client := newProcessAgentHTTPClient(options.LocalHostIP).(*processAgentHTTPClient)
+		client.localBindings = options.LocalBindings.Agents
+		options.ProcessAgentClient = client
 	}
 
 	groups, err := repo.ListGroups(ctx)
@@ -379,8 +391,6 @@ func NewRuntime(ctx context.Context, repo *store.Repository, options RuntimeOpti
 		}),
 		quarantinedSources: quarantinedSources,
 		commands:           newCommandExecutionService(routes),
-		ackSequences:       make(map[string]uint64),
-		ackEpochs:          make(map[string]uint64),
 		refreshes:          newSessionRefreshQueue(),
 		statusPersistWake:  make(chan struct{}, 1),
 		conflictCount:      conflicts, selectionCount: selectionCount, lastSelectionAt: lastSelectionAt,
@@ -573,8 +583,15 @@ func (r *Runtime) CloseContext(ctx context.Context) error {
 			r.retryDirtyCommands()
 			r.persistDirtyCatalogs(flushContext)
 			r.drainManagementAudits(flushContext)
-			r.retryDirtyStatuses(flushContext)
+			r.publishStatusWrites(r.statusHistory.drain(flushContext, r.appendStatusEvent, r.reconcileStatusAlarms))
 			flushCancel()
+			audits := r.managementAudit.status()
+			events, alarms, history := r.statusHistory.usage()
+			if audits.pending+events+alarms > 0 || audits.dropped != 0 || history.dropped != 0 {
+				slog.Warn("operational history incomplete at shutdown",
+					"pending_audits", audits.pending, "pending_events", events, "pending_alarms", alarms,
+					"dropped_audits", audits.dropped, "dropped_events", history.dropped)
+			}
 			r.broker.Close()
 			close(done)
 		}()
@@ -999,10 +1016,7 @@ func (r *Runtime) onSample(sourceID string, key domain.NodeKey, sample domain.Sa
 		// the current catalog shape, but a terminal ACK may complete the already
 		// started command until its timeout.
 		ackPort = strings.TrimSuffix(key.Identifier, "_Send")
-		ackKey := sourceID + "\x00" + ackPort
-		r.ackSequences[ackKey]++
-		r.ackEpochs[ackKey] = sample.Epoch
-		ackSequence = r.ackSequences[ackKey]
+		ackSequence = r.acks.observe(sourceID, ackPort, sample.Epoch)
 	}
 	catalog := r.catalogs[sourceID]
 	sourceNode, sourceNodeExists := r.index.sourceNode(sourceID, key.Identifier)

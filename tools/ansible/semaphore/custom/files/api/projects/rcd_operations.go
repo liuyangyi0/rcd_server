@@ -73,6 +73,7 @@ func (c *rcdOperationsController) releaseBusyReason(ctx context.Context, project
 func registerRCDOperations(router *mux.Router, store db.Store, repo *rcd.Repository) {
 	c := &rcdOperationsController{store, repo}
 	router.HandleFunc("/operations", c.list).Methods("GET")
+	router.Handle("/operations/lookup", GetMustCanMiddleware(db.CanRunProjectTasks)(http.HandlerFunc(c.lookup))).Methods("GET")
 	router.HandleFunc("/operations/{operation_id}", c.get).Methods("GET")
 	router.Handle("/operations/validate", GetMustCanMiddleware(db.CanRunProjectTasks)(http.HandlerFunc(c.validate))).Methods("POST")
 	router.Handle("/operations", GetMustCanMiddleware(db.CanRunProjectTasks)(http.HandlerFunc(c.create))).Methods("POST")
@@ -179,7 +180,22 @@ func (c *rcdOperationsController) validate(w http.ResponseWriter, r *http.Reques
 	}
 	helpers.WriteJSON(w, 200, o)
 }
+// A different tab can replace the shared login cookie while confirmation is
+// open. The UI pins the original actor. Authentication still comes from the
+// session, including for older clients that do not supply the assertion.
+func operationActorMatches(w http.ResponseWriter, r *http.Request) bool {
+	ids := r.Header.Values("X-RCD-Operator-ID")
+	if len(ids) == 0 || (len(ids) == 1 && ids[0] == strconv.Itoa(helpers.UserFromContext(r).ID)) {
+		return true
+	}
+	helpers.WriteJSON(w, http.StatusForbidden, map[string]string{"error": "当前登录账号已变化，请刷新页面并使用原账号核对任务。"})
+	return false
+}
+
 func (c *rcdOperationsController) create(w http.ResponseWriter, r *http.Request) {
+	if !operationActorMatches(w, r) {
+		return
+	}
 	req, ok := operationInput(w, r)
 	if !ok {
 		return
@@ -189,7 +205,7 @@ func (c *rcdOperationsController) create(w http.ResponseWriter, r *http.Request)
 	defer rcdOperationCreation.Unlock()
 	o, nonce, created, err := c.repo.CreateOperation(r.Context(), rcdProject(r), r.Header.Get("Idempotency-Key"), req, user.Username, user.ID)
 	if err != nil {
-		operationErrorWithID(w, err, o.ID)
+		operationError(w, err)
 		return
 	}
 	if created {
@@ -217,17 +233,37 @@ func (c *rcdOperationsController) create(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("ETag", o.ETag())
 	helpers.WriteJSON(w, 202, o)
 }
-func (c *rcdOperationsController) reconcile(r *http.Request, o rcd.Operation) rcd.Operation {
-	if o.TaskID > 0 {
-		if t, e := c.store.GetTask(rcdProject(r), o.TaskID); e == nil {
-			tasks.CollectRCDOperation(c.store, t)
-		}
+
+// A failed or delayed POST can leave the browser without a receipt. A lookup
+// never creates a task, reconciles it or changes any operation state.
+func (c *rcdOperationsController) lookup(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !operationActorMatches(w, r) {
+		return
 	}
-	fresh, e := c.repo.Operation(r.Context(), rcdProject(r), o.ID)
-	if e == nil {
-		return fresh
+	keys := r.URL.Query()["request_id"]
+	if len(keys) != 1 {
+		operationError(w, rcd.ErrInvalid)
+		return
 	}
-	return o
+	user := helpers.UserFromContext(r)
+	o, err := c.repo.OperationForRequest(r.Context(), rcdProject(r), user.ID, keys[0])
+	if errors.Is(err, rcd.ErrNotFound) {
+		helpers.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "尚未查到当前账号的原请求，请稍后再次查询，不要重复提交"})
+		return
+	}
+	if err != nil {
+		operationError(w, err)
+		return
+	}
+	w.Header().Set("ETag", o.ETag())
+	helpers.WriteJSON(w, http.StatusOK, o)
+}
+
+func (c *rcdOperationsController) reconcile(project, taskID int) {
+	if task, err := c.store.GetTask(project, taskID); err == nil && task.Status.IsFinished() {
+		tasks.CollectRCDOperation(c.store, task)
+	}
 }
 func (c *rcdOperationsController) get(w http.ResponseWriter, r *http.Request) {
 	o, err := c.repo.Operation(r.Context(), rcdProject(r), mux.Vars(r)["operation_id"])
@@ -235,7 +271,14 @@ func (c *rcdOperationsController) get(w http.ResponseWriter, r *http.Request) {
 		operationError(w, err)
 		return
 	}
-	o = c.reconcile(r, o)
+	if o.TaskID > 0 && !o.KnownTerminal() {
+		c.reconcile(rcdProject(r), o.TaskID)
+		o, err = c.repo.Operation(r.Context(), rcdProject(r), o.ID)
+		if err != nil {
+			operationError(w, err)
+			return
+		}
+	}
 	w.Header().Set("ETag", o.ETag())
 	helpers.WriteJSON(w, 200, o)
 }
@@ -265,31 +308,26 @@ func (c *rcdOperationsController) list(w http.ResponseWriter, r *http.Request) {
 		operationError(w, rcd.ErrInvalid)
 		return
 	}
-	items, err := c.repo.Operations(r.Context(), rcdProject(r))
+	project := rcdProject(r)
+	pending, err := c.repo.PendingOperationTasks(r.Context(), project)
 	if err != nil {
 		operationError(w, err)
 		return
 	}
-	selected := []rcd.Operation{}
-	for _, o := range items {
-		o = c.reconcile(r, o)
-		if (kind == "release" && o.ServiceControl()) || (kind == "service_control" && !o.ServiceControl()) {
-			continue
+	for _, taskID := range pending {
+		if r.Context().Err() != nil {
+			return
 		}
-		if (state == "" || o.State == state) && operationMatchesSearch(o, q) {
-			selected = append(selected, o)
-		}
+		c.reconcile(project, taskID)
 	}
-	total := len(selected)
-	start := (page - 1) * size
-	if start > total {
-		start = total
+	items, total, err := c.repo.ListOperations(r.Context(), project, rcd.OperationFilter{
+		Kind: kind, State: state, Search: q, Page: page, PageSize: size,
+	})
+	if err != nil {
+		operationError(w, err)
+		return
 	}
-	end := start + size
-	if end > total {
-		end = total
-	}
-	helpers.WriteJSON(w, 200, map[string]any{"items": selected[start:end], "total": total, "page": page, "page_size": size, "total_pages": (total + size - 1) / size})
+	helpers.WriteJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size, "total_pages": (total + size - 1) / size})
 }
 
 func validOperationState(state string) bool {
@@ -300,16 +338,6 @@ func validOperationState(state string) bool {
 	return false
 }
 
-func operationMatchesSearch(o rcd.Operation, q string) bool {
-	if q == "" {
-		return true
-	}
-	fields := []string{o.Package.Version, o.Package.ReleaseID, o.Component(), o.Request.Action, o.Actor, o.ID, strconv.Itoa(o.TaskID)}
-	for _, target := range o.Targets {
-		fields = append(fields, target.Name, target.Address, target.HostAlias, target.DeviceID)
-	}
-	return strings.Contains(strings.ToLower(strings.Join(fields, " ")), q)
-}
 func (c *rcdOperationsController) cancel(w http.ResponseWriter, r *http.Request) {
 	o, err := c.repo.Operation(r.Context(), rcdProject(r), mux.Vars(r)["operation_id"])
 	if err != nil {
@@ -360,8 +388,11 @@ func (c *rcdOperationsController) history(w http.ResponseWriter, r *http.Request
 		operationError(w, err)
 		return
 	}
-	result := []map[string]any{}
-	for _, installed := range items {
+	total := len(items)
+	start := min((page-1)*size, total)
+	end := min(start+size, total)
+	result := make([]map[string]any, 0, end-start)
+	for _, installed := range items[start:end] {
 		p, e := c.repo.Get(r.Context(), rcdProject(r), installed.PackageID)
 		reason := ""
 		if e != nil {
@@ -376,21 +407,12 @@ func (c *rcdOperationsController) history(w http.ResponseWriter, r *http.Request
 		}
 		result = append(result, map[string]any{"package": p, "operation_id": installed.OperationID, "installed_at": installed.InstalledAt, "restore_disabled_reason": reason, "installation_kind": installed.Kind})
 	}
-	total := len(result)
-	start := (page - 1) * size
-	if start > total {
-		start = total
-	}
-	end := start + size
-	if end > total {
-		end = total
-	}
 	packages, e := rcd.NewPackages(c.repo, os.Getenv("SEMAPHORE_RCD_PACKAGES_PATH"))
 	if e != nil {
 		operationError(w, e)
 		return
 	}
-	for _, row := range result[start:end] {
+	for _, row := range result {
 		if row["restore_disabled_reason"] == "" {
 			p := row["package"].(rcd.Package)
 			f, e := packages.OpenArchive(rcdProject(r), p)
@@ -401,5 +423,5 @@ func (c *rcdOperationsController) history(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	helpers.WriteJSON(w, 200, map[string]any{"items": result[start:end], "total": total, "page": page, "page_size": size, "total_pages": (total + size - 1) / size, "checked_at": d.LastSuccessAt})
+	helpers.WriteJSON(w, 200, map[string]any{"items": result, "total": total, "page": page, "page_size": size, "total_pages": (total + size - 1) / size, "checked_at": d.LastSuccessAt})
 }

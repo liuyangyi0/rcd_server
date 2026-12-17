@@ -65,9 +65,40 @@ def restore_database(db, backup, migrated, uid, gid):
     os.chown(db,uid,gid)
 
 
+def registered_platform_agent():
+    path = Path('/etc/rcd/release-profiles/agent.json')
+    for entry in (path.parent, path):
+        info = entry.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or entry.is_symlink():
+            raise RuntimeError('untrusted platform registration')
+    record = json.loads(path.read_text())
+    return (record.get('component') == 'agent'
+            and record.get('runtime_dir') == '/var/lib/rcd/agent/real-lower'
+            and record.get('control', {}).get('unit') == 'rcd-process-agent@real-lower.service')
+
+
+def local_ping():
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            raise RuntimeError('refusing redirected platform ping')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open('http://127.0.0.1:3000/api/ping', timeout=3) as response:
+        if response.read(5) != b'pong':
+            raise RuntimeError('platform ping failed')
+
+
+def require_platform_node(path=Path('/etc/rcd/local-bindings.json')):
+    if os.geteuid() != 0 or path.is_symlink() or not path.is_file():
+        raise RuntimeError('root on the registered platform host required')
+    binding = json.loads(path.read_text())
+    if (not registered_platform_agent() or binding.get('schema_version') != 1 or binding.get('platform_url') != 'http://127.0.0.1:3000'
+            or binding.get('sources', {}).get('rcd-46') != 'opc.tcp://127.0.0.1:4841'
+            or binding.get('agents', {}).get('real-lower') != 'http://127.0.0.1:8090'):
+        raise RuntimeError('platform host identity differs')
+
+
 def install(binary, expected, source, record):
-    if os.geteuid() != 0 or '192.168.10.46' not in subprocess.check_output(['hostname','-I'], text=True).split():
-        raise RuntimeError('run as root on explicitly authorized 46 only')
+    require_platform_node()
     binary, source, record = binary.resolve(strict=True), source.resolve(strict=True), record.resolve(strict=True)
     if digest(binary) != expected: raise RuntimeError('binary hash differs')
     upstream = json.loads(record.read_text())['upstream']
@@ -117,8 +148,7 @@ def install(binary, expected, source, record):
             subprocess.run(['systemctl','start','semaphore.service'], check=True)
             for attempt in range(45):
                 try:
-                    with urllib.request.urlopen(settings['web_host'].rstrip('/')+'/api/ping', timeout=3) as response:
-                        if response.read()!=b'pong': raise RuntimeError('platform ping failed')
+                    local_ping()
                     with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as check:
                         if check.execute("select count(*) from sqlite_master where name in ('rcd_package','rcd_device','rcd_operation')").fetchone()[0]!=3:
                             raise RuntimeError('RCD migrations not ready')

@@ -19,6 +19,11 @@ import { sourceGroupIds, sourceHasGroup } from '../lib/sourceGroups';
 const SourceTopologyDrawer = lazy(() => import('../features/config/SourceTopologyDrawer'));
 const SourceOperationsDrawer = lazy(() => import('../features/operations/SourceOperationsDrawer'));
 
+const operationKeys = ['operations', 'tab', 'source_revision', 'config_revision'];
+function operationsAddress(params: URLSearchParams) {
+  return JSON.stringify(operationKeys.map((key) => params.getAll(key)));
+}
+
 export default function SourcesPage() {
   const [urlParams, setUrlParams] = useSearchParams();
   const client = useQueryClient();
@@ -31,36 +36,55 @@ export default function SourcesPage() {
   const [editing, setEditing] = useState<Source | 'new'>();
   const [deleting, setDeleting] = useState<Source>();
   const [topologySourceId, setTopologySourceId] = useState('');
-  const [operationsSelection, setOperationsSelection] = useState<{ source: Source; deleted: boolean }>();
+  const [operationsSelection, setOperationsSelection] = useState<{ source: Source; deleted: boolean; address: string; loggingRevision?: string }>();
   const dismissedOperationsId = useRef('');
   const [diagnostics, setDiagnostics] = useState<{ source: Source; mode: 'probe' | 'conflicts' }>();
   const [message, setMessage] = useState('');
 
+  const address = operationsAddress(urlParams);
+  // Navigation must lock the old target during render, before any action can
+  // be confirmed. Keep the dirty editor until its owner closes it explicitly.
+  const addressChanged = Boolean(operationsSelection && operationsSelection.address !== address);
+  const requested = urlParams.get('operations');
+  const requestedSource = sources.find((source) => source.id === requested);
+  const processLink = urlParams.get('tab') === 'process' || urlParams.has('config_revision');
+  const loggingRevision = urlParams.get('config_revision') ?? '';
+  // A log-level shortcut pins both the physical source and config.toml.
+  // Old ?operations=... links retain their default tab and draft restoration.
+  const invalidLink = !requested || !requestedSource || urlParams.getAll('operations').length !== 1 ||
+    (processLink && (urlParams.get('tab') !== 'process' || urlParams.getAll('tab').length !== 1 ||
+      urlParams.getAll('source_revision').length !== 1 || urlParams.get('source_revision') !== String(requestedSource.revision) ||
+      urlParams.getAll('config_revision').length !== 1 || !/^[a-zA-Z0-9._:-]{1,256}$/.test(loggingRevision)));
+  const checkingSource = sourcesQuery.isFetching || sourcesQuery.isError;
   useEffect(() => {
-    const requested = urlParams.get('operations');
     if (!requested) {
       dismissedOperationsId.current = '';
       return;
     }
-    if (requested === dismissedOperationsId.current || operationsSelection?.source.id === requested) return;
-    const source = sources.find((item) => item.id === requested);
-    if (source) setOperationsSelection({ source, deleted: false });
-  }, [operationsSelection?.source.id, sources, urlParams]);
+    if (requested === dismissedOperationsId.current || operationsSelection || invalidLink || !requestedSource) return;
+    if (processLink && checkingSource) return;
+    setOperationsSelection({ source: requestedSource, deleted: false, address, loggingRevision: processLink ? loggingRevision : undefined });
+  }, [address, requested, requestedSource, operationsSelection, invalidLink, processLink, loggingRevision, checkingSource]);
+
+  const clearOperationsLink = () => {
+    const next = new URLSearchParams(urlParams);
+    for (const key of operationKeys) next.delete(key);
+    return next;
+  };
 
   const openOperations = (source: Source) => {
+    if (operationsSelection) return;
     dismissedOperationsId.current = '';
     setTopologySourceId('');
-    setOperationsSelection({ source, deleted: false });
-    const next = new URLSearchParams(urlParams);
+    const next = clearOperationsLink();
     next.set('operations', source.id);
+    setOperationsSelection({ source, deleted: false, address: operationsAddress(next) });
     setUrlParams(next, { replace: true });
   };
   const closeOperations = () => {
-    dismissedOperationsId.current = operationsSelection?.source.id ?? urlParams.get('operations') ?? '';
+    dismissedOperationsId.current = addressChanged ? '' : requested ?? '';
     setOperationsSelection(undefined);
-    const next = new URLSearchParams(urlParams);
-    next.delete('operations');
-    setUrlParams(next, { replace: true });
+    if (!addressChanged) setUrlParams(clearOperationsLink(), { replace: true });
   };
 
   const filteredSources = useMemo(() => {
@@ -122,6 +146,11 @@ export default function SourcesPage() {
         <label className="field inline-field"><span>分组</span><select value={groupId} onChange={(event) => setGroupId(event.target.value)}><option value="">全部分组</option>{groups.map((group) => <option key={group.id} value={group.id}>{group.name || group.id}</option>)}</select></label>
         <button className="button button-secondary" type="button" onClick={() => void Promise.all([groupsQuery.refetch(), sourcesQuery.refetch()])}><RefreshCw aria-hidden="true" size={16} />刷新</button>
       </div>
+      {(requested || processLink) && !operationsSelection && !checkingSource && invalidLink ? (
+        <div className="top-error" role="alert">
+          运维链接已失效。来源不存在、版本已变化或参数不完整，请回到原页面重新核对。
+        </div>
+      ) : null}
       {message ? <div className="success-banner" role="status">{message}<button type="button" onClick={() => setMessage('')}>关闭</button></div> : null}
       {restartMutation.error ? <div className="top-error" role="alert">{apiErrorMessage(restartMutation.error)}</div> : null}
 
@@ -165,7 +194,7 @@ export default function SourcesPage() {
       <SourceFormModal open={Boolean(editing)} source={editing === 'new' ? undefined : editing} groups={groups} onClose={() => setEditing(undefined)} onSaved={setMessage} />
       <SourceDiagnosticsModal source={diagnostics?.source} mode={diagnostics?.mode} onClose={() => setDiagnostics(undefined)} />
       {topologySource ? <Suspense fallback={<LoadingState label="正在加载设备映射…" />}><SourceTopologyDrawer key={topologySource.id} source={topologySource} groups={groups} onClose={() => setTopologySourceId('')} onSaved={setMessage} /></Suspense> : null}
-      {operationsSource ? <Suspense fallback={<LoadingState label="正在加载下级运维…" />}><SourceOperationsDrawer key={operationsSource.id} source={operationsSource} sourceDeleted={operationsSourceDeleted} onClose={closeOperations} /></Suspense> : null}
+      {operationsSource ? <Suspense fallback={<LoadingState label="正在加载下级运维…" />}><SourceOperationsDrawer key={operationsSource.id} source={operationsSource} openedSource={operationsSelection?.source} addressChanged={addressChanged} sourceDeleted={operationsSourceDeleted} loggingRevision={operationsSelection?.loggingRevision} onClose={closeOperations} /></Suspense> : null}
       <DeleteConfirmModal open={Boolean(deleting)} title="删除下级 OPC" subject={deleting?.id ?? ''} pending={removeMutation.isPending} error={removeMutation.error ? apiErrorMessage(removeMutation.error) : undefined} onClose={() => setDeleting(undefined)} onConfirm={() => deleting && removeMutation.mutate(deleting)} />
     </div>
   );

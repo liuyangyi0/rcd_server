@@ -1,0 +1,91 @@
+.configuration-layout { --configuration-gap: 16px; }
+.operations-drawer .drawer-body:has(.configuration-layout) { scroll-padding-bottom: 170px; }
+.configuration-layout .field, .configuration-layout details > summary { scroll-margin-bottom: 170px; }
+.configuration-layout .configuration-intro { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; margin: 16px 0; }
+.configuration-layout .configuration-intro h3 { margin: 0; font-size: 16px; font-weight: 650; }
+.configuration-layout .configuration-intro p { margin: 0; color: var(--muted); font-size: 12px; }
+.configuration-layout .configuration-file-toolbar { display: flex; align-items: flex-end; gap: 12px; margin: 0 0 12px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+.configuration-layout .configuration-file-toolbar .operations-file-picker { max-width: none; flex: 1; }
+.configuration-layout .configuration-file-toolbar > .button { flex: 0 0 auto; }
+.configuration-layout .configuration-draft-note { margin: 0 0 12px; font-size: 12px; }
+.configuration-layout .configuration-editor { padding: 18px; border-radius: 8px; }
+.configuration-layout .configuration-editor-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 16px; }
+.configuration-layout .configuration-editor-heading > strong { min-width: 0; overflow-wrap: anywhere; font-size: 15px; }
+.configuration-layout .configuration-file-state { padding: 4px 9px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted); background: #f8fafc; font-size: 12px; }
+.configuration-layout .configuration-file-state.is-dirty { border-color: #bdd0ea; color: #255c96; background: #f2f7fd; }
+.configuration-layout .configuration-file-state.is-pending { border-color: #e7d5ad; color: #805b13; background: #fff9ed; }
+.configuration-layout .configuration-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); list-style: none; gap: 1px; padding: 0; margin: 0 0 22px; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--border); }
+.configuration-layout .configuration-steps li { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: #f8fafc; }
+.configuration-layout .configuration-steps li > span { display: grid; place-items: center; flex: 0 0 25px; height: 25px; border: 1px solid #d5dde8; border-radius: 50%; color: #6b778b; font-size: 12px; }
+.configuration-layout .configuration-steps li > div { display: grid; gap: 3px; min-width: 0; }
+.configuration-layout .configuration-steps strong { color: #445268; font-size: 12px; }
+.configuration-layout .configuration-steps li[aria-current="step"] { background: #f0f6fd; }
+.configuration-layout .configuration-steps li[aria-current="step"] > span { color: #fff; background: #376caa; border-color: #376caa; }
+.configuration-layout .configuration-steps li[aria-current="step"] strong { color: #255c96; }
+.configuration-layout .config-parameters { margin: 0; }
+.configuration-layout .config-section-heading { justify-content: space-between; align-items: baseline; }
+.configuration-layout .config-section-heading h3 { margin: 0; font-size: 14px; }
+.configuration-layout .config-section-heading .operations-muted { font-size: 12px; }
+.configuration-layout .config-parameter-filters { grid-template-columns: minmax(140px, 190px) minmax(0, 1fr); gap: 12px; margin-top: 14px; }
+.configuration-layout .config-parameter-count { margin: 10px 0 14px; font-size: 12px; }
+.configuration-layout .config-parameter-groups { display: grid; gap: var(--configuration-gap); }
+.configuration-layout .config-parameter-group { min-width: 0; margin: 0; padding: 10px 14px 14px; border: 1px solid var(--border); border-radius: 7px; }
+.configuration-layout .config-parameter-group > legend { padding: 0 6px; color: #34445a; font-size: 13px; font-weight: 650; }
+.configuration-layout .config-parameter-group-note { margin: 0 0 14px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.configuration-layout .config-parameter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 18px 24px; margin: 0; }
+.configuration-layout .config-parameter { gap: 6px; padding: 0; contain-intrinsic-size: auto 120px; }
+.configuration-layout .config-parameter > span { min-height: 32px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; line-height: 1.4; }
+.configuration-layout .config-field-badge { margin-left: 2px; border-radius: 3px; white-space: nowrap; font-size: 12px; }
+.configuration-layout .config-parameter > small { font-size: 12px; }
+.configuration-layout .config-parameter > code { font-size: 11px; color: #667085; }
+.configuration-layout .config-parameter-draft { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 14px; padding: 10px 12px; border-radius: 5px; background: #f4f7fb; color: #52627a; font-size: 12px; }
+.configuration-layout .config-raw-editor, .configuration-layout .config-secondary-tools, .configuration-layout .config-version-tools { margin-top: 12px; padding: 13px 14px; border-color: var(--border); border-radius: 7px; }
+.configuration-layout .config-raw-editor > summary, .configuration-layout .config-secondary-tools > summary, .configuration-layout .config-version-tools > summary { font-size: 12px; }
+.configuration-layout .config-raw-editor[open] > summary, .configuration-layout .config-secondary-tools[open] > summary, .configuration-layout .config-version-tools[open] > summary { margin-bottom: 14px; }
+.configuration-layout .config-raw-editor .operations-code-field { margin: 0; }
+.configuration-layout .config-raw-editor textarea { min-height: 320px; line-height: 1.65; }
+.configuration-layout .config-raw-editor .operations-muted { margin: 9px 0 0; font-size: 12px; }
+.configuration-layout .configuration-secondary-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-top: 22px; }
+.configuration-layout .configuration-secondary-heading h3 { margin: 0; color: #52627a; font-size: 13px; }
+.configuration-layout .configuration-secondary-heading > span { color: var(--muted); font-size: 12px; }
+.configuration-layout .configuration-tools-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
+.configuration-layout .configuration-tool { min-width: 0; padding: 13px; border: 1px solid var(--border); border-radius: 5px; background: #fafbfd; }
+.configuration-layout .configuration-tool h4 { margin: 0 0 12px; color: #45546b; font-size: 12px; }
+.configuration-layout .configuration-tool .field { margin: 0; }
+.configuration-layout .configuration-tool .operations-editor-actions { display: grid; align-items: stretch; margin: 0; }
+.configuration-layout .configuration-tool .operations-editor-actions .button { min-width: 0; justify-content: flex-start; white-space: normal; }
+.configuration-layout .configuration-tool input[type="file"] { max-width: 100%; font-size: 12px; }
+.configuration-layout .configuration-tool .operations-muted { margin: 10px 0 0; font-size: 12px; line-height: 1.65; }
+.configuration-layout .configuration-backup-tool { grid-column: 1 / -1; }
+.configuration-layout .configuration-backup-tool .operations-backups { margin: 0; padding: 0; background: none; border: 0; }
+.configuration-layout .config-version-tools .operations-file-meta { gap: 14px 24px; margin: 0 0 14px; }
+.configuration-layout .operations-file-meta dt { font-size: 12px; }
+.configuration-layout .config-primary-actions.configuration-actionbar { position: sticky; top: auto; bottom: 0; z-index: 3; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 20px -18px -18px; padding: 14px 18px; border: 0; border-top: 1px solid #cfd9e5; border-radius: 0 0 7px 7px; background: #fff; box-shadow: 0 -5px 16px rgba(30, 48, 74, .06); }
+.configuration-layout .configuration-actionbar .configuration-action-status { display: grid; gap: 4px; }
+.configuration-layout .configuration-action-status strong { color: #34445a; font-size: 13px; }
+.configuration-layout .configuration-action-status small { line-height: 1.5; }
+.configuration-layout .configuration-actionbar > .operations-editor-actions { justify-content: flex-end; flex-wrap: wrap; gap: 8px; min-width: 0; margin: 0; }
+.configuration-layout .configuration-actionbar .button { min-width: 0; white-space: normal; }
+.configuration-layout .configuration-apply-note { margin: 0; color: #805b13; font-size: 12px; line-height: 1.6; }
+.configuration-layout .configuration-restart-help { margin-top: 14px; color: var(--muted); font-size: 12px; }
+.configuration-layout .configuration-restart-help > summary { cursor: pointer; }
+.configuration-layout .configuration-restart-help p { margin: 8px 0 0; line-height: 1.65; }
+@media (min-width: 1100px) {
+  .configuration-layout .config-primary-actions.configuration-actionbar { grid-template-columns: minmax(240px, 1fr) minmax(0, 520px); align-items: center; }
+  .configuration-layout .configuration-actionbar > .operations-editor-actions { max-width: 520px; }
+  .configuration-layout .configuration-apply-note { grid-column: 1 / -1; }
+}
+@media (max-width: 700px) {
+  .configuration-layout .configuration-editor { padding: 14px; }
+  .configuration-layout .configuration-steps li { align-items: flex-start; padding: 10px 8px; gap: 7px; }
+  .configuration-layout .config-parameter-grid, .configuration-layout .config-parameter-filters, .configuration-layout .configuration-tools-grid { grid-template-columns: minmax(0, 1fr); }
+  .configuration-layout .config-parameter > span { min-height: 0; }
+  .configuration-layout .configuration-file-toolbar { padding: 12px; }
+  .configuration-layout .config-primary-actions.configuration-actionbar { position: static; margin: 18px -14px -14px; padding: 12px 14px; }
+  .configuration-layout .configuration-actionbar > .operations-editor-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .configuration-layout .configuration-actionbar > .operations-editor-actions .button { justify-content: center; }
+  .configuration-layout .configuration-actionbar > .operations-editor-actions .button:nth-child(n+3) { grid-column: 1 / -1; }
+}
+@media (max-height: 540px) {
+  .configuration-layout .config-primary-actions.configuration-actionbar { position: static; }
+}

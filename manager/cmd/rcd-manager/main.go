@@ -19,6 +19,7 @@ import (
 	"rcd_manager/internal/platform/service"
 	"rcd_manager/internal/processagent"
 	"rcd_manager/internal/store"
+	webassets "rcd_manager/web"
 )
 
 func main() {
@@ -31,6 +32,11 @@ func main() {
 func execute(args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "check-web":
+			if len(args) != 1 {
+				return errors.New("usage: check-web")
+			}
+			return webassets.Validate()
 		case "version", "--version", "-version":
 			return writeVersion(os.Stdout, "manager", args[1:])
 		case "help", "--help", "-h":
@@ -79,13 +85,9 @@ func agentCommand(args []string) error {
 	if len(args) > 0 && args[0] == "run" {
 		args = args[1:]
 	}
-	cfg, err := processagent.Load(args)
-	if err != nil {
-		return err
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return processagent.Run(ctx, cfg)
+	return processagent.RunCommand(ctx, args)
 }
 
 func writeVersion(w io.Writer, component string, args []string) error {
@@ -141,6 +143,7 @@ Usage:
   rcd-manager agent run --instance-id ID --executable PATH --data-dir PATH [agent options]
   rcd-manager version [--json]
   rcd-manager agent version [--json]
+  rcd-manager check-web (verify embedded frontend without starting services)
   rcd-manager web-reset-password --data-dir PATH (stop manager first; use RCD_WEB_PASSWORD)
 
 Runtime options:

@@ -620,13 +620,12 @@ func (r *Runtime) captureLowerCommandTarget(sourceID, port string, requireSubscr
 		(requireSubscription && status.Subscription != opc.SubscriptionActive) {
 		return lowerCommandTarget{}, false
 	}
-	ackKey := sourceID + "\x00" + port
-	ackEpoch, ackObserved := r.ackEpochs[ackKey]
+	ack, ackObserved := r.acks[sourceID][port]
 	// A newly created subscription publishes the retained _Send value
 	// asynchronously.  Do not dispatch a write until that value has passed
 	// through OnSample for this exact connection epoch; otherwise a delayed
 	// retained "3" could be mistaken for the new command's immediate failure.
-	if requireSubscription && (!ackObserved || ackEpoch != status.Epoch) {
+	if requireSubscription && (!ackObserved || ack.epoch != status.Epoch) {
 		return lowerCommandTarget{}, false
 	}
 	localEpoch := status.Epoch
@@ -635,7 +634,7 @@ func (r *Runtime) captureLowerCommandTarget(sourceID, port string, requireSubscr
 	}
 	return lowerCommandTarget{
 		client: handle.client, generation: handle.generation, globalEpoch: status.Epoch, localEpoch: localEpoch,
-		baselineSequence: r.ackSequences[ackKey],
+		baselineSequence: ack.sequence,
 	}, true
 }
 

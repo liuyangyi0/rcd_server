@@ -1,5 +1,6 @@
 // Authorized live acceptance, executed on remote 46 only. No fixtures/mocks.
 // One explicit manager restart and one explicit lower restart, no hardware commands.
+const { liveDevice } = require('./browser_live_checks.cjs');
 const { chromium } = require(process.env.RCD_PLAYWRIGHT_MODULE || 'playwright');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -25,8 +26,8 @@ const assert = require('node:assert/strict');
       save('requests.json', writes);
     }
   });
-  const platform = 'http://192.168.10.46:3000';
-  const manager = 'http://192.168.10.46:8087';
+  const platform = 'http://127.0.0.1:3000';
+  const manager = 'http://127.0.0.1:8087';
   async function get(url) {
     const r = await context.request.get(url);
     assert.ok(r.ok(), `GET ${url}: ${r.status()}`);
@@ -48,7 +49,7 @@ const assert = require('node:assert/strict');
     await page.getByTestId('auth-password').fill(credentials.platform);
     await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/auth/login') && r.status() === 204), page.getByTestId('auth-signin').click()]);
     const devices = (await get(platform + '/api/project/1/rcd/devices?page_size=100')).items;
-    const target = devices.find(d => d.address === '192.168.10.30');
+    const target = liveDevice(devices, '30');
     assert.ok(target && !target.active_operation_id && target.state === 'checked');
     assert.equal(target.components.find(c => c.component === 'manager').state, 'running');
     save('devices-before.json', devices);

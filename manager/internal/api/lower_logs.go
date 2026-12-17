@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,7 +49,7 @@ func (h *Handler) ingestLowerLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var batch LowerLogBatch
-	if err := decodeLowerLogBatch(w, r, &batch); err != nil {
+	if err := h.decodeLowerLogBatch(w, r, &batch); err != nil {
 		return
 	}
 	if err := validateLowerLogBatch(batch); err != nil {
@@ -133,7 +135,10 @@ func (h *Handler) listLowerLogs(w http.ResponseWriter, r *http.Request) {
 	h.respond(w, value, err, http.StatusOK)
 }
 
-func decodeLowerLogBatch(w http.ResponseWriter, r *http.Request, target *LowerLogBatch) error {
+func (h *Handler) decodeLowerLogBatch(w http.ResponseWriter, r *http.Request, target *LowerLogBatch) error {
+	if h.logKeys != nil && !h.logKeys.acceptsHeaders(r.Header, h.now()) {
+		return rejectLogSender(w)
+	}
 	if mediaType := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]); mediaType != "application/json" {
 		err := errors.New("Content-Type must be application/json")
 		writeError(w, http.StatusUnsupportedMediaType, "json_required", err.Error(), nil)
@@ -156,10 +161,23 @@ func decodeLowerLogBatch(w http.ResponseWriter, r *http.Request, target *LowerLo
 		defer gzipReader.Close()
 		reader = gzipReader
 	}
-	reader = io.LimitReader(reader, maxLowerLogDecompressedBody+1)
+	limited := &io.LimitedReader{R: reader, N: maxLowerLogDecompressedBody + 1}
+	reader = limited
+	digest := sha256.New()
+	if h.logKeys != nil {
+		reader = io.TeeReader(reader, digest)
+	}
 	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
+	// Read only the envelope until the signature is verified. A compressed
+	// array of empty objects must not allocate millions of LowerLogEvents.
+	var envelope struct {
+		SourceID      string          `json:"source_id"`
+		BootID        string          `json:"boot_id"`
+		FirstSequence uint64          `json:"first_sequence"`
+		Events        json.RawMessage `json:"events"`
+	}
+	if err := decoder.Decode(&envelope); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
 		return err
 	}
@@ -170,7 +188,42 @@ func decodeLowerLogBatch(w http.ResponseWriter, r *http.Request, target *LowerLo
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
 		return err
 	}
+	if limited.N <= 0 {
+		err := errors.New("decompressed log batch too large")
+		writeError(w, http.StatusRequestEntityTooLarge, "log_batch_too_large", err.Error(), nil)
+		return err
+	}
+	if h.logKeys != nil && !h.logKeys.verify(r.Header, envelope.SourceID, digest.Sum(nil), h.now()) {
+		return rejectLogSender(w)
+	}
+	*target = LowerLogBatch{SourceID: envelope.SourceID, BootID: envelope.BootID, FirstSequence: envelope.FirstSequence}
+	events := json.NewDecoder(bytes.NewReader(envelope.Events))
+	events.DisallowUnknownFields()
+	if start, err := events.Token(); err != nil || start != json.Delim('[') {
+		err = errors.New("events must be an array")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_log_batch", err.Error(), nil)
+		return err
+	}
+	for events.More() {
+		if len(target.Events) == maxLowerLogEvents {
+			err := errors.New("too many log events")
+			writeError(w, http.StatusUnprocessableEntity, "invalid_log_batch", err.Error(), nil)
+			return err
+		}
+		var event LowerLogEvent
+		if err := events.Decode(&event); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
+			return err
+		}
+		target.Events = append(target.Events, event)
+	}
 	return nil
+}
+
+func rejectLogSender(w http.ResponseWriter) error {
+	err := errors.New("log sender verification failed")
+	writeError(w, http.StatusUnauthorized, "log_sender_unverified", err.Error(), nil)
+	return err
 }
 
 func validateLowerLogBatch(batch LowerLogBatch) error {

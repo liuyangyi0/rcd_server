@@ -23,14 +23,24 @@ class API:
 
 
 class OnboardingTests(unittest.TestCase):
+    def test_moved_platform_preserves_alias(self):
+        hosts = inventory_hosts({'rcd46': '192.168.10.31'})
+        self.assertEqual(hosts['rcd46']['ansible_host'], '192.168.10.31')
+        self.assertEqual(hosts['rcd46']['rcd_services'][1]['instance'], 'real-lower')
+        with self.assertRaises(ValueError):
+            inventory_hosts({'rcd46': '192.168.10.30'})
+
     def test_shared_inventory_serial_targets_without_credentials(self):
         hosts = inventory_hosts()
         self.assertEqual(list(hosts), ['rcd30','rcd58','rcd46'])
-        for h in hosts.values():
+        for alias, h in hosts.items():
             self.assertNotIn('ansible_password', h)
             self.assertEqual(len(h['rcd_services']), 2)
             self.assertTrue(h['rcd_inspection_become'])
-            self.assertEqual(set(h['rcd_release_profiles']), {'lower','manager','agent'})
+            expected = {'lower','manager','agent'}
+            if alias == 'rcd46':
+                expected.add('communicate')
+            self.assertEqual(set(h['rcd_release_profiles']), expected)
 
     def test_repeated_setup_creates_no_tasks_or_duplicate_schedules(self):
         api=API()

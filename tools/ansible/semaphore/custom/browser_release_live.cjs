@@ -1,5 +1,6 @@
 // Explicit live UI acceptance. Run on 46 with a current control-pause authorization.
 // Exactly one upload OR one single-target upgrade; never rerun an ambiguous upgrade.
+const { liveDevice, checkBeforeUpgrade, confirmsUpgrade, upgradeEvidence } = require('./browser_live_checks.cjs');
 const { chromium } = require(process.env.RCD_PLAYWRIGHT_MODULE || 'playwright');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -10,7 +11,7 @@ const crypto = require('node:crypto');
   const [output, mode, component, version, target, confirmation] = process.argv.slice(2);
   assert.equal(confirmation, '--confirm-paused');
   assert.ok(['upload', 'verify-upload', 'upgrade'].includes(mode));
-  assert.ok(['agent', 'manager', 'lower'].includes(component));
+  assert.ok(['agent', 'manager', 'lower', 'communicate'].includes(component));
   assert.ok(output && path.isAbsolute(output) && !fs.existsSync(output),
     'New absolute evidence directory required; inspect prior receipt instead of replaying');
   if (mode === 'upgrade') assert.ok(['30', '58', '46'].includes(target));
@@ -20,7 +21,7 @@ const crypto = require('node:crypto');
   const credentials = JSON.parse(input); input = '';
   fs.mkdirSync(output, { recursive: true, mode: 0o700 });
   const save = (name, value) => fs.writeFileSync(path.join(output, name), JSON.stringify(value, null, 2), { mode: 0o600 });
-  const platform = 'http://192.168.10.46:3000';
+  const platform = 'http://127.0.0.1:3000';
   const base = platform + '/api/project/1/rcd';
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'zh-CN' });
@@ -85,24 +86,25 @@ const crypto = require('node:crypto');
       return;
     }
     const packages = (await get(base + '/packages?page_size=100&component=' + component + '&q=' + encodeURIComponent(version))).items;
-    const pkg = packages.find(p => p.manifest.version === version && p.enabled);
-    assert.ok(pkg, 'No exact validated package');
+    const exact = packages.filter(p => p.manifest.component === component && p.manifest.version === version && p.enabled);
+    assert.equal(exact.length, 1, 'Require a unique exact validated package');
+    const [pkg] = exact;
     const devices = (await get(base + '/devices?page_size=100')).items;
-    const device = devices.find(d => d.address === '192.168.10.' + target);
-    assert.ok(device && device.state === 'checked' && !device.active_operation_id);
-    assert.notEqual(device.components.find(c => c.component === component)?.running_build?.version, version,
-      'Already installed; inspect original operation instead of submitting again');
+    const device = liveDevice(devices, target);
+    checkBeforeUpgrade(device, pkg.manifest);
     save('devices-before.json', devices);
     await page.getByLabel('搜索版本或发布编号', { exact: true }).fill(version);
     await page.getByRole('button', { name: '查询', exact: true }).click();
-    const label = { agent: 'RCD Agent', manager: 'OPC 管理端', lower: '下级 OPC' }[component];
+    const label = { agent: 'RCD Agent', manager: 'OPC 管理端', lower: '下级 OPC', communicate: '串口通信程序' }[component];
     const row = page.locator('tbody tr').filter({ hasText: version }).filter({ hasText: label });
     await row.getByRole('button', { name: '选择设备升级', exact: true }).click();
     const dialog = page.getByRole('dialog').filter({ has: page.locator('.rcd-release-dialog') });
     await dialog.getByRole('button', { name: '下一步', exact: true }).click();
     const checkbox = dialog.getByRole('checkbox', { name: device.name + ' · ' + device.address, exact: true });
     await dialog.locator('.release-device').filter({ hasText: device.address })
-      .locator('input[type=checkbox]:not([disabled])').waitFor({ timeout: 30000 });
+      // Vuetify may visually hide its native input; select through its visible
+      // label, while still waiting for the real disabled guard to be removed.
+      .locator('input[type=checkbox]:not([disabled])').waitFor({ state: 'attached', timeout: 90000 });
     await dialog.getByText(device.name + ' · ' + device.address, { exact: true }).click();
     assert.ok(await checkbox.isChecked());
     await dialog.getByRole('button', { name: '下一步', exact: true }).click();
@@ -133,17 +135,11 @@ const crypto = require('node:crypto');
     let actual; const inspectionEnd = Date.now() + 120000;
     do {
       actual = await get(base + '/devices/' + device.id);
-      if (actual.components.some(c => c.component === component && c.state === 'running'
-          && c.running_build?.version === version && c.running_sha256 === pkg.manifest.binary_sha256
-          && !c.disk_differs)) break;
+      if (confirmsUpgrade(device, actual, pkg.manifest)) break;
       await delay();
     } while (Date.now() < inspectionEnd);
     save('device-after.json', actual);
-    const running = actual.components.find(c => c.component === component);
-    assert.equal(running.state, 'running');
-    assert.equal(running.running_build.version, version);
-    assert.equal(running.running_sha256, pkg.manifest.binary_sha256);
-    assert.equal(running.disk_differs, false);
+    const evidence = upgradeEvidence(device, actual, pkg.manifest);
     for (const original of device.components.filter(c => c.component !== component)) {
       const after = actual.components.find(c => c.component === original.component);
       assert.equal(after.running_sha256, original.running_sha256, 'Unselected binary changed');
@@ -154,7 +150,7 @@ const crypto = require('node:crypto');
     assert.equal(writes.filter(w => w.url === base + '/operations').length, 1);
     assert.deepEqual(errors, []);
     save('result.json', { passed: true, fixtures: false, component, target, operation_id: final.id, task_id: final.task_id,
-      running_version: running.running_build.version, running_sha256: running.running_sha256 });
+      ...evidence });
     console.log(JSON.stringify({ passed: true, component, target, task_id: final.task_id }));
   } catch (error) {
     await page.screenshot({ path: path.join(output, 'failure.png'), fullPage: true }).catch(() => {});

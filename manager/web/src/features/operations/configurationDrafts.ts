@@ -7,6 +7,20 @@ export interface ConfigurationDraft {
   parameterEdits: Record<string, string>;
 }
 
+// Export the captured editor state without contacting the lower or treating
+// unmerged form values as a validated configuration file.
+export function configurationEditRecord(draft: ConfigurationDraft): string {
+  return `${JSON.stringify({
+    schema_version: 1,
+    kind: 'rcd-configuration-edit-record',
+    notice: 'JSON 编辑记录；参数修改尚未合并为可下发配置。请人工核对原来源、文件版本和参数后重新编辑、校验及保存；不要将此 JSON 作为 TOML 或 CSV 下发。',
+    source: { id: draft.baseline.source_id, revision: draft.baseline.source_revision },
+    file: { name: draft.baseline.name, revision: draft.baseline.revision },
+    baseline: draft.baseline,
+    draft: { content: draft.content, parameter_edits: draft.parameterEdits, loaded_backup_id: draft.loadedBackup },
+  }, null, 2)}\n`;
+}
+
 // In-memory only: no credentials or configuration are written to browser
 // storage. QueryClient and target revision isolate managers, login sessions,
 // and source identities. A route unmount is not an explicit discard.

@@ -94,6 +94,29 @@ pub(super) fn execute_queued_command(
 
     if !command.report_ack {
         let tracker = manager.operations.as_ref().map(|v| v.command_tracker());
+        if !manager.prepare_control_transaction(command.data.device_id) {
+            drop(permit);
+            if let Some(t) = &tracker {
+                t.update(&manager.port_config.port_number, command.ack_id, |v| {
+                    v.phase = "Failed".into();
+                    v.error = "command_input_clear_failed".into();
+                });
+            }
+            return false;
+        }
+        if command
+            .expires_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            drop(permit);
+            if let Some(t) = &tracker {
+                t.update(&manager.port_config.port_number, command.ack_id, |v| {
+                    v.phase = "Expired".into();
+                    v.error = "deadline_expired_before_send".into();
+                });
+            }
+            return false;
+        }
         if let Some(t) = &tracker {
             t.update(&manager.port_config.port_number, command.ack_id, |v| {
                 v.phase = "Executing".into();
@@ -157,6 +180,28 @@ pub(super) fn execute_command_with_ack(
         attempts,
     );
     for attempt in 1..=attempts {
+        if attempt == 1
+            && !expires_at.is_some_and(|deadline| Instant::now() >= deadline)
+            && !manager.prepare_control_transaction(command.device_id)
+        {
+            drop(permit.take());
+            if let Some(operations) = &manager.operations {
+                operations.command_tracker().update(
+                    &manager.port_config.port_number,
+                    ack_id,
+                    |v| {
+                        v.phase = "Failed".into();
+                        v.error = "command_input_clear_failed".into();
+                    },
+                );
+            }
+            send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Failed);
+            audit.result = "failed";
+            audit.failure("command_input_clear_failed");
+            return false;
+        }
+        // Input isolation is part of the original budget and may itself wait
+        // on the driver. Recheck before starting the first physical write.
         if expires_at.is_some_and(|deadline| Instant::now() >= deadline) {
             drop(permit.take());
             warn!(
@@ -170,7 +215,12 @@ pub(super) fn execute_command_with_ack(
                     ack_id,
                     |v| {
                         v.phase = "Expired".into();
-                        v.error = "deadline_expired".into();
+                        v.error = if attempt == 1 {
+                            "deadline_expired_before_send"
+                        } else {
+                            "deadline_expired"
+                        }
+                        .into();
                     },
                 );
             }

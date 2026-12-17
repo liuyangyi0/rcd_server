@@ -8,11 +8,15 @@
       </div>
       <v-btn outlined :loading="loading" @click="load">刷新列表</v-btn>
     </header>
+    <PendingOperation :receipt="receipt" />
     <v-alert v-if="error" type="error" text role="alert">{{ error }}</v-alert>
     <p v-if="error && items.length" class="rcd-warning" role="status">
       本次筛选或第 {{ pendingPage }} 页尚未确认，下方保留上次成功读取的第 {{ page }} 页。
     </p>
-    <form @submit.prevent="searchNow">
+    <v-alert v-if="detailError && !selected" type="warning" text role="alert">
+      {{ detailError }}
+    </v-alert>
+    <form class="list-query" @submit.prevent="searchNow">
       <v-text-field
         v-model="search"
         label="搜索主机、IP、版本或编号"
@@ -21,7 +25,7 @@
         clearable
         hint="也支持发布编号和操作者；不会搜索业务日志"
         persistent-hint
-        @click:clear="searchNow"
+        @click:clear="clearSearch"
       /><v-select
         v-model="state"
         :items="states"
@@ -29,16 +33,18 @@
         outlined
         dense
         hide-details
-        @change="searchNow"
+        @change="firstPage"
       /><v-select v-model="kind" :items="operationKinds"
-        label="操作类型" outlined dense hide-details @change="searchNow" />
+        label="操作类型" outlined dense hide-details @change="firstPage" />
       <v-btn outlined type="submit">查询</v-btn>
+      <v-btn type="button" text :disabled="!filtersActive" @click="clearFilters">清除筛选</v-btn>
     </form>
-    <p class="muted refresh-status" role="status">
-      {{ listRefreshText }}
-      · 自动刷新不会重新执行任务
-    </p>
-    <div class="table-wrap">
+    <div class="query-status" role="status">
+      <span v-if="draftChanged" class="draft">搜索词尚未提交，按回车或点击查询</span>
+      <span v-if="displayedSummary">{{ displayedSummary }}</span>
+      <span>{{ listRefreshText }} · 自动刷新不会重新执行任务</span>
+    </div>
+    <div class="table-wrap" :aria-busy="loading">
       <table>
         <thead>
           <tr>
@@ -93,9 +99,9 @@
           outlined
           dense
           hide-details
-          @change="searchNow"
-        /><v-btn outlined :disabled="loading || page <= 1" @click="changePage(-1)">上一页</v-btn
-        ><v-btn outlined :disabled="loading || page >= totalPages" @click="changePage(1)"
+          @change="firstPage"
+        /><v-btn outlined :disabled="!canPage || page <= 1" @click="changePage(-1)">上一页</v-btn
+        ><v-btn outlined :disabled="!canPage || page >= totalPages" @click="changePage(1)"
           >下一页</v-btn
         >
       </div>
@@ -210,6 +216,9 @@ import axios from 'axios';
 import EventBus from '@/event-bus';
 import PermissionsCheck from '@/components/PermissionsCheck';
 import { USER_PERMISSIONS } from '@/lib/constants';
+import PendingOperation from './PendingOperation.vue';
+import receiptStore from './operationReceipt';
+import listQuery from './listQuery';
 
 const labels = {
   created: '等待入队',
@@ -228,7 +237,8 @@ const labels = {
   not_started: '未开始',
 };
 export default {
-  mixins: [PermissionsCheck],
+  components: { PendingOperation },
+  mixins: [PermissionsCheck, receiptStore.page, listQuery],
   props: { projectId: Number },
   data() {
     return {
@@ -237,15 +247,12 @@ export default {
       totalPages: 0,
       page: 1,
       pendingPage: 1,
-      pageSize: 20,
-      search: '',
       kind: '',
       operationKinds: [
         { text: '全部操作', value: '' },
         { text: '软件升级 / 恢复', value: 'release' },
         { text: '服务启停 / 恢复', value: 'service_control' },
       ],
-      state: '',
       error: '',
       loading: false,
       selected: null,
@@ -255,7 +262,6 @@ export default {
       detailError: '',
       detailLoading: false,
       detailUpdatedAt: '',
-      lastUpdatedAt: '',
       pollAllowed: true,
       cancelling: false,
       cancelTarget: null,
@@ -314,18 +320,22 @@ export default {
       this.items = [];
       this.detailSequence += 1;
       this.detailUpdatedAt = '';
-      this.lastUpdatedAt = '';
+      this.detailError = '';
+      this.detailLoading = false;
+      this.readbackMessage = '';
       this.applications = [];
       this.loadApplications();
-      this.searchNow();
+      this.resetList();
     },
     '$route.query.operation': function operationChanged() {
       this.detailSequence += 1;
       this.detailUpdatedAt = '';
       this.readbackMessage = '';
       this.detailError = '';
-      if (this.$route.query.operation) this.load();
-      else this.selected = null;
+      if (this.$route.query.operation) {
+        if (this.selected?.id !== this.$route.query.operation) this.selected = null;
+        this.load();
+      } else this.selected = null;
     },
   },
   methods: {
@@ -433,11 +443,9 @@ export default {
         }[s] || s
       );
     },
-    searchNow() {
-      this.$nextTick(() => this.load(false, 1));
-    },
+    firstPage() { return this.load(false, 1); },
     async changePage(d) {
-      if (this.loading) return;
+      if (!this.canPage) return;
       await this.load(false, this.page + d);
     },
     async show(o) {
@@ -525,7 +533,7 @@ export default {
       const sequence = this.detailSequence;
       this.detailLoading = true;
       try {
-        const { data } = await axios.get(`${base}/${id}`, { timeout: 15000 });
+        const { data } = await axios.get(`${base}/${encodeURIComponent(id)}`, { timeout: 15000 });
         if (sequence !== this.detailSequence || base !== this.base) return;
         if (data.id !== id) throw new Error('task identity mismatch');
         this.selected = data;
@@ -544,6 +552,7 @@ export default {
       const page = Number.isInteger(requestedPage) && requestedPage > 0
         ? requestedPage : this.pendingPage;
       this.pendingPage = page;
+      const query = this.queryParams;
       clearTimeout(this.timer);
       this.sequence += 1;
       const seq = this.sequence;
@@ -553,24 +562,19 @@ export default {
       const detail = this.refreshDetail();
       try {
         const { data } = await axios.get(this.base, {
-          params: {
-            page,
-            page_size: this.pageSize,
-            q: this.search || '',
-            state: this.state,
-            kind: this.kind,
-          },
+          params: { ...query, page },
           timeout: 15000,
         });
         if (seq !== this.sequence) return;
+        if (page > Math.max(1, data.total_pages)) {
+          this.load(false, Math.max(1, data.total_pages));
+          return;
+        }
         this.items = data.items;
         this.total = data.total;
         this.totalPages = data.total_pages;
-        if (page > Math.max(1, this.totalPages)) {
-          this.load(false, Math.max(1, this.totalPages));
-          return;
-        }
         this.page = page;
+        this.displayedQuery = query;
         this.error = '';
         this.lastUpdatedAt = new Date().toISOString();
       } catch (e) {
@@ -629,15 +633,6 @@ header p,
 }
 .rcd-failure {
   color: #b42318;
-}
-form {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  margin-bottom: 24px;
-}
-form > .v-input {
-  max-width: 320px;
 }
 .table-wrap {
   border: 1px solid #dce2ec;
@@ -707,9 +702,6 @@ footer .v-select {
   display: block;
   color: #6b788c;
 }
-.refresh-status {
-  min-height: 22px;
-}
 .cancel-dialog { padding: 8px; color: #202a3d; overflow-wrap: anywhere; }
 .v-btn {
   text-transform: none;
@@ -724,7 +716,7 @@ footer .v-select {
     margin-bottom: 14px;
   }
 }
-@media (max-width: 650px) {
+@media (max-width: 700px) {
   .rcd-operations {
     padding: 20px 16px;
   }
@@ -762,3 +754,4 @@ footer .v-select {
   }
 }
 </style>
+<style scoped src="./ListQuery.css"></style>

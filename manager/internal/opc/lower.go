@@ -18,6 +18,7 @@ import (
 	gu "github.com/gopcua/opcua/ua"
 
 	"rcd_manager/internal/domain"
+	"rcd_manager/internal/localnet"
 )
 
 type observedNode struct {
@@ -61,6 +62,18 @@ type LowerSupervisor struct {
 }
 
 func NewLowerSupervisor(cfg LowerConfig, sink LowerSink) (*LowerSupervisor, error) {
+	if err := localnet.Validate(cfg.LocalHostIP); err != nil {
+		return nil, err
+	}
+	// Source is a value copy: public endpoint, route identity and persisted
+	// fleet bindings are not changed by this local transport override.
+	cfg.Source.Endpoint = localnet.Endpoint(cfg.Source.Endpoint, cfg.LocalHostIP)
+	if cfg.LocalEndpoint != "" {
+		if err := localnet.ValidateLoopback(cfg.LocalEndpoint, "opc.tcp"); err != nil {
+			return nil, err
+		}
+		cfg.Source.Endpoint = cfg.LocalEndpoint
+	}
 	if strings.TrimSpace(cfg.Source.ID) == "" {
 		return nil, errors.New("source id is required")
 	}

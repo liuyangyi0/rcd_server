@@ -7,6 +7,7 @@ import { AuthGate } from './components/AuthGate';
 const OverviewPage = lazy(() => import('./pages/OverviewPage'));
 const GroupsPage = lazy(() => import('./pages/GroupsPage'));
 const SourcesPage = lazy(() => import('./pages/SourcesPage'));
+const CommunicationPage = lazy(() => import('./pages/CommunicationPage'));
 const PointsPage = lazy(() => import('./pages/PointsPage'));
 const DeviceVersionsPage = lazy(() => import('./pages/DeviceVersionsPage'));
 const CalculationsPage = lazy(() => import('./pages/CalculationsPage'));
@@ -25,6 +26,7 @@ export default function App() {
         <Route index element={<Suspense fallback={<LoadingState />}><OverviewPage /></Suspense>} />
         <Route path="groups" element={<Suspense fallback={<LoadingState />}><GroupsPage /></Suspense>} />
         <Route path="sources" element={<Suspense fallback={<LoadingState />}><SourcesPage /></Suspense>} />
+        <Route path="communication" element={<Suspense fallback={<LoadingState />}><CommunicationPage /></Suspense>} />
         <Route path="points" element={<Suspense fallback={<LoadingState />}><PointsPage /></Suspense>} />
         <Route path="device-versions" element={<Suspense fallback={<LoadingState />}><DeviceVersionsPage /></Suspense>} />
 		<Route path="calculations" element={<Suspense fallback={<LoadingState />}><CalculationsPage /></Suspense>} />

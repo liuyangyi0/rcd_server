@@ -93,7 +93,6 @@ export default function FlowPage() {
     {view==='matrix'?<FlowMatrix key={group?.id ?? ''} data={data} group={group} sources={allSources} sessions={allSessions} activity={activity} frames={frames} events={events} history={history} fresh={fresh} paused={paused} now={now} selected={selected} focus={hovered ?? selected} maxRows={viewHeight>=860?8:5} onSelect={setSelected} onHover={setHovered}>{empty}</FlowMatrix>:<>
     <section ref={sceneRef} className="flow-scene" aria-label="采集、管理处理和客户端数据流拓扑">
       <FlowCanvas sources={sources} sessions={sessions} activity={activity} live={fresh} paused={paused} selected={selected} cacheActive={activeCount>0} group={group?.id} focus={hovered ?? selected} defaultSource={group?.default_source} anchors={anchors} maxPorts={maxPorts} calculation={data?{active:data.calculation.active,good:data.calculation.good,bad:data.calculation.bad,evaluated:data.calculation.last_evaluation_at}:undefined}/>
-      {fresh?<i key={`sweep-${beat}`} className="flow-sweep" aria-hidden="true"/>:null}
       <div className="flow-col-head flow-col-sources"><small>SOURCES</small><b>现场采集</b><span>{allSources.length} 来源 · 串口 / 站点</span></div><div className="flow-col-head flow-col-clients"><small>CLIENTS</small><b>上级订阅</b><span>{allSessions.length} 会话</span></div>
       <div className="flow-frame-title"><small>MANAGER</small><b>当前 OPC 管理端</b><span>{data?.endpoint ?? ''}</span></div>
       <div className="flow-stage flow-stage-cache"><span className="flow-section-index">01 / LATEST SAMPLES</span><h2>样本缓存</h2><p>{group?.name || '逻辑组'} · 默认来源 <strong>{group?.default_source || '未配置'}</strong></p></div>
@@ -112,7 +111,7 @@ export default function FlowPage() {
       <StationPanel sources={allSources} focus={hovered ?? selected}/>
       <QueuePanel pending={data?.pending_commands} history={queueTrend}/>
     </section></>}
-    <footer className="flow-footer"><span className="flow-legend"><span><i className="is-data"/>数据更新</span><span><i className="is-warn"/>现场异常</span><span><i className="is-bad"/>OPC 断开</span><span><i className="is-off"/>停用 / 未知</span></span><span>数据包依据收到的样本、生成的通知和计算求值；扫描线与网格为装饰</span><span>免登录只读 · 管理操作需登录</span></footer>
+    <footer className="flow-footer"><span className="flow-legend"><span><i className="is-data"/>数据更新</span><span><i className="is-warn"/>现场异常</span><span><i className="is-bad"/>OPC 断开</span><span><i className="is-off"/>停用 / 未知</span></span><span>数据包依据收到的样本、生成的通知和计算求值；边框与网格为装饰</span><span>免登录只读 · 管理操作需登录</span></footer>
     {picked?<SourceDetail key={picked.id} source={picked} fresh={fresh} onClose={closeDetail}/>:null}
   </main></MotionContext.Provider>;
 }

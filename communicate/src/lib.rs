@@ -2,7 +2,9 @@
 //! supplied by a protocol adapter, never inferred from sample bytes.
 pub mod build_info;
 pub mod config;
+pub mod diagnostics;
 pub mod frame;
+pub mod maintenance;
 pub mod opc;
 pub mod operations;
 pub mod points;

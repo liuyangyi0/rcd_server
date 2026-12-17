@@ -1,4 +1,5 @@
-// Run on 46 only against deployed managers. Reads documentation; no business
+// Run on 46 against deployed managers, or set RCD_HELP_ISOLATED=1 for the
+// temporary 127.0.0.1:18087 documentation preview. Reads documentation; no business
 // writes, software operations, configuration saves or hardware commands.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -13,13 +14,15 @@ const { chromium } = require(process.env.RCD_PLAYWRIGHT_MODULE || 'playwright');
   const web = path.resolve(__dirname, '../../manager/web');
   const metadata = fs.readFileSync(path.join(web, 'src/features/help/screenshots.ts'), 'utf8');
   const images = [...new Set([...metadata.matchAll(/id: '((?:manager|platform)-[a-z-]+)'/g)].map((match) => match[1]))].sort();
-  assert.equal(images.length, 19);
+  assert.equal(images.length, 25);
   fs.mkdirSync(output, { mode: 0o700 });
   const browser = await chromium.launch({ headless: true });
   const results = [];
   try {
-    for (const host of ['30', '58', '46']) {
-      const base = `http://192.168.10.${host}:8087`;
+    const targets = process.env.RCD_HELP_ISOLATED === '1'
+      ? [{ host: 'preview', base: 'http://127.0.0.1:18087' }]
+      : ['30', '58', '46'].map((host) => ({ host, base: `http://192.168.10.${host}:8087` }));
+    for (const { host, base } of targets) {
       const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'zh-CN', timezoneId: 'Asia/Shanghai' });
       try {
         const login = await context.request.post(base + '/api/v1/auth/login', {
@@ -42,7 +45,7 @@ const { chromium } = require(process.env.RCD_PLAYWRIGHT_MODULE || 'playwright');
         await page.getByRole('heading', { name: '帮助中心', exact: true }).waitFor();
         const navigation = page.getByRole('navigation', { name: '帮助主题', exact: true });
         const topics = await navigation.getByRole('link').evaluateAll((links) => links.map((link) => ({ name: link.textContent, href: link.getAttribute('href') })));
-        assert.equal(topics.length, 10);
+        assert.equal(topics.length, 22);
         assert.equal(await page.getByRole('navigation', { name: '主导航', exact: true }).getByRole('link', { name: '帮助中心', exact: true }).count(), 1);
         for (const topic of topics) {
           await navigation.getByRole('link', { name: topic.name, exact: true }).click();

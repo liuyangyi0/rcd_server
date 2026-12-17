@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
-from run_opc_checks import free_port, wait_ready, run_probe
+from run_opc_checks import free_port, wait_ready, run_probe, serial_enabled
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
         root.mkdir()
         port = free_port()
         template = (source / 'examples/unit1-receiver.toml').read_text()
-        if 'enabled = true' in template or 'bind_ip = "127.0.0.1"' not in template:
+        if serial_enabled(template) or 'bind_ip = "127.0.0.1"' not in template:
             raise RuntimeError('unsafe fixture template')
         (root / 'config.toml').write_text(template.replace('port = 14842', f'port = {port}'))
         (root / 'unit1-receiver.csv').write_bytes((source / 'examples/unit1-receiver.csv').read_bytes())

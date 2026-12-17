@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueryClient, type QueryFilters } from '@tanstack/react-query';
 import { API_BASE, isMockMode } from '../api/client';
 import { queryKeys } from '../api/queries';
 import type { EventEnvelope } from '../api/types';
@@ -81,13 +81,17 @@ export function useEventStream(): StreamState {
     // Sample and result events arrive about once a second. Cancelling a slower read for each
     // one would mean it never completes, so an in-flight read is kept; if one was running, the
     // view is read once more after it settles so the newest change is not lost.
-    const refreshKeepingReads = (queryKey: readonly unknown[]) => {
-      const busy = queryClient.isFetching({ queryKey }) > 0;
-      void queryClient.invalidateQueries({ queryKey, refetchType: 'active' }, { cancelRefetch: false }).then(() => {
-        if (busy && !disposed) return queryClient.invalidateQueries({ queryKey, refetchType: 'active' }, { cancelRefetch: false });
-      }).catch(() => {
-        // Query errors remain visible to their page.
-      });
+    const pendingReads = new Set<string>();
+    const refreshKeepingReads = (queryKey: readonly unknown[], predicate?: QueryFilters['predicate']) => {
+      const key = JSON.stringify(queryKey);
+      if (pendingReads.has(key)) return;
+      const filter = predicate ? { queryKey, predicate } : { queryKey };
+      const busy = queryClient.isFetching(filter) > 0;
+      const refresh = () => queryClient.invalidateQueries({ ...filter, refetchType: 'active' }, { cancelRefetch: false });
+      if (busy) pendingReads.add(key);
+      void refresh().then(() => {
+        if (busy && pendingReads.delete(key) && !disposed) return refresh();
+      }).catch(() => { if (busy) pendingReads.delete(key); });
     };
 
     const invalidate = (event: MessageEvent<string>) => {
@@ -127,7 +131,7 @@ export function useEventStream(): StreamState {
       }
       const frequent = type === 'source.sample';
       if (eventInvalidatesOverview(type)) {
-        if (frequent) refreshKeepingReads(queryKeys.overview);
+        if (frequent || type === 'command.changed') refreshKeepingReads(queryKeys.overview);
         else void queryClient.invalidateQueries({ queryKey: queryKeys.overview, refetchType: 'active' });
       }
       if (type === 'source.status' || type.includes('catalog')) {
@@ -139,11 +143,10 @@ export function useEventStream(): StreamState {
         // Keep the maintenance feature lazy: only its key prefix is needed.
         // Never fan sample traffic into config/log reads. Command events affect
         // the physical port lock, not file contents, and refresh status only.
-        void queryClient.invalidateQueries({
-          queryKey: envelope.sourceId ? ['source-operations', envelope.sourceId] : ['source-operations'],
-          predicate: (query) => eventInvalidatesOperations(type, query.queryKey),
-          refetchType: 'active',
-        });
+        const queryKey = envelope.sourceId ? ['source-operations', envelope.sourceId] : ['source-operations'];
+        const predicate: NonNullable<QueryFilters['predicate']> = query => eventInvalidatesOperations(type, query.queryKey);
+        if (type === 'command.changed') refreshKeepingReads(queryKey, predicate);
+        else void queryClient.invalidateQueries({ queryKey, predicate, refetchType: 'active' });
       }
       if (type === 'station_versions_changed' || type === 'source.status') {
         // Connection changes alter source_online/cached/stale and whether a
@@ -161,7 +164,7 @@ export function useEventStream(): StreamState {
 		// Results are server-paged. Invalidate only active result/status views;
 		// never copy thousands of values into a global event payload or store.
 		refreshKeepingReads(['calculations', 'status']);
-		refreshKeepingReads(['calculations', 'results']);
+            refreshKeepingReads(['calculations', 'results']);
 	  }
       if (type.includes('catalog')) {
         void queryClient.invalidateQueries({ queryKey: envelope.sourceId ? queryKeys.sourceTopology(envelope.sourceId) : queryKeys.allTopologies });
@@ -191,9 +194,9 @@ export function useEventStream(): StreamState {
       if (type.includes('command')) {
         // Do not restart an in-flight read for every command event. Bursts can
         // otherwise starve both results and the retry/error state indefinitely.
-        void queryClient.invalidateQueries({ queryKey: queryKeys.allCommands, refetchType: 'active' }, { cancelRefetch: false });
+        refreshKeepingReads(queryKeys.allCommands);
         // Pending commands lock both defaults and Session routes immediately.
-        void queryClient.invalidateQueries({ queryKey: queryKeys.groups });
+        refreshKeepingReads(queryKeys.groups);
       }
       if (type.includes('alarm')) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.allAlarms });

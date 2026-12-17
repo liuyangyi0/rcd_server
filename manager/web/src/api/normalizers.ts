@@ -398,7 +398,7 @@ export function normalizeCommand(payload: unknown): CommandAudit {
     id: text(first(body, 'id', 'command_id', 'commandId')),
     tracking: body.tracking ? { protocol: text(tracking.protocol), phase: text(tracking.phase),
       attemptCount: tracking.attempt_count == null ? undefined : number(tracking.attempt_count),
-      sentCount: tracking.sent_count == null ? undefined : number(tracking.sent_count), auditIncomplete: bool(tracking.audit_incomplete), historyGap: bool(tracking.history_gap) } : undefined,
+      sentCount: tracking.sent_count == null ? undefined : number(tracking.sent_count), auditIncomplete: bool(tracking.audit_incomplete), historyGap: bool(tracking.history_gap), persistencePending: bool(tracking.persistence_pending) } : undefined,
 		createdAt,
 		completedAt,
     sessionId: text(first(body, 'session_id', 'sessionId')) || undefined,
@@ -483,6 +483,11 @@ export function normalizeSourceProbe(payload: unknown): SourceProbeResult {
   };
 }
 
+// Older servers omit persistence counters. Missing values must not read as zero.
+function optionalCounter(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : undefined;
+}
+
 export function normalizeSystemInfo(payload: unknown): SystemInfo {
   const body = record(payload);
   const certificate = record(first(body, 'certificate'));
@@ -531,6 +536,10 @@ export function normalizeSystemInfo(payload: unknown): SystemInfo {
       dirtyAudits: number(first(metrics, 'dirty_audits', 'dirtyAudits')),
       dirtyStatusEvents: number(first(metrics, 'dirty_status_events', 'dirtyStatusEvents')),
       dirtyStatusAlarms: number(first(metrics, 'dirty_status_alarms', 'dirtyStatusAlarms')),
+      auditBacklogBytes: optionalCounter(first(metrics, 'audit_backlog_bytes', 'auditBacklogBytes')),
+      statusEventBacklogBytes: optionalCounter(first(metrics, 'status_event_backlog_bytes', 'statusEventBacklogBytes')),
+      droppedAudits: optionalCounter(first(metrics, 'dropped_audits', 'droppedAudits')),
+      droppedStatusEvents: optionalCounter(first(metrics, 'dropped_status_events', 'droppedStatusEvents')),
       eventSubscribers: number(first(metrics, 'event_subscribers', 'eventSubscribers')),
       droppedEventNotifications: number(first(metrics, 'dropped_event_notifications', 'droppedEventNotifications')),
     },

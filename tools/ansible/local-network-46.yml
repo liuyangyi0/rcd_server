@@ -1,0 +1,33 @@
+---
+- name: Enable offline local operation on authorized 46 only
+  hosts: rcd46
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require the exact host and current maintenance authorization
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'rcd46'
+          - ansible_host is defined
+          - ansible_user == 'lenovo'
+          - ansible_play_hosts_all | length == 1
+          - rcd_local_network.commands_paused is sameas true
+          - rcd_local_network.sha256 is match('^[0-9a-f]{64}$')
+    - name: Preserve state and install offline local bindings
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /opt/semaphore/venv/bin/python3
+          - "{{ playbook_dir }}/../release/local_network_install.py"
+          - --host
+          - "{{ ansible_host }}"
+          - --binary
+          - /home/lenovo/code/rcd_agent_startup_20261110/releases/build-offline-20261110-1/binary
+          - --sha256
+          - "{{ rcd_local_network.sha256 }}"
+          - --commands-paused
+        expand_argument_vars: false
+      register: local_network
+    - name: Show installation receipt
+      ansible.builtin.debug:
+        var: local_network.stdout

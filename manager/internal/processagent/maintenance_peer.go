@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"time"
 
@@ -54,6 +55,11 @@ type opcMaintenancePeer struct{ endpoint, gateway string }
 // Each bounded connection disables reconnect: writes are never transparently
 // replayed and every mutation names the exact observed boot identity.
 func (p opcMaintenancePeer) exchange(ctx context.Context, action, deployment, token, boot string, expected ...map[string]string) (LowerFence, error) {
+	// The NIC can disappear after startup. Never let a local maintenance target
+	// turn into a routed remote connection while its address is unassigned.
+	if err := localMaintenanceAddress(p.endpoint, net.InterfaceAddrs); err != nil {
+		return LowerFence{}, err
+	}
 	endpoints, err := uaClient.GetEndpoints(ctx, p.endpoint, uaClient.RequestTimeout(2*time.Second), uaClient.AutoReconnect(false))
 	if err != nil {
 		return LowerFence{}, err
@@ -158,7 +164,13 @@ func (p opcMaintenancePeer) exchange(ctx context.Context, action, deployment, to
 		}
 		return envelope.Result, nil
 	}
-	identityJSON, err := call(map[string]any{"action": "command_tracking_status", "schema_version": 1})
+	identityAction := "command_tracking_status"
+	for _, feature := range capabilities.Features {
+		if feature == "maintenance_identity_v1" {
+			identityAction = "maintenance_identity"
+		}
+	}
+	identityJSON, err := call(map[string]any{"action": identityAction, "schema_version": 1})
 	if err != nil {
 		return LowerFence{}, err
 	}

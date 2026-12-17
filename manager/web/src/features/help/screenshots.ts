@@ -5,6 +5,20 @@ const managerAt = '2026-10-23T06:50:19Z';
 const platformAt = '2026-10-23T06:52:15Z';
 
 export const helpScreenshots: Record<string, HelpScreenshot[]> = {
+  'flow-monitor:0': [
+    { id: 'manager-flow-pipeline', caption: '数据流管线：物理来源、串口、管理端处理与客户端路由', capturedAt: '2026-10-26T01:52:10Z',
+      points: ['该入口免登录，只读；逻辑组、管线/矩阵切换只影响显示。', '来源更新和Session生成通知分别驱动数据包；扫光等装饰不证明通信成功。', '没有上级会话时显示缓存，不虚构客户端；截图中的站点质量是当时快照。'] },
+    { id: 'manager-flow-matrix', caption: '数据流矩阵：来源吞吐轨迹与Session实际选源', capturedAt: '2026-10-26T01:52:11Z',
+      points: ['同一份真实快照，换一种画法；不是另外部署的数据源。', '行看来源、列看Session，先核对路由，再看活动与质量。', '暂停动画不停止采集；没有新快照时不能把装饰当作实时数据。'] },
+  ],
+  'state-inputs:0': [{ id: 'manager-state-inputs', caption: '状态输入：当前生效、已保存草稿与新增入口', capturedAt: '2026-10-26T01:52:13Z',
+    points: ['先区分当前生效和已保存草稿；保存草稿后仍须到规则配置校验激活。', '通过来源、串口、站点下拉框选择物理对象，不手填转义路径。', '输入激活后直接生成同名UInt32 OPC点，不必再写同名转发公式。'] }],
+  'acquisition:0': [{ id: 'manager-acquisition', caption: '采集详情：期望开关、已应用状态和实际通信', capturedAt: '2026-10-26T01:52:15Z',
+    points: ['抽屉标题和来源ID固定操作目标，不随Session选源变化。', '串口启用、站点读取、端口实际打开和站点通信是不同状态。', '截图只读取状态，没有启停串口、查询版本或下发命令。'] }],
+  'redundancy:0': [{ id: 'manager-redundancy', caption: '组策略：自动切源、差异比较和Session参与方式', capturedAt: '2026-10-26T01:52:16Z',
+    points: ['组自动策略、默认来源自动切换、Session跟随自动是不同开关。', '核对候选对应关系、确认时间、冷却和数据比较条件。', '截图打开只读现有策略，没有保存或改变任何路由。'] }],
+  'system-settings:0': [{ id: 'manager-system', caption: '系统信息：运行资源、软件版本和维护入口', capturedAt: '2026-10-26T01:52:18Z',
+    points: ['本机管理端资源、下级软件版本与平台整机巡检分别理解。', '查看版本时同时看实际运行、磁盘摘要和最后确认时间。', '导出配置和下载诊断包不是软件包，也不等于完整数据库/PKI备份。'] }],
   'relationships:0': [{ id: 'platform-devices', caption: '现有运维平台：设备与版本', capturedAt: platformAt,
     points: ['这里管理主机、软件包和发布，不管理串口点表与计算公式。', '一台机器有多个组件；查看详情可分别核对版本和维护操作。'] }],
   'connect:0': [{ id: 'manager-points', caption: '现有管理网页：点位浏览', capturedAt: managerAt,
@@ -12,7 +26,7 @@ export const helpScreenshots: Record<string, HelpScreenshot[]> = {
   'selection:0': [{ id: 'manager-groups', caption: '分组与选源：当前 Session 和组默认来源分开显示', capturedAt: managerAt,
     points: ['先在顶部下拉框选需要查看的 Session。', '“此 Session 选中源”不是“新 Session 默认源”；行内切源只影响对应 Session/组。', '自动切源 / 差异告警是组策略入口，不是自动启用。截图中的数据和在途数量仅为当时状态。'] }],
   'commands:0': [{ id: 'manager-commands', caption: '命令记录：队列结果与执行过程', capturedAt: managerAt,
-    points: ['用来源、端口、时间等定位原命令；不要因没有看到反馈而再次发送。', '请求 / ACK 下方是调用发送和完整写出次数；未知不能当成零次。', '点击单条“执行过程”查看关联事件。截图中的历史成功不能证明新命令成功。'] }],
+    points: ['用来源、端口、时间等定位原命令；不要因没有看到反馈而再次发送。', '当前界面在执行时间线中显示调用发送和完整写出次数。未知不能当成零次。', '点击单条“执行过程”查看关联事件。截图中的历史成功不能证明新命令成功。'] }],
   'configuration:0': [
     { id: 'manager-sources', caption: '第 1 步：在下级 OPC 列表核对来源，打开“运维”', capturedAt: managerAt,
       points: ['先看稳定来源 ID 和 Endpoint，确认修改的是哪台机器。', '点击该行“运维”，不是“重连并发现”，也不是编辑来源地址。'] },

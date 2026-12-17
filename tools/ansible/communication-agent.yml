@@ -1,0 +1,39 @@
+---
+- name: Migrate only the disabled-serial 46 communication service to its own Agent
+  hosts: rcd46
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require one fixed host and a current maintenance confirmation
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'rcd46'
+          - ansible_host is defined
+          - ansible_user == 'lenovo'
+          - ansible_play_hosts_all | length == 1
+          - rcd_communication_migration.commands_paused is sameas true
+          - rcd_communication_migration.phase in ['prepare', 'activate']
+          - rcd_communication_migration.agent_binary is match('^/home/lenovo/code/[^ ]+/releases/build-[a-zA-Z0-9-]+/binary$')
+          - rcd_communication_migration.agent_sha256 is match('^[0-9a-f]{64}$')
+    - name: Run the fixed, journaled local migration through the native task queue
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /opt/semaphore/venv/bin/python3
+          - "{{ playbook_dir }}/../release/communicate_agent_install.py"
+          - "{{ rcd_communication_migration.phase }}"
+          - --host
+          - "{{ ansible_host }}"
+          - --managers
+          - "{{ [hostvars['rcd30'].ansible_host, hostvars['rcd58'].ansible_host, ansible_host] | join(',') }}"
+          - --agent-binary
+          - "{{ rcd_communication_migration.agent_binary }}"
+          - --agent-sha256
+          - "{{ rcd_communication_migration.agent_sha256 }}"
+          - --operation-id
+          - "{{ rcd_communication_migration.operation_id }}"
+        expand_argument_vars: false
+      register: migration
+    - name: Show migration evidence without configuration contents
+      ansible.builtin.debug:
+        var: migration.stdout

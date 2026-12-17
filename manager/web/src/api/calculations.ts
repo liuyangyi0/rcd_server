@@ -142,7 +142,7 @@ export function useCalculationResults(params: ListParams, enabled = true) {
 }
 
 export function useCalculationRules(params: ListParams, enabled = true) {
-  return useQuery({ queryKey: calculationKeys.rules(params), queryFn: ({ signal }) => calculationApi.rules(params, signal), enabled, placeholderData: (previous) => previous });
+  return useQuery({ queryKey: calculationKeys.rules(params), queryFn: ({ signal }) => calculationApi.rules(params, signal), enabled });
 }
 
 export function useCalculationDraft(enabled = true) {

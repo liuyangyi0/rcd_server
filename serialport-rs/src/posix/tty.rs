@@ -596,15 +596,7 @@ impl SerialPort for TTYPort {
 
     fn parity(&self) -> Result<Parity> {
         let termios = termios::get_termios(self.fd)?;
-        if termios.c_cflag & libc::PARENB == libc::PARENB {
-            if termios.c_cflag & libc::PARODD == libc::PARODD {
-                Ok(Parity::Odd)
-            } else {
-                Ok(Parity::Even)
-            }
-        } else {
-            Ok(Parity::None)
-        }
+        Ok(termios::get_parity(&termios))
     }
 
     fn stop_bits(&self) -> Result<StopBits> {

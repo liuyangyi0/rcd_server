@@ -53,7 +53,7 @@ def main():
         if Path(path).exists():
             raise RuntimeError('fresh install refuses existing path: ' + path)
     with socket.socket() as probe:
-        probe.bind((args.host, 3000))
+        probe.bind(('0.0.0.0', 3000))
     try:
         pwd.getpwnam('semaphore')
     except KeyError:
@@ -81,7 +81,7 @@ def main():
     shutil.copytree(args.playbooks / 'tools', '/opt/semaphore/playbooks/tools',
                     ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     config = {'dialect': 'sqlite', 'sqlite': {'host': '/var/lib/semaphore/semaphore.sqlite', 'name': 'semaphore'},
-              'interface': args.host, 'port': ':3000', 'web_host': 'http://' + args.host + ':3000',
+              'interface': '0.0.0.0', 'port': ':3000', 'web_host': 'http://' + args.host + ':3000',
               'tmp_path': '/var/cache/semaphore', 'max_parallel_tasks': 1,
               'cookie_hash': base64.b64encode(secrets.token_bytes(32)).decode(),
               'cookie_encryption': base64.b64encode(secrets.token_bytes(32)).decode(),

@@ -22,6 +22,9 @@ type LowerOperationsService interface {
 func (h *Handler) lowerOperationRoutes() {
 	const base = "/api/v1/sources/{id}/operations"
 	h.mux.HandleFunc("GET "+base+"/capabilities", h.getSourceOperationsCapabilities)
+	h.mux.HandleFunc("GET /api/v1/sources/{id}/communication/status", h.readCommunication("communication_status"))
+	h.mux.HandleFunc("GET /api/v1/sources/{id}/communication/points", h.readCommunication("communication_points"))
+	h.mux.HandleFunc("GET /api/v1/sources/{id}/communication/frames", h.readCommunication("communication_frames"))
 	h.mux.HandleFunc("GET "+base+"/status", h.readSourceOperation("status"))
 	h.mux.HandleFunc("GET "+base+"/configs", h.readSourceOperation("list_configs"))
 	h.mux.HandleFunc("GET "+base+"/config", h.readSourceOperation("read_config"))
@@ -35,6 +38,38 @@ func (h *Handler) lowerOperationRoutes() {
 	h.mux.HandleFunc("POST "+base+"/config/validate", h.validateSourceConfig)
 	h.mux.HandleFunc("POST "+base+"/config/prepare", h.prepareSourceConfig)
 	h.mux.HandleFunc("PUT "+base+"/config", h.writeSourceConfig)
+}
+
+func (h *Handler) readCommunication(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		input := domain.OperationRequest{Action: action, PortID: q.Get("port_id"), Direction: q.Get("direction"),
+			Query: q.Get("q"), Generation: q.Get("generation"), BeforeSequence: q.Get("before_sequence")}
+		for _, key := range []string{"limit", "offset"} {
+			if raw, exists := q[key]; exists {
+				value, err := strconv.ParseInt(raw[0], 10, 64)
+				if err != nil || value < 0 || (key == "limit" && value == 0) {
+					writeError(w, 400, "invalid_request", "invalid communication pagination", nil)
+					return
+				}
+				if key == "limit" {
+					input.Limit = value
+				} else {
+					input.Offset = &value
+				}
+			}
+		}
+		var revision uint64
+		if raw := q.Get("source_revision"); raw != "" {
+			v, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil || v == 0 {
+				writeError(w, 400, "invalid_request", "invalid source revision", nil)
+				return
+			}
+			revision = v
+		}
+		h.executeSourceOperation(w, r, revision, input)
+	}
 }
 
 // Pure draft preparation: validate/write still own CAS and the audited commit.
@@ -161,13 +196,14 @@ func (h *Handler) setSourceAcquisition(action string) http.HandlerFunc {
 
 func (h *Handler) validateSourceConfig(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name    string  `json:"name"`
-		Content *string `json:"content"`
+		SourceRevision uint64  `json:"source_revision"`
+		Name           string  `json:"name"`
+		Content        *string `json:"content"`
 	}
 	if decodeOperationConfig(w, r, &body) != nil {
 		return
 	}
-	h.executeSourceOperation(w, r, 0, domain.OperationRequest{Action: "validate_config", Name: body.Name, Content: body.Content})
+	h.executeSourceOperation(w, r, body.SourceRevision, domain.OperationRequest{Action: "validate_config", Name: body.Name, Content: body.Content})
 }
 
 func (h *Handler) writeSourceConfig(w http.ResponseWriter, r *http.Request) {

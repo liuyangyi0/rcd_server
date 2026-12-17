@@ -16,10 +16,11 @@ function setup(entry = '/help') {
 
 it('shows relationship and maintenance documentation without an API request or execution button', () => {
   const fetch = vi.spyOn(globalThis, 'fetch');
-  setup();
+  setup('/help?topic=relationships');
   expect(screen.getByRole('figure', { name: /软件关系图/ })).toBeInTheDocument();
-  expect(screen.getByRole('link', { name: '软件维护、升级与恢复' })).toHaveAttribute('href', '/help?topic=platform');
-  expect(screen.getByText(/Agent 是采集进程唯一守护者/)).toBeInTheDocument();
+  expect(within(screen.getByRole('navigation', { name: '帮助主题' })).getByRole('link', { name: '软件维护、升级与恢复' })).toHaveAttribute('href', '/help?topic=platform');
+  expect(screen.getByText(/每个 Agent 只守护一个固定进程/)).toBeInTheDocument();
+  expect(screen.getByText(/通信程序须使用独立 Agent/)).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /确认升级|启动程序|发送命令|保存到下级/ })).not.toBeInTheDocument();
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -29,11 +30,11 @@ it('filters all topics, clears empty results and supports browser history and ke
   const input = screen.getByRole('searchbox', { name: '搜索说明、节点或参数' });
   await user.type(input, '上传 软件包');
   await user.selectOptions(screen.getByRole('combobox', { name: '主题分类' }), '软件维护升级');
-  expect(screen.getByRole('heading', { name: '找到 1 个主题' })).toBeInTheDocument();
-  await user.click(within(screen.getByRole('region', { name: '找到 1 个主题' })).getByRole('link', { name: /软件维护、升级与恢复/ }));
+  expect(screen.getByRole('heading', { name: '找到 2 个主题' })).toBeInTheDocument();
+  await user.click(within(screen.getByRole('region', { name: '找到 2 个主题' })).getByRole('link', { name: /软件维护、升级与恢复/ }));
   expect(screen.getByRole('heading', { name: '软件维护、升级与恢复', level: 2 })).toHaveFocus();
   await user.click(screen.getByRole('button', { name: '返回上一篇' }));
-  expect(screen.getByRole('heading', { name: '找到 1 个主题' })).toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: '找到 2 个主题' })).toBeInTheDocument();
   await user.clear(input);
   await user.type(input, '不存在的帮助123');
   expect(screen.getByRole('heading', { name: '找到 0 个主题' })).toBeInTheDocument();
@@ -69,9 +70,40 @@ it('keeps a selectable manual copy field when the browser denies both copy APIs'
 it('handles stale topic links without silently showing the wrong article', () => {
   setup('/help?topic=removed');
   expect(screen.getByRole('heading', { name: '未找到这个帮助主题' })).toBeInTheDocument();
-  expect(screen.getByRole('link', { name: '返回软件关系与入口' })).toHaveAttribute('href', '/help');
+  expect(screen.getByRole('link', { name: '返回快速上手' })).toHaveAttribute('href', '/help');
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: '<img src=x onerror=alert(1)>' } });
   expect(screen.getByRole('heading', { name: '找到 0 个主题' })).toBeInTheDocument();
+});
+
+it('starts with practical tasks and supports printing without calling a business API', async () => {
+  const user = setup();
+  const print = vi.spyOn(window, 'print').mockImplementation(() => undefined);
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  expect(screen.getByRole('heading', { name: '快速上手：先找到正确入口', level: 2 })).toBeInTheDocument();
+  expect(within(screen.getByRole('navigation', { name: '常用任务' })).getAllByRole('link')).toHaveLength(6);
+  await user.click(screen.getByRole('button', { name: '打印本篇' }));
+  expect(print).toHaveBeenCalledOnce();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('opens and copies a section deep link while preserving the HashRouter route', async () => {
+  const scroll = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll });
+  try {
+    const user = setup('/help?topic=acquisition&section=1');
+    const heading = screen.getByRole('heading', { name: '采集程序常用参数', level: 3 });
+    expect(heading).toHaveFocus();
+    const write = vi.spyOn(navigator.clipboard, 'writeText');
+    await user.click(screen.getByRole('button', { name: '复制采集程序常用参数链接' }));
+    expect(write.mock.calls.at(-1)?.[0]).toMatch(/#\/help\?topic=acquisition&section=1$/);
+    expect(scroll).toHaveBeenCalled();
+  } finally { Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView'); }
+});
+
+it('reports a stale section but retains the selected article', () => {
+  setup('/help?topic=state-inputs&section=999');
+  expect(screen.getByRole('heading', { name: '状态输入：选站、计算与同名OPC点', level: 2 })).toBeInTheDocument();
+  expect(screen.getByText(/章节链接不存在/)).toBeInTheDocument();
 });
 
 it('uses in-document buttons for the table of contents without corrupting the app hash route', async () => {

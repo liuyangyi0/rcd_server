@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -70,9 +71,13 @@ type Operation struct {
 	Error                   string           `json:"error"`
 }
 
+const maxReleaseTargets = 3
+
+var terminalOperationStates = []string{"succeeded", "recovered", "partial_failed", "failed_before_install", "failed_before_execution", "cancelled"}
+
 func (o Operation) ETag() string { return strconv.Quote(strconv.Itoa(o.Revision)) }
 func (o Operation) KnownTerminal() bool {
-	return o.State == "succeeded" || o.State == "recovered" || o.State == "partial_failed" || o.State == "failed_before_install" || o.State == "failed_before_execution" || o.State == "cancelled"
+	return slices.Contains(terminalOperationStates, o.State)
 }
 
 func (o Operation) ServiceControl() bool { return o.Request.Kind == "service_control" }
@@ -106,21 +111,21 @@ func (r *Repository) Operation(ctx context.Context, project int, id string) (Ope
 func (r *Repository) OperationForTask(ctx context.Context, project, task int) (Operation, error) {
 	return scanOperation(r.DB.QueryRowContext(ctx, r.Bind("select body,state,revision,task_id from rcd_operation where project_id=? and task_id=?"), project, task))
 }
-func (r *Repository) Operations(ctx context.Context, project int) ([]Operation, error) {
-	rows, err := r.DB.QueryContext(ctx, r.Bind("select body,state,revision,task_id from rcd_operation where project_id=? order by created_at desc,id desc"), project)
+
+// OperationForRequest is a read-only receipt lookup. A missing receipt never
+// authorizes a new submission, even when the original request timed out.
+func (r *Repository) OperationForRequest(ctx context.Context, project, user int, key string) (Operation, error) {
+	if !identifier.MatchString(key) || user < 1 {
+		return Operation{}, ErrInvalid
+	}
+	o, err := scanOperation(r.DB.QueryRowContext(ctx, r.Bind("select body,state,revision,task_id from rcd_operation where project_id=? and request_key=?"), project, key))
 	if err != nil {
-		return nil, err
+		return Operation{}, err
 	}
-	defer rows.Close()
-	result := []Operation{}
-	for rows.Next() {
-		o, e := scanOperation(rows)
-		if e != nil {
-			return nil, e
-		}
-		result = append(result, o)
+	if o.UserID != user {
+		return Operation{}, ErrNotFound
 	}
-	return result, rows.Err()
+	return o, nil
 }
 
 func (r *Repository) PlanOperation(ctx context.Context, project int, req OperationRequest) (Operation, error) {
@@ -131,7 +136,7 @@ func (r *Repository) PlanOperation(ctx context.Context, project int, req Operati
 		return Operation{}, ErrInvalid
 	}
 	o := Operation{Request: req}
-	if !req.CommandsPaused || (req.Action != "upgrade" && req.Action != "restore") || len(req.Targets) < 1 || len(req.Targets) > 3 || !digestPattern.MatchString(req.PackageID) {
+	if !req.CommandsPaused || (req.Action != "upgrade" && req.Action != "restore") || len(req.Targets) < 1 || len(req.Targets) > maxReleaseTargets || !digestPattern.MatchString(req.PackageID) {
 		return o, ErrInvalid
 	}
 	p, err := r.Get(ctx, project, req.PackageID)
@@ -219,26 +224,30 @@ func (r *Repository) PlanOperation(ctx context.Context, project int, req Operati
 		}
 		o.Targets = append(o.Targets, ReleaseTarget{DeviceID: d.ID, Name: d.Name, Address: d.Address, HostAlias: d.HostAlias, State: "waiting", Stages: []ReleaseStage{}, PreviousBinarySHA256: prior, PreviousState: component.State})
 	}
-	// Explicit operational order, not lexicographic inventory/IP order.
-	rank := func(address string) int {
-		switch address {
-		case "192.168.10.30":
+	sortReleaseTargets(o.Targets)
+	return o, nil
+}
+
+// Alias order is stable across network changes and renames.
+func sortReleaseTargets(targets []ReleaseTarget) {
+	rank := func(alias string) int {
+		switch alias {
+		case "rcd30":
 			return 0
-		case "192.168.10.58":
+		case "rcd58":
 			return 1
-		case "192.168.10.46":
+		case "rcd46":
 			return 2
 		}
 		return 3
 	}
-	sort.Slice(o.Targets, func(i, j int) bool {
-		a, b := rank(o.Targets[i].Address), rank(o.Targets[j].Address)
+	sort.Slice(targets, func(i, j int) bool {
+		a, b := rank(targets[i].HostAlias), rank(targets[j].HostAlias)
 		if a == b {
-			return o.Targets[i].DeviceID < o.Targets[j].DeviceID
+			return targets[i].DeviceID < targets[j].DeviceID
 		}
 		return a < b
 	})
-	return o, nil
 }
 
 func (r *Repository) CreateOperation(ctx context.Context, project int, key string, req OperationRequest, actor string, user int) (Operation, string, bool, error) {
@@ -248,13 +257,16 @@ func (r *Repository) CreateOperation(ctx context.Context, project int, key strin
 	raw, _ := json.Marshal(req)
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
-	var id, existingHash, nonce string
-	err := r.DB.QueryRowContext(ctx, r.Bind("select id,request_hash,nonce from rcd_operation where project_id=? and request_key=?"), project, key).Scan(&id, &existingHash, &nonce)
+	var existingHash string
+	err := r.DB.QueryRowContext(ctx, r.Bind("select request_hash from rcd_operation where project_id=? and request_key=?"), project, key).Scan(&existingHash)
 	if err == nil {
 		if hash != existingHash {
 			return Operation{}, "", false, ErrConflict
 		}
-		o, e := r.Operation(ctx, project, id)
+		o, e := r.OperationForRequest(ctx, project, user, key)
+		if errors.Is(e, ErrNotFound) {
+			return Operation{}, "", false, ErrConflict
+		}
 		return o, "", false, e
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -262,29 +274,42 @@ func (r *Repository) CreateOperation(ctx context.Context, project int, key strin
 	}
 	o, err := r.PlanOperation(ctx, project, req)
 	if err != nil {
-		return o, "", false, err
+		return Operation{}, "", false, err
 	}
 	o.ID, o.State, o.Revision, o.CreatedAt, o.Actor, o.UserID = randomID(), "created", 1, time.Now().UTC().Format(time.RFC3339Nano), actor, user
-	raw, _ = json.Marshal(o)
-	nonce = randomID()
+	nonce := randomID()
+	if err = r.reserveOperation(ctx, project, key, hash, nonce, o); err != nil {
+		// A generated ID is not evidence of a committed operation. The caller
+		// can resolve an ambiguous commit by looking up the original key.
+		return Operation{}, "", false, err
+	}
+	return o, nonce, true, nil
+}
+
+func (r *Repository) reserveOperation(ctx context.Context, project int, key, hash, nonce string, o Operation) error {
+	req := o.Request
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
 	tx, err := r.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return o, "", false, err
+		return err
 	}
 	defer tx.Rollback()
 	// First-install admission takes this same project row lock before reserving
 	// its host. Recheck inside this transaction, not only during UI planning.
 	if _, err = tx.ExecContext(ctx, r.Bind("update project set name=name where id=?"), project); err != nil {
-		return o, "", false, err
+		return err
 	}
 	// CAS against binding and package changes between plan validation and commit.
 	var revision, enabled int
 	if !o.ServiceControl() {
 		if err = tx.QueryRowContext(ctx, r.Bind("select revision,enabled from rcd_package where project_id=? and id=?"), project, req.PackageID).Scan(&revision, &enabled); err != nil {
-			return o, "", false, err
+			return err
 		}
 		if revision != req.PackageRevision || enabled != 1 {
-			return o, "", false, ErrConflict
+			return ErrConflict
 		}
 	}
 	for _, t := range req.Targets {
@@ -296,29 +321,28 @@ func (r *Repository) CreateOperation(ctx context.Context, project int, key strin
 			}
 		}
 		if address == "" {
-			return o, "", false, ErrInvalid
+			return ErrInvalid
 		}
 		if _, err = r.ActiveHostSetupTx(ctx, tx, project, address); err == nil {
-			return o, "", false, ErrConflict
+			return ErrConflict
 		} else if !errors.Is(err, ErrNotFound) {
-			return o, "", false, err
+			return err
 		}
 		if err = tx.QueryRowContext(ctx, r.Bind("select revision from rcd_device where project_id=? and id=?"), project, t.DeviceID).Scan(&revision); err != nil {
-			return o, "", false, err
+			return err
 		}
 		if revision != t.Revision {
-			return o, "", false, ErrConflict
+			return ErrConflict
 		}
 		if _, err = tx.ExecContext(ctx, r.Bind("insert into rcd_operation_lock(project_id,device_id,operation_id) values(?,?,?)"), project, t.DeviceID, o.ID); err != nil {
-			return o, "", false, ErrConflict
+			return ErrConflict
 		}
 	}
 	_, err = tx.ExecContext(ctx, r.Bind("insert into rcd_operation(project_id,id,request_key,request_hash,nonce,body,state,revision,task_id,created_at) values(?,?,?,?,?,?,?,1,0,?)"), project, o.ID, key, hash, nonce, string(raw), o.State, o.CreatedAt)
 	if err != nil {
-		return o, "", false, err
+		return err
 	}
-	err = tx.Commit()
-	return o, nonce, err == nil, err
+	return tx.Commit()
 }
 
 func (r *Repository) AuthorizeSubmission(ctx context.Context, project int, id, nonce string) (Operation, error) {

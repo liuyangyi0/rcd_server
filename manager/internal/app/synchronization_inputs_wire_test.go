@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -44,7 +45,7 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if !strings.Contains(string(template), "bind_ip = \"127.0.0.1\"") || strings.Contains(string(template), "enabled = true") {
+	if !strings.Contains(string(template), "bind_ip = \"127.0.0.1\"") || regexp.MustCompile(`(?m)^\s*(?:enabled|transmit_enabled)\s*=\s*true\b`).Match(template) {
 		t.Fatal("unsafe fixture template")
 	}
 	csv, e := os.ReadFile("../../../communicate/examples/unit1-receiver.csv")
@@ -163,7 +164,7 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	defer client.Close(context.Background())
 	read := func(name string) *ua.DataValue {
 		t.Helper()
-		out, e := client.Read(ctx, &ua.ReadRequest{TimestampsToReturn: ua.TimestampsToReturnBoth, NodesToRead: []*ua.ReadValueID{{NodeID: ua.NewStringNodeID(2, name), AttributeID: ua.AttributeIDValue}}})
+		out, e := client.Read(ctx, &ua.ReadRequest{TimestampsToReturn: ua.TimestampsToReturnBoth, NodesToRead: []*ua.ReadValueID{{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: name})), AttributeID: ua.AttributeIDValue}}})
 		if e != nil || out == nil || len(out.Results) != 1 {
 			t.Fatal(out, e)
 		}
@@ -171,7 +172,7 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	}
 	write := func(name string, value any) {
 		t.Helper()
-		out, e := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(2, name), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(value)}}}})
+		out, e := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: name})), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(value)}}}})
 		if e != nil || out == nil || len(out.Results) != 1 || out.Results[0] != ua.StatusOK {
 			s, _ := r.LowerStatus("rust")
 			t.Fatalf("write %s: %v %v lower=%+v", name, out, e, s)
@@ -212,12 +213,18 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	}
 	wait("incomplete", func() bool { return state()["received_inputs"] == float64(38) })
 	if state()["snapshot_fresh"] != false {
-		t.Fatal("incomplete input was ready")
+		t.Fatal("incomplete producer input was reported fresh")
+	}
+	if status := state(); status["send_ready"] != true || status["filled_inputs"] != float64(1) || status["missing_inputs"] != float64(1) {
+		t.Fatalf("default fill policy was lost through the manager: %+v", status)
 	}
 	write(names[len(names)-1], values[names[len(names)-1]])
 	wait("ready", func() bool { return state()["snapshot_fresh"] == true })
-	if state()["input_refresh_interval_ms"] != float64(5000) || state()["input_timeout_ms"] != float64(15000) {
+	if state()["input_refresh_interval_ms"] != float64(0) || state()["input_timeout_ms"] != float64(0) {
 		t.Fatal("defaults")
+	}
+	if status := state(); status["missing_input_policy"] != "fill_normal" || status["input_expiry_enabled"] != false || status["send_on_change"] != false {
+		t.Fatalf("transmit policy defaults not forwarded: %+v", status)
 	}
 	name := "DATA.Header.detectorTemp3"
 	// A client supplies one enum, not five raw bytes. Readback proves the
@@ -225,13 +232,36 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	fireName := "DATA.Buildings.11UBE.Fire"
 	write(fireName, uint32(2))
 	wait("fire enum forwarded", func() bool { v := read(fireName); return v.Value != nil && v.Value.Value() == uint32(2) })
+	notifications := make(chan *opcua.PublishNotificationData, 16)
+	subscription, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 50 * time.Millisecond}, notifications)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subscription.Cancel(context.Background())
+	item := opcua.NewMonitoredItemCreateRequestWithDefaults(ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireName})), ua.AttributeIDValue, 1)
+	monitored, err := subscription.Monitor(ctx, ua.TimestampsToReturnBoth, item)
+	if err != nil || len(monitored.Results) != 1 || monitored.Results[0].StatusCode != ua.StatusOK {
+		t.Fatal("underscore subscription rejected", monitored, err)
+	}
+	select {
+	case notice := <-notifications:
+		if notice.Error != nil {
+			t.Fatal(notice.Error)
+		}
+		change, ok := notice.Value.(*ua.DataChangeNotification)
+		if !ok || len(change.MonitoredItems) != 1 || change.MonitoredItems[0].Value.Value.Value() != uint32(2) {
+			t.Fatalf("wrong underscore subscription sample: %+v", notice)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("underscore subscription timed out")
+	}
 	for _, invalid := range []any{uint32(0), uint32(9), "2"} {
-		out, err := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(2, fireName), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(invalid)}}}})
+		out, err := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireName})), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(invalid)}}}})
 		if err != nil || out == nil || len(out.Results) != 1 || out.Results[0] == ua.StatusOK {
 			t.Fatalf("invalid Fire accepted: %+v %v", out, err)
 		}
 	}
-	description, err := client.Read(ctx, &ua.ReadRequest{NodesToRead: []*ua.ReadValueID{{NodeID: ua.NewStringNodeID(2, fireName), AttributeID: ua.AttributeIDDescription}}})
+	description, err := client.Read(ctx, &ua.ReadRequest{NodesToRead: []*ua.ReadValueID{{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireName})), AttributeID: ua.AttributeIDDescription}}})
 	if err != nil || len(description.Results) != 1 || description.Results[0].Value == nil || !strings.Contains(fmt.Sprint(description.Results[0].Value.Value()), "2=红色报警") {
 		t.Fatal("manager lost enum description", description, err)
 	}
@@ -245,17 +275,19 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	wait("changed input accepted", func() bool { return state()["revision"] == float64(41) })
 	time.Sleep(5 * time.Second)
 	write(name, uint32(42))
-	// Status/Value subscriptions need not notify timestamp-only changes. The
-	// lower's revision proves the equal write was accepted; the mailbox unit
-	// tests independently verify renewal of its expiration deadline.
+	// Status/Value subscriptions need not notify timestamp-only changes. The lower's revision proves acceptance.
 	wait("equal write refresh", func() bool { return state()["revision"] == float64(42) })
-	// Only one field refreshed: the others must expire even while the manager
-	// continues subscribing and reading status. No cached periodic replay.
+	// Let the previous 15-second deadline pass without updating the other fields.
 	time.Sleep(11 * time.Second)
-	wait("stale stop", func() bool { return state()["snapshot_fresh"] == false && state()["stale_inputs"].(float64) > 0 })
+	if status := state(); status["revision"] != float64(42) || status["snapshot_fresh"] != true || status["stale_inputs"] != float64(0) || status["filled_inputs"] != float64(0) || status["send_ready"] != true {
+		t.Fatalf("accepted fields must remain ready without recurring writes: %+v", status)
+	}
+	if v := read(fireName); uint32(v.Status)&0xC0000000 != 0 || v.Value == nil || v.Value.Value() != uint32(2) {
+		t.Fatalf("retained Fire input changed without a write: %+v", v)
+	}
 	var batch []*ua.WriteValue
 	for _, name := range names {
-		batch = append(batch, &ua.WriteValue{NodeID: ua.NewStringNodeID(2, name), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(values[name])}})
+		batch = append(batch, &ua.WriteValue{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: name})), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(values[name])}})
 	}
 	response, err := client.Write(ctx, &ua.WriteRequest{NodesToWrite: batch})
 	if err != nil || response == nil || len(response.Results) != len(batch) {
@@ -278,7 +310,7 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	revision := state()["revision"]
 	reject := func(node string, value any) {
 		t.Helper()
-		out, err := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(2, node), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(value)}}}})
+		out, err := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: node})), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(value)}}}})
 		if err != nil || out == nil || len(out.Results) != 1 || out.Results[0] == ua.StatusOK {
 			t.Fatalf("expected rejected write: %v %v", out, err)
 		}
@@ -295,5 +327,5 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	if r.routes.TotalPending() != 0 {
 		t.Fatal("data writes leaked command reservations")
 	}
-	t.Log("client -> manager -> Rust: 39 original-name inputs, Fire enum, partial guard, immediate change, equal-value 5s refresh, 15s expiry, recovery; no hardware")
+	t.Log("client -> manager -> Rust: 39 original-name inputs, Fire enum, input retention beyond the old deadline and default fill policy, equal-value refresh, atomic recovery; no serial worker or hardware")
 }

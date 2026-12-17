@@ -50,6 +50,7 @@ use crate::broadcast::Broadcaster;
 use crate::calc_engine::config::{normalize_data_type, CalcDataType};
 use crate::calc_engine::engine::CalcEngine;
 use crate::calc_engine::runner::CalcRunner;
+use crate::model::command::CommandDeadline;
 use crate::model::{
     get_sum, Command, CommandAckStatus, CommandAckUpdate, CommandType, DeviceStatus, SendData,
     SystemState, Value,
@@ -1623,7 +1624,7 @@ fn handle_send_node_write_tracked_deadline(
     context: &SendNodeWriteContext,
     ack_id: u64,
     already_tracked: bool,
-    not_after: Option<Instant>,
+    not_after: Option<CommandDeadline>,
 ) -> StatusCode {
     let Some(value) = data_value.value else {
         log_opc_write_warn(format!(
@@ -1689,11 +1690,13 @@ fn handle_send_node_write_tracked_deadline(
         return StatusCode::BadWaitingForResponse;
     }
 
-    let deadline = not_after.unwrap_or_else(|| Instant::now() + context.command_pending_timeout);
+    let budget =
+        not_after.unwrap_or_else(|| (Instant::now() + context.command_pending_timeout).into());
+    let deadline = budget.hard_limit();
     if Instant::now() >= deadline {
         return StatusCode::BadTimeout;
     }
-    cmd.expires_at = Some(deadline);
+    cmd.expires_at = Some(budget);
     if let Some(operations) = &context.operations {
         cmd.permit = match operations.admit_command(com) {
             Ok(permit) => Some(permit),

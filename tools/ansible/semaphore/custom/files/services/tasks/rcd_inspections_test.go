@@ -29,6 +29,61 @@ func (s *rcdInspectionStore) GetInventory(project, id int) (db.Inventory, error)
 func (s *rcdInspectionStore) GetTemplateTasks(project, id int, p db.RetrieveQueryParams) ([]db.TaskWithTpl, error) {
 	return s.pending, nil
 }
+func TestRCDOrphanInspectionOnlyStopsUnclaimedPreRestartTask(t *testing.T) {
+	store := dbsql.InitConfigCreateTestStore()
+	defer store.Close()
+	repo := store.RCDRepository()
+	repo.DB.SetMaxOpenConns(1)
+	// Shadow the native table in this isolated test, exercising the actual
+	// compare-and-set without creating an inventory or running Ansible.
+	if _, err := repo.DB.Exec("CREATE TEMP TABLE task(id integer primary key,project_id integer,template_id integer,status text,start datetime,`end` datetime,runner_id integer)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DB.Exec("INSERT INTO task(id,project_id,template_id,status) VALUES(93,1,3,'waiting')"); err != nil {
+		t.Fatal(err)
+	}
+	state := NewMemoryTaskStateStore()
+	p := TaskPool{state: state}
+	old := db.Task{ID: 93, ProjectID: 1, TemplateID: 3, Created: inspectionProcessStart.Add(-time.Minute), Status: task_logger.TaskWaitingStatus}
+	runner := 12
+	for _, edit := range []func(*db.Task){
+		func(t *db.Task) { t.Created = inspectionProcessStart },
+		func(t *db.Task) { t.Created = time.Time{} },
+		func(t *db.Task) { t.ProjectID = 2 },
+		func(t *db.Task) { t.TemplateID = 4 },
+		func(t *db.Task) { t.Start = &old.Created },
+		func(t *db.Task) { t.RunnerID = &runner },
+		func(t *db.Task) { t.Status = task_logger.TaskRunningStatus },
+	} {
+		copy := old
+		edit(&copy)
+		if ok, err := p.retireOrphanInspection(repo, 1, 3, copy); err != nil || ok {
+			t.Fatal("retired protected inspection", err)
+		}
+	}
+	state.Enqueue(&TaskRunner{Task: old})
+	if ok, err := p.retireOrphanInspection(repo, 1, 3, old); err != nil || ok {
+		t.Fatal("retired active queue entry", err)
+	}
+	p.state = NewMemoryTaskStateStore()
+	if _, err := repo.DB.Exec("UPDATE task SET runner_id=5 WHERE id=93"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := p.retireOrphanInspection(repo, 1, 3, old); err != nil || ok {
+		t.Fatal("overwrote concurrent claim", err)
+	}
+	if _, err := repo.DB.Exec("UPDATE task SET runner_id=NULL WHERE id=93"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := p.retireOrphanInspection(repo, 1, 3, old); err != nil || !ok {
+		t.Fatal("orphan still occupies queue", err)
+	}
+	var count int
+	if err := repo.DB.QueryRow("SELECT COUNT(*) FROM task WHERE id=93 AND status='stopped' AND `end` IS NOT NULL").Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+}
+
 func TestRCDNativeInspectionGuard(t *testing.T) {
 	store := dbsql.InitConfigCreateTestStore()
 	defer store.Close()

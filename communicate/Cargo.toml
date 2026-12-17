@@ -17,7 +17,8 @@ async-opcua-server = { version = "=0.19.0", features = ["preserve-source-timesta
 chrono = "0.4"
 crc32fast = "1"
 csv = "1"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Match the legacy communication client's zlib encoder and level-2 wire format.
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
 flexi_logger = "0.29.8"
 fs2 = "0.4"
 log = "0.4"
@@ -27,6 +28,7 @@ thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8.19"
+toml_edit = "0.22"
 
 [dev-dependencies]
 tempfile = "3"

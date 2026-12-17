@@ -39,7 +39,7 @@
   tasks:
     - name: Resolve only the administrator profile or registered application fixed profile
       ansible.builtin.set_fact:
-        rcd_effective_profile: "{{ (rcd_release_profiles | default({})).get(rcd_platform_release.component, '/etc/rcd/release-platform/' ~ rcd_platform_release.component ~ '.json' if rcd_platform_release.application is mapping else '') }}"
+        rcd_effective_profile: "{{ (rcd_release_profiles | default({})).get(rcd_platform_release.component, '/etc/rcd/release-platform/' ~ rcd_platform_release.component ~ '.json' if (rcd_platform_release.application is mapping or (inventory_hostname == 'rcd46' and rcd_platform_release.component == 'communicate')) else '') }}"
     - name: Validate administrator-owned component profile and device binding
       ansible.builtin.assert:
         that:

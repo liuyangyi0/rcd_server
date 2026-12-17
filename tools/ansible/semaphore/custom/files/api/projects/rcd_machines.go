@@ -54,6 +54,16 @@ func (c *rcdDevicesController) bindMachine(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	confirmedManager := ""
+	if input.DisplayNameOnly(d) {
+		d, e = c.repo.BindMachine(r.Context(), rcdProject(r), d.ID, input.Revision, input.MachineBinding)
+		if e != nil {
+			deviceError(w, e)
+			return
+		}
+		w.Header().Set("ETag", d.ETag())
+		helpers.WriteJSON(w, 200, d)
+		return
+	}
 	for _, o := range d.Components {
 		if o.Component == "manager" && o.Compatibility != nil {
 			confirmedManager = o.Compatibility.InstanceID

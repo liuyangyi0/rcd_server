@@ -31,9 +31,10 @@ type UpstreamConfig struct {
 }
 
 type businessEntry struct {
-	spec    domain.CatalogNode
-	node    awserver.Node
-	retired atomic.Bool
+	spec     domain.CatalogNode
+	node     awserver.Node
+	retired  atomic.Bool
+	writable atomic.Bool
 }
 
 // The discovery lists are deliberately served through stable holders. Every
@@ -253,6 +254,9 @@ func (s *UpstreamServer) ReconcileCatalog(catalog domain.CatalogUnion, groups []
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.validatePublishedNamesLocked(desired); err != nil {
+		return err
+	}
 	// Recheck hot shapes under the mutation lock in case another reconciliation
 	// completed after the dry-run.
 	for identifier, spec := range desired {
@@ -268,6 +272,20 @@ func (s *UpstreamServer) ReconcileCatalog(catalog domain.CatalogUnion, groups []
 	for identifier, spec := range desired {
 		if existing := s.business[identifier]; existing != nil {
 			existing.retired.Store(spec.Retired)
+			if node, ok := existing.node.(*awserver.VariableNode); ok && existing.spec.Writable != spec.Writable {
+				// Withdraw permission before publishing read-only access. Grant it
+				// only after the attribute is updated; the handler stays installed.
+				if !spec.Writable {
+					existing.writable.Store(false)
+				}
+				access := awu.AccessLevelsCurrentRead
+				if spec.Writable {
+					access |= awu.AccessLevelsCurrentWrite
+				}
+				node.SetAccessLevel(access)
+				existing.writable.Store(spec.Writable)
+				existing.spec.Writable = spec.Writable
+			}
 			continue
 		}
 		entry, err := s.addBusinessNodeLocked(spec)
@@ -415,6 +433,9 @@ func (s *UpstreamServer) validateCatalog(catalog domain.CatalogUnion, groups []d
 			return upstreamCatalogPlan{}, fmt.Errorf("cannot hot-change shape of node %q", identifier)
 		}
 	}
+	if err := s.validatePublishedNamesLocked(desired); err != nil {
+		return upstreamCatalogPlan{}, err
+	}
 	return upstreamCatalogPlan{desired: desired, groupForNode: groupForNode}, nil
 }
 
@@ -445,7 +466,7 @@ func (s *UpstreamServer) NotifyCommandResult(sessionID string, key domain.NodeKe
 	default:
 		return
 	}
-	s.server.QueueSessionNodeValue(id, awu.NewNodeIDString(ns, key.Identifier), sampleToDataValue(sample, domain.DataTypeString, awu.ValueRankScalar, time.Now()))
+	s.server.QueueSessionNodeValue(id, awu.NewNodeIDString(ns, domain.PublishedIdentifier(key)), sampleToDataValue(sample, domain.DataTypeString, awu.ValueRankScalar, time.Now()))
 }
 
 // ForceCalculationRefresh publishes central calculation changes to every

@@ -1,4 +1,4 @@
-// Run on 46 against isolated Semaphore only. Fixture routes never create a
+// Run against isolated Semaphore only. Fixture routes never create a
 // deployment, SSH connection or hardware command; native login remains real.
 const { chromium } = require(process.env.RCD_PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
@@ -36,13 +36,13 @@ const path = require('node:path');
       archive_size: 1024, manifest: { component: 'manager', version: 'usability-fixture', release_id: 'fixture-1',
         target: 'linux/amd64', binary_sha256: sha, release_notes: '隔离交互测试，不执行发布',
         compatibility: { adapter_min_version: '1.1.0', state_formats: { manager_db: { min: 16, max: 16 } } } } };
-    const devices = ['46', '30', '58'].map((n) => ({ id: `d${n}`, name: `RCD ${n}`,
+    const devices = ['46', '30', '58'].map((n) => ({ id: `d${n}`, name: `RCD ${n}`, host_alias: `rcd${n}`,
       address: `192.168.10.${n}`, revision: 2, state: n === '58' ? 'stale' : 'checked',
-      template_id: 21, release_template_id: 22, control_template_id: 23, last_success_at: now,
+      template_id: 21, release_template_id: 22, inventory_id: 5, control_template_id: 23, last_success_at: now,
       components: ['lower', 'manager', 'agent'].map((component) => ({ component, state: 'running',
         running_sha256: sha, disk_sha256: sha, running_build: { version: 'old-fixture' },
         disk_build: { version: 'old-fixture' } })) }));
-    let pendingInspections = 0; let operation; let loseReply = true;
+    let pendingInspections = 0; let operation; const lookupKeys = [];
     let listFail = false; let detailFail = false; let detailReads = 0;
     let inspectionCalls = 0;
     await page.route(`**${api}/**`, async (route) => {
@@ -60,11 +60,11 @@ const path = require('node:path');
       if (method === 'POST' && pathname === `${api}/operations`) {
         const body = request.postDataJSON();
         assert.deepEqual(body.targets.map((d) => d.device_id), ['d30', 'd58', 'd46']);
-        operation = { id: 'original-op', request: body, package: pkg.manifest, state: 'running',
+        operation = { id: 'c'.repeat(64), user_id: Number(request.headers()['x-rcd-operator-id']),
+          request: body, package: pkg.manifest, state: 'running',
           revision: 1, actor: 'rcd-test', created_at: now, task_id: 901,
           targets: body.targets.map((t) => ({ device_id: t.device_id, name: t.device_id, state: 'running', stages: [] })) };
-        if (loseReply) { loseReply = false; return route.fulfill({ status: 503, json: { error: '隔离回复丢失' } }); }
-        return route.fulfill({ json: operation });
+        return route.fulfill({ status: 503, json: { error: '隔离回复丢失' } });
       }
       assert.equal(method, 'GET', `unexpected write: ${method} ${pathname}`);
       let value;
@@ -81,7 +81,12 @@ const path = require('node:path');
       } else if (pathname === `${api}/operations`) {
         if (listFail) return route.fulfill({ status: 503, json: { error: '隔离列表读取失败' } });
         value = { items: operation ? [operation] : [], total: operation ? 1 : 0, total_pages: operation ? 1 : 0 };
-      } else if (pathname.endsWith('/operations/original-op')) {
+      } else if (pathname === `${api}/operations/lookup`) {
+        assert.equal(request.headers()['x-rcd-operator-id'], String(operation.user_id));
+        lookupKeys.push(new URL(request.url()).searchParams.get('request_id'));
+        if (lookupKeys.length < 3) return route.fulfill({ status: 404, json: { error: '未登记' } });
+        value = operation;
+      } else if (pathname === `${api}/operations/${operation?.id}`) {
         detailReads += 1;
         if (detailFail) return route.fulfill({ status: 503, json: { error: '隔离详情读取失败' } });
         value = operation;
@@ -122,11 +127,24 @@ const path = require('node:path');
     await dialog.getByRole('button', { name: '确认原请求结果', exact: true }).waitFor();
     assert.equal(await dialog.getByRole('button', { name: '上一步', exact: true }).isDisabled(), true);
     await dialog.getByRole('button', { name: '确认原请求结果', exact: true }).click();
-    await page.waitForURL(/\/operations\?operation=original-op/);
+    await dialog.getByText(/尚未查到当前账号的原请求/).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '上一步', exact: true }).isDisabled(), true);
+    assert.equal(await dialog.getByRole('button', { name: '退出查询', exact: true }).isEnabled(), true);
+    const slot = `rcd:operation:v1:${project}:${operation.user_id}`;
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), slot),
+      writes.find((w) => w.pathname.endsWith('/operations')).key);
+    await page.reload();
+    const recovery = page.getByRole('region', { name: '待确认请求' });
+    const dismiss = recovery.getByRole('button', { name: '解除本地待查', exact: true });
+    await dismiss.waitFor();
+    assert.equal(await dismiss.isDisabled(), true);
+    await recovery.getByRole('button', { name: '确认原请求结果', exact: true }).click();
+    await recovery.getByRole('button', { name: '查看原操作任务', exact: true }).click();
+    await page.waitForURL(/\/operations\?operation=c{64}/);
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), slot), null);
     const submissions = writes.filter((w) => w.pathname.endsWith('/operations'));
-    assert.equal(submissions.length, 2); assert.equal(submissions[0].key, submissions[1].key);
-    assert.deepEqual(submissions[0].body, submissions[1].body);
-    checks.push('upload explicit next step; stale device inspection; executor order; pause checkbox; identical uncertain request');
+    assert.equal(submissions.length, 1); assert.deepEqual(lookupKeys, Array(3).fill(submissions[0].key));
+    checks.push('upload, inspection, order, confirmation, 404 then reload recovers by GET only');
 
     operation.state = 'succeeded'; operation.targets.forEach((t) => { t.state = 'succeeded'; });
     listFail = true;
@@ -153,6 +171,42 @@ const path = require('node:path');
     await section.getByText(/共 1 条安装记录/).waitFor();
     await page.screenshot({ path: path.join(output, 'history-current-image.png') });
     checks.push('installation record count is honest; current actual image is not offered as a restoration');
+    devices[0].pending_task_id = 900;
+    for (const [endpoint, label] of [['devices', '搜索设备名称或 IP'], ['operations', '搜索主机、IP、版本或编号']]) {
+      await page.goto(`${url}/${endpoint}`);
+      const field = page.getByLabel(label, { exact: true });
+      await field.fill('old'); await field.press('Enter');
+      await page.locator('.query-status').getByText(/当前列表 · “old”/).waitFor();
+      const listRead = () => page.waitForRequest((request) => {
+        const u = new URL(request.url());
+        return u.pathname === `${api}/${endpoint}` && request.method() === 'GET';
+      }, { timeout: 12000 });
+      await field.fill('draft');
+      const poll = await listRead();
+      assert.equal(new URL(poll.url()).searchParams.get('q'), 'old');
+      await page.locator('.query-status').getByText(/搜索词尚未提交/).waitFor();
+      assert.equal(await field.inputValue(), 'draft');
+      assert.equal(await field.evaluate((e) => document.activeElement === e), true);
+      const manual = listRead();
+      await page.getByRole('button', { name: '刷新列表', exact: true }).click();
+      assert.equal(new URL((await manual).url()).searchParams.get('q'), 'old');
+      assert.equal(await field.inputValue(), 'draft');
+      await page.setViewportSize({ width: 390, height: 844 });
+      // Vuetify animates the desktop drawer out after crossing its mobile breakpoint.
+      await page.waitForFunction(() => {
+        const drawer = document.querySelector('.v-navigation-drawer--active');
+        return !drawer && document.documentElement.scrollWidth <= innerWidth + 1;
+      }, null, { timeout: 3000 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+      await page.screenshot({ path: path.join(output, `draft-${endpoint}-390.png`) });
+      const cleared = listRead();
+      await page.getByRole('button', { name: '清除筛选', exact: true }).click();
+      assert.equal(new URL((await cleared).url()).searchParams.get('q') || '', '');
+      assert.equal(await field.inputValue(), '');
+      await page.setViewportSize({ width: 1366, height: 768 });
+    }
+    assert.equal(writes.filter((w) => w.pathname.endsWith('/operations')).length, 1);
+    checks.push('device and operation polling, manual refresh, draft focus, clearing, narrow layouts');
     assert.deepEqual(errors, []);
     fs.writeFileSync(path.join(output, 'result.json'), JSON.stringify({ passed: true, checks,
       fixture_requests: writes, page_errors: errors, hardware_commands: 0, native_release_tasks: 0 }, null, 2));

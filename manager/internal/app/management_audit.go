@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,18 +19,25 @@ type managementAuditWriter func(context.Context, domain.AuditEntry) (domain.Audi
 type managementAuditWork struct {
 	entry   domain.AuditEntry // metadata only; Details lives in immutable JSON
 	details []byte
-	invalid bool
 	failure string
 	done    chan struct{} // non-nil while precisely one attempt owns this record
+}
+
+func (w managementAuditWork) size() int {
+	// Reserve space for a future error before the initial write starts.
+	return len(w.entry.Kind) + len(w.entry.Actor) + len(w.entry.Target) + cap(w.details) + persistenceErrorBytes
 }
 
 // managementAudit owns immutable pending management records and their failures.
 // These are audit saves, never operation/command retries. No I/O under mu.
 // Existing SQLite deduplication/retention rules remain authoritative.
 type managementAudit struct {
-	mu       sync.Mutex
-	sequence uint64
-	entries  map[uint64]managementAuditWork
+	mu        sync.Mutex
+	sequence  uint64
+	entries   map[uint64]managementAuditWork
+	backlog   persistenceBacklog
+	invalid   string
+	retryDone chan struct{}
 }
 
 func (s *managementAudit) save(ctx context.Context, entry domain.AuditEntry, write managementAuditWriter) (domain.AuditEntry, error) {
@@ -37,16 +46,26 @@ func (s *managementAudit) save(ctx context.Context, entry domain.AuditEntry, wri
 	}
 	details, err := json.Marshal(entry.Details)
 	entry.Details = nil
-	work := managementAuditWork{entry: entry, details: details}
 	if err != nil {
 		err = fmt.Errorf("encode audit details: %w", err)
-		// Do not retain an unsafe caller-owned map, silently omit its details or
-		// pretend this record was saved. Invalid records stay visible as failed.
-		work.invalid, work.failure = true, err.Error()
-	} else {
-		work.done = make(chan struct{})
+		// Keep one bounded diagnostic. An invalid snapshot can never be retried
+		// and must not permanently consume a slot needed by a valid operation.
+		s.mu.Lock()
+		s.invalid = persistenceFailure(err)
+		s.backlog.dropped++
+		s.mu.Unlock()
+		return entry, err
 	}
+	work := managementAuditWork{entry: entry, details: details}
 	s.mu.Lock()
+	if !s.backlog.admit(len(s.entries), work.size()) {
+		s.mu.Unlock()
+		return entry, errors.New("management audit backlog limit exceeded; record dropped")
+	}
+	work.entry.Kind = strings.Clone(entry.Kind)
+	work.entry.Actor = strings.Clone(entry.Actor)
+	work.entry.Target = strings.Clone(entry.Target)
+	work.done = make(chan struct{})
 	if s.entries == nil {
 		s.entries = make(map[uint64]managementAuditWork)
 	}
@@ -54,9 +73,6 @@ func (s *managementAudit) save(ctx context.Context, entry domain.AuditEntry, wri
 	id := s.sequence
 	s.entries[id] = work
 	s.mu.Unlock()
-	if err != nil {
-		return entry, err
-	}
 	return s.persist(ctx, id, work, write)
 }
 
@@ -73,67 +89,113 @@ func decodeManagementAudit(work managementAuditWork) (domain.AuditEntry, error) 
 
 func (s *managementAudit) persist(ctx context.Context, id uint64, work managementAuditWork, write managementAuditWriter) (domain.AuditEntry, error) {
 	defer close(work.done)
+	retrying := work.failure != ""
 	entry, err := decodeManagementAudit(work)
 	if err == nil {
 		err = ctx.Err()
 	}
+	var saved domain.AuditEntry
 	if err == nil {
-		_, err = write(ctx, entry)
+		saved, err = write(ctx, entry)
+	}
+	if err != nil {
+		work.failure, work.done = persistenceFailure(err), nil
 	}
 	s.mu.Lock()
 	if err != nil {
-		work.failure, work.done = err.Error(), nil
+		if retrying {
+			// Move failed retries to the tail. Each pending record then gets
+			// another turn even under continuous admission or partial failure.
+			delete(s.entries, id)
+			s.sequence++
+			id = s.sequence
+		}
 		s.entries[id] = work
 	} else {
+		s.backlog.bytes -= work.size()
 		delete(s.entries, id)
 	}
 	s.mu.Unlock()
+	if retrying {
+		return work.entry, err
+	}
 	// Return a separate decoded snapshot: a writer cannot mutate later retries
 	// or the event sent to Web by changing the map it received.
 	returnEntry, decodeErr := decodeManagementAudit(work)
 	if err == nil {
+		returnEntry.ID = saved.ID
 		err = decodeErr
 	}
 	return returnEntry, err
 }
 
-func (s *managementAudit) state() (dirty int, health string) {
+type managementAuditStatus struct {
+	persistenceBacklog
+	pending int
+	failure string
+	invalid string
+}
+
+func (s *managementAudit) status() managementAuditStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	result := managementAuditStatus{persistenceBacklog: s.backlog, pending: len(s.entries), invalid: s.invalid}
 	var first uint64
 	for id, work := range s.entries {
 		if work.failure == "" {
 			continue
 		}
-		dirty++
 		if first == 0 || id < first {
-			first, health = id, work.failure
+			first, result.failure = id, work.failure
 		}
 	}
-	return dirty, health
+	return result
+}
+
+// Include the permanent encoding diagnostic in the local failure summary.
+// System metrics count only actual pending writes as retryable work.
+func (s *managementAudit) state() (dirty int, health string) {
+	status := s.status()
+	if status.invalid != "" {
+		return status.pending + 1, strings.TrimSpace(status.failure + " " + status.invalid)
+	}
+	return status.pending, status.failure
 }
 
 func (s *managementAudit) retry(ctx context.Context, write managementAuditWriter) bool {
+	return s.retryBatch(ctx, write, persistenceBatchSize)
+}
+
+func (s *managementAudit) retryBatch(ctx context.Context, write managementAuditWriter, limit int) bool {
 	s.mu.Lock()
+	if s.retryDone != nil || len(s.entries) == 0 || ctx.Err() != nil {
+		s.mu.Unlock()
+		return false
+	}
 	ids := make([]uint64, 0, len(s.entries))
 	for id, work := range s.entries {
-		if work.done == nil && !work.invalid {
+		if work.done == nil {
 			ids = append(ids, id)
 		}
 	}
+	s.retryDone = make(chan struct{})
 	s.mu.Unlock()
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	defer func() {
+		s.mu.Lock()
+		close(s.retryDone)
+		s.retryDone = nil
+		s.mu.Unlock()
+	}()
+
+	// Do not consume new arrivals or a requeued failure in the same pass.
+	slices.Sort(ids)
 	persisted := false
-	for _, id := range ids {
+	for _, id := range ids[:min(len(ids), limit)] {
 		if ctx.Err() != nil {
 			break
 		}
 		s.mu.Lock()
-		work, exists := s.entries[id]
-		if !exists || work.done != nil || work.invalid {
-			s.mu.Unlock()
-			continue
-		}
+		work := s.entries[id]
 		work.done = make(chan struct{})
 		s.entries[id] = work
 		s.mu.Unlock()
@@ -150,6 +212,9 @@ func (s *managementAudit) retry(ctx context.Context, write managementAuditWriter
 func (s *managementAudit) drain(ctx context.Context, write managementAuditWriter) bool {
 	s.mu.Lock()
 	waiting := make([]chan struct{}, 0, len(s.entries))
+	if s.retryDone != nil {
+		waiting = append(waiting, s.retryDone)
+	}
 	for _, work := range s.entries {
 		if work.done != nil {
 			waiting = append(waiting, work.done)
@@ -163,5 +228,5 @@ func (s *managementAudit) drain(ctx context.Context, write managementAuditWriter
 			return false
 		}
 	}
-	return s.retry(ctx, write)
+	return s.retryBatch(ctx, write, persistenceMaxRecords)
 }

@@ -33,7 +33,7 @@ const path = require('node:path');
     const devices = ['30', '58', '46'].map((suffix) => ({ id: `d${suffix}`, name: `RCD ${suffix}`,
       address: `192.168.10.${suffix}`, revision: 2, state: suffix === '30' ? 'check_failed' : 'checked',
       last_error: suffix === '30' ? 'SSH认证失败，请核对已保存凭据' : '',
-      last_success_at: now, last_task_id: 81, template_id: 11, release_template_id: 12, control_template_id: 13,
+      last_success_at: now, last_task_id: 81, template_id: 11, release_template_id: 12, inventory_id: 5, control_template_id: 13,
       components: ['lower', 'manager', 'agent', 'communicate'].map((component) => ({ component,
         state: component === 'communicate' ? 'not_installed' : 'running',
         running_sha256: sha, disk_sha256: sha,
@@ -180,6 +180,19 @@ const path = require('node:path');
     await wizard.getByRole('button', { name: '下一步', exact: true }).click();
     await wizard.getByText('RCD 46 · 192.168.10.46', { exact: true }).click();
     assert.equal(await wizard.getByLabel('RCD 46 · 192.168.10.46', { exact: true }).isChecked(), true);
+    await wizard.getByText('RCD 58 · 192.168.10.58', { exact: true }).click();
+    devices[1].state = 'check_failed';
+    await wizard.getByRole('button', { name: '刷新设备与兼容性', exact: true }).click();
+    await wizard.getByRole('button', { name: '移除不可用目标', exact: true }).waitFor();
+    assert.equal(await wizard.getByRole('button', { name: '下一步', exact: true }).isDisabled(), true);
+    const invalid = wizard.getByLabel('RCD 58 · 192.168.10.58', { exact: true });
+    assert.equal(await invalid.isChecked(), true);
+    assert.equal(await invalid.isEnabled(), true);
+    await wizard.getByText('RCD 58 · 192.168.10.58', { exact: true }).click();
+    assert.equal(await invalid.isChecked(), false);
+    assert.equal(await invalid.isDisabled(), true);
+    assert.equal(writes.length, 1);
+    checks.push('invalid checked machine blocks next step but can be removed without resetting the package or submitting a task');
     await wizard.getByRole('button', { name: '下一步', exact: true }).click();
     await wizard.getByText('已确认本次暂停所有相关管理端及直连客户端的控制命令', { exact: true }).click();
     assert.equal(await wizard.getByLabel('已确认本次暂停所有相关管理端及直连客户端的控制命令', { exact: true }).isChecked(), true);

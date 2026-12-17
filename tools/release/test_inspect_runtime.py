@@ -10,6 +10,83 @@ from publish_identity import public_identity
 
 
 class RuntimeInventoryTests(unittest.TestCase):
+    def test_default_inventory_discovers_agent_and_reports_the_owned_running_image(self):
+        services = [{'component': 'manager', 'scope': 'user', 'unit': 'rcd-manager.service', 'instance': 'manager', 'run_as': 'operator'},
+                    {'component': 'lower-stack', 'scope': 'user', 'unit': 'rcd-agent.service', 'instance': 'lower', 'run_as': 'operator'}]
+        service = types.SimpleNamespace(returncode=0, stdout='LoadState=loaded\nActiveState=active\nMainPID=100\n')
+        paths = {'/proc/100/exe': '/opt/rcd/bin/RcdCommunicateAgent', '/proc/101/exe': '/opt/rcd/bin/rcd_communicate (deleted)'}
+        hashes = {'/proc/101/exe': 'a' * 64, '/opt/rcd/bin/rcd_communicate': 'b' * 64}
+        builds = {('rcd_communicate', 'a' * 64): {'version': 'running-old'},
+                  ('rcd_communicate', 'b' * 64): {'version': 'disk-new'}}
+        task = mock.Mock()
+        task.read_text.return_value = '101'
+        real_inspect = inspect
+        def component_probe(component, *args, **kwargs):
+            return real_inspect(component, *args, **kwargs) if component == 'communicate' else {'component': component}
+        with mock.patch('inspect_runtime.inspect', side_effect=component_probe), \
+                mock.patch('inspect_runtime.subprocess.run', return_value=service) as systemctl, \
+                mock.patch('pwd.getpwnam', return_value=types.SimpleNamespace(pw_uid=1000)), \
+                mock.patch('inspect_runtime.os.geteuid', return_value=1000), \
+                mock.patch('inspect_runtime.Path.glob', return_value=[task]), \
+                mock.patch('inspect_runtime.os.readlink', side_effect=lambda path: paths[str(path)]), \
+                mock.patch('inspect_runtime.os.stat', return_value=types.SimpleNamespace(st_dev=1, st_ino=1, st_size=1, st_mtime_ns=1)), \
+                mock.patch('inspect_runtime.digest', side_effect=lambda path: hashes[str(path)]), \
+                mock.patch('inspect_runtime.verified_images', return_value=builds), \
+                mock.patch('release_probe.communication_migration', side_effect=PermissionError('private root-only receipt')), \
+                mock.patch.dict('sys.modules', {'host_metrics': types.SimpleNamespace(collect_host_status=lambda: {'available': True})}):
+            result = inspect_host(services, [])
+        communication = next(p for p in result['probes'] if p['component'] == 'communicate')
+        self.assertEqual(communication['unit'], 'rcd-communicate-agent.service')
+        observed = communication['processes'][0]
+        self.assertTrue(observed['running'])
+        self.assertEqual(observed['pid'], 101)
+        self.assertEqual(observed['running_build']['version'], 'running-old')
+        self.assertEqual(observed['entry_build']['version'], 'disk-new')
+        self.assertTrue(observed['restart_required_for_entry'])
+        self.assertTrue(all('rcd-communicate.service' not in c.args[0] for c in systemctl.call_args_list))
+        self.assertEqual(len(services), 2)
+
+    def test_dedicated_unit_with_wrong_parent_cannot_supply_communication_identity(self):
+        service = types.SimpleNamespace(returncode=0, stdout='LoadState=loaded\nActiveState=active\nMainPID=100\n')
+        with mock.patch('inspect_runtime.subprocess.run', return_value=service), \
+                mock.patch('inspect_runtime.os.readlink', return_value='/opt/rcd/bin/RcdAgent'):
+            with self.assertRaisesRegex(RuntimeError, 'unexpected communication Agent'):
+                inspect('communicate', 'rcd-communicate.service', 'system', 'test', images={})
+
+    def test_legacy_communication_binding_stays_usable_when_dedicated_unit_is_absent(self):
+        missing = types.SimpleNamespace(returncode=1, stdout='LoadState=not-found\nActiveState=inactive\nMainPID=0\n')
+        stopped = types.SimpleNamespace(returncode=0, stdout='LoadState=loaded\nActiveState=inactive\nMainPID=0\n')
+        with mock.patch('inspect_runtime.subprocess.run', side_effect=[missing, stopped, stopped]), \
+                mock.patch('inspect_runtime.image_inventory', return_value={'component': 'communicate', 'running': False}):
+            result = inspect('communicate', 'rcd-communicate.service', 'system', 'test', images={})
+        self.assertEqual(result['unit'], 'rcd-communicate.service')
+        self.assertFalse(result['processes'][0]['running'])
+
+    def test_communication_agent_inspection_uses_owned_child_not_agent_image(self):
+        service = types.SimpleNamespace(returncode=0, stdout='LoadState=loaded\nActiveState=active\nMainPID=100\n')
+        images = {'/proc/100/exe': '/opt/rcd/bin/RcdCommunicateAgent',
+                  '/proc/101/exe': '/opt/rcd/bin/rcd_communicate', '/proc/102/exe': '/opt/rcd/bin/other'}
+        task = mock.Mock(); task.read_text.return_value = '101 102'
+        with mock.patch('inspect_runtime.subprocess.run', return_value=service), \
+                mock.patch('inspect_runtime.Path.glob', return_value=[task]), \
+                mock.patch('inspect_runtime.os.readlink', side_effect=lambda p: images[str(p)]), \
+                mock.patch('inspect_runtime.image_inventory', side_effect=lambda entry, image, name, known:
+                    {'component': name, 'running': image is not None, 'image': str(image)}):
+            result = inspect('communicate', 'rcd-communicate-agent.service', 'system', 'test', images={}, agent_managed=True)
+        self.assertEqual(len(result['processes']), 1)
+        self.assertEqual(result['processes'][0]['image'], '/proc/101/exe')
+        self.assertEqual(result['processes'][0]['component'], 'rcd_communicate')
+        with self.assertRaises(ValueError):
+            inspect('lower-stack', 'rcd-lower.service', 'system', 'test', images={}, agent_managed=True)
+
+    def test_stopped_communication_agent_means_child_state_unknown(self):
+        service = types.SimpleNamespace(returncode=0, stdout='LoadState=loaded\nActiveState=inactive\nMainPID=0\n')
+        with mock.patch('inspect_runtime.subprocess.run', return_value=service), \
+                mock.patch('inspect_runtime.Path.glob', return_value=[]), \
+                mock.patch('inspect_runtime.image_inventory', return_value={'component': 'communicate', 'running': False}):
+            result = inspect('communicate', 'rcd-communicate-agent.service', 'system', 'test', images={}, agent_managed=True)
+        self.assertIsNone(result['processes'][0]['running'])
+
     def test_host_batch_adds_communicate_and_uses_one_identity_scan(self):
         services = [{'component':'manager','scope':'user','unit':'rcd-manager.service','instance':'manager','run_as':'operator'},
                     {'component':'lower-stack','scope':'user','unit':'rcd-agent.service','instance':'lower','run_as':'operator'}]
@@ -46,7 +123,7 @@ class RuntimeInventoryTests(unittest.TestCase):
             result=inspect('communicate','rcd-communicate.service','system','test',images={})
         self.assertIs(result['processes'][0]['installed'],False)
         changed=types.SimpleNamespace(returncode=0,stdout='LoadState=loaded\nActiveState=active\nMainPID=100\n')
-        with mock.patch('inspect_runtime.subprocess.run',side_effect=[show,changed]), \
+        with mock.patch('inspect_runtime.subprocess.run',side_effect=[show,show,changed]), \
                 mock.patch('inspect_runtime.image_inventory',return_value={'component':'communicate','running':False}), \
                 mock.patch('inspect_runtime.Path.lstat',side_effect=FileNotFoundError):
             result=inspect('communicate','rcd-communicate.service','system','test',images={})

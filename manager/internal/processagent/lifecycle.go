@@ -20,6 +20,8 @@ import (
 type lifecycleState struct {
 	domain.ProcessLifecycleView
 	FenceID string `json:"fence_id"`
+	Owner   string `json:"owner_instance_id,omitempty"`
+	Gateway string `json:"owner_gateway_id,omitempty"`
 }
 
 type lifecyclePreconditionError struct{ err error }
@@ -48,7 +50,7 @@ func (s *Supervisor) validateLifecycleLoaded() error {
 	}
 	if j := s.state.Lifecycle; j != nil {
 		item := s.findLocked(j.RequestID)
-		if s.state.SchemaVersion != 4 || item == nil || !item.Request.Lifecycle || j.ManagerInstanceID != item.Request.ManagerInstanceID || j.Actor != item.Request.Actor || j.Action != item.Request.Action || !maintenanceID(j.FenceID) {
+		if s.state.SchemaVersion != 4 || item == nil || !item.Request.Lifecycle || item.Request.GatewayInstanceID != s.cfg.GatewayInstanceID || (j.Owner != "" && j.Owner != s.cfg.InstanceID) || (j.Gateway != "" && j.Gateway != s.cfg.GatewayInstanceID) || j.ManagerInstanceID != item.Request.ManagerInstanceID || j.Actor != item.Request.Actor || j.Action != item.Request.Action || !maintenanceID(j.FenceID) {
 			return errors.New("invalid durable lifecycle operation")
 		}
 		if s.lifecycleActiveLocked() {
@@ -62,6 +64,44 @@ func (s *Supervisor) lifecycleMarker() string {
 	return filepath.Join(s.cfg.HostReleaseDir, ".rcd-host-control", "lifecycle.json")
 }
 
+// The process journal commits first. A crash can leave only the host-wide
+// marker behind. Repair that mirror under the host lock, never replay a job.
+func (s *Supervisor) reconcileLifecycleMarker(raw []byte, resolving string) bool {
+	j := s.state.Lifecycle
+	var m lifecycleState
+	if j == nil || s.storageErr != nil || json.Unmarshal(raw, &m) != nil || m.RequestID != j.RequestID ||
+		m.FenceID != j.FenceID || m.Actor != j.Actor || m.Action != j.Action || m.ManagerInstanceID != j.ManagerInstanceID ||
+		m.Owner != j.Owner || m.Gateway != j.Gateway || (m.State != "accepted" && m.State != "running" && m.State != "unknown") {
+		return false
+	}
+	item := s.findLocked(j.RequestID)
+	if item == nil || !item.Request.Lifecycle || item.Request.InstanceID != s.cfg.InstanceID ||
+		item.Request.GatewayInstanceID != s.cfg.GatewayInstanceID || item.Operation.State != j.State {
+		return false
+	}
+	if resolving != "" {
+		return resolving == j.RequestID && j.State == "unknown"
+	}
+	if s.lifecycleActiveLocked() || !item.Operation.Terminal() {
+		return false
+	}
+	if (j.State == "succeeded" && j.Phase != "completed" && j.Phase != "manual_stopped") ||
+		(j.State == "failed" && j.Phase != "configuration_rejected") {
+		return false
+	}
+	data, err := json.Marshal(j)
+	return err == nil && atomicState(s.lifecycleMarker(), data) == nil
+}
+
+func (s *Supervisor) repairLifecycleMirrorLocked() {
+	if !s.lifecycleSupported() || s.state.Lifecycle == nil || s.lifecycleActiveLocked() || s.storageErr != nil {
+		return
+	}
+	if guard, err := s.acquireLifecycleHost(""); err == nil {
+		guard.Close()
+	}
+}
+
 // Both publishers and routine controls inspect each other's durable intent
 // under the same flock. Releasing an OS lock on crash is not a completed job.
 func (s *Supervisor) acquireLifecycleHost(ownRequest string) (*os.File, error) {
@@ -69,13 +109,13 @@ func (s *Supervisor) acquireLifecycleHost(ownRequest string) (*os.File, error) {
 	if err != nil {
 		return nil, maintenanceError("busy", "目标机器正在发布或运维，或共享锁不可访问")
 	}
-	paths := []string{filepath.Join(s.cfg.HostReleaseDir, ".rcd-host-release-active.json"), s.lifecycleMarker()}
+	paths := []string{filepath.Join(s.cfg.HostReleaseDir, ".rcd-host-release-active.json")}
 	legacy, e := filepath.Glob(filepath.Join(s.cfg.HostReleaseDir, ".*.release-active.json"))
 	if e != nil {
 		f.Close()
 		return nil, e
 	}
-	paths = append(paths, legacy...)
+	paths = append(append(paths, legacy...), s.lifecycleMarker())
 	for _, path := range paths {
 		info, statErr := os.Lstat(path)
 		if errors.Is(statErr, os.ErrNotExist) {
@@ -95,8 +135,8 @@ func (s *Supervisor) acquireLifecycleHost(ownRequest string) (*os.File, error) {
 		if path == s.lifecycleMarker() {
 			terminal = terminal || v.State == "failed"
 		}
-		if path == s.lifecycleMarker() && ownRequest != "" && v.RequestID == ownRequest {
-			terminal = true
+		if valid && path == s.lifecycleMarker() && !terminal {
+			terminal = s.reconcileLifecycleMarker(raw, ownRequest)
 		}
 		if filepath.Base(path) == ".rcd-host-release-active.json" {
 			terminal = terminal || v.State == "recovered" || v.State == "failed_before_install"
@@ -140,6 +180,9 @@ func (s *Supervisor) SubmitLifecycle(req domain.ProcessActionRequest) (domain.Pr
 		if item.Request != req {
 			return domain.ProcessOperation{}, maintenanceError("conflict", "操作编号已用于另一请求")
 		}
+		if s.state.Lifecycle != nil && s.state.Lifecycle.RequestID == req.RequestID {
+			s.repairLifecycleMirrorLocked()
+		}
 		return cloneOperation(item.Operation), nil
 	}
 	if s.closing || s.storageErr != nil {
@@ -162,7 +205,7 @@ func (s *Supervisor) SubmitLifecycle(req domain.ProcessActionRequest) (domain.Pr
 		return domain.ProcessOperation{}, maintenanceError("unsupported", "尚未安装宿主机共享运维状态目录")
 	}
 	sum := sha256.Sum256([]byte(req.ManagerInstanceID + "\x00" + req.RequestID))
-	j := &lifecycleState{ProcessLifecycleView: domain.ProcessLifecycleView{RequestID: req.RequestID, ManagerInstanceID: req.ManagerInstanceID, Actor: req.Actor, Action: req.Action, State: "accepted", Phase: "accepted"}, FenceID: "routine." + hex.EncodeToString(sum[:])}
+	j := &lifecycleState{Owner: s.cfg.InstanceID, Gateway: s.cfg.GatewayInstanceID, ProcessLifecycleView: domain.ProcessLifecycleView{RequestID: req.RequestID, ManagerInstanceID: req.ManagerInstanceID, Actor: req.Actor, Action: req.Action, State: "accepted", Phase: "accepted"}, FenceID: "routine." + hex.EncodeToString(sum[:])}
 	if s.state.DeferredFence != nil {
 		j.FenceID = s.state.DeferredFence.DeploymentID
 	}
@@ -429,6 +472,9 @@ func (s *Supervisor) Resolve(req domain.ProcessActionRequest) (domain.ProcessOpe
 	}
 	s.mu.Lock()
 	item := s.findLocked(req.RequestID)
+	if item != nil && item.Request == req && s.state.Lifecycle != nil && s.state.Lifecycle.RequestID == req.RequestID && item.Operation.Terminal() {
+		s.repairLifecycleMirrorLocked()
+	}
 	if item == nil || s.state.Lifecycle == nil || s.state.Lifecycle.RequestID != req.RequestID || item.Operation.State != "unknown" {
 		s.mu.Unlock()
 		return s.resolveRecorded(req)

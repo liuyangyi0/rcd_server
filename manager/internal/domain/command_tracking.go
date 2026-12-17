@@ -80,6 +80,7 @@ func CommandRequestHash(port, payload string) string {
 }
 
 type CommandTrackingHealth struct {
+	CommandIntervalMS uint64 `json:"command_interval_ms,omitempty"`
 	GatewayInstanceID string `json:"gateway_instance_id"`
 	BootID            string `json:"boot_id"`
 	Revision          string `json:"revision"`
@@ -95,13 +96,15 @@ type CommandEventBatch struct {
 	Health         CommandTrackingHealth `json:"health"`
 }
 type CommandTrace struct {
-	Protocol          string          `json:"protocol"`
-	GatewayInstanceID string          `json:"gateway_instance_id"`
-	BootID            string          `json:"boot_id"`
-	PhysicalPort      string          `json:"physical_port"`
-	RequestHash       string          `json:"request_hash"`
-	Snapshot          *TrackedCommand `json:"snapshot,omitempty"`
-	HistoryGap        bool            `json:"history_gap"`
+	PersistencePending bool            `json:"persistence_pending,omitempty"`
+	PersistenceError   string          `json:"persistence_error,omitempty"`
+	Protocol           string          `json:"protocol"`
+	GatewayInstanceID  string          `json:"gateway_instance_id"`
+	BootID             string          `json:"boot_id"`
+	PhysicalPort       string          `json:"physical_port"`
+	RequestHash        string          `json:"request_hash"`
+	Snapshot           *TrackedCommand `json:"snapshot,omitempty"`
+	HistoryGap         bool            `json:"history_gap"`
 }
 type CommandDetail struct {
 	Command PendingCommand `json:"command"`
@@ -110,10 +113,11 @@ type CommandDetail struct {
 
 // Nil counts mean unknown, never zero inferred from missing evidence.
 type CommandTrackingSummary struct {
-	Protocol        string  `json:"protocol"`
-	Phase           string  `json:"phase"`
-	AttemptCount    *uint32 `json:"attempt_count,omitempty"`
-	SentCount       *uint32 `json:"sent_count,omitempty"`
-	AuditIncomplete bool    `json:"audit_incomplete"`
-	HistoryGap      bool    `json:"history_gap"`
+	PersistencePending bool    `json:"persistence_pending,omitempty"`
+	Protocol           string  `json:"protocol"`
+	Phase              string  `json:"phase"`
+	AttemptCount       *uint32 `json:"attempt_count,omitempty"`
+	SentCount          *uint32 `json:"sent_count,omitempty"`
+	AuditIncomplete    bool    `json:"audit_incomplete"`
+	HistoryGap         bool    `json:"history_gap"`
 }

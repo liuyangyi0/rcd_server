@@ -49,7 +49,7 @@
           ansible.builtin.command:
             argv: >-
               {{ ['/usr/bin/python3', rcd_inspection_scratch.path ~ '/release_probe.py',
-                  '--profiles', rcd_release_profiles | default({}) | to_json, '--host', ansible_host,
+                  '--profiles', rcd_release_profiles | default({}) | to_json, '--host', ansible_host, '--host-alias', inventory_hostname,
                   '--operation', rcd_platform_inspection.release_operation | default(none) | to_json,
                   '--applications', rcd_platform_inspection.applications | default([]) | to_json,
                   '--project-id', rcd_platform_inspection.project_id | string] }}

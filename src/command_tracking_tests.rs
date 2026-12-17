@@ -87,6 +87,30 @@ fn rejected_full_cache_does_not_burn_command_identity() {
 }
 
 #[test]
+fn saturated_hint_never_rejects_proven_new_ids_or_replays_retired_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.sqlite");
+    let t = Tracker::open(path.clone());
+    t.0.state.lock().unwrap().seen.fill(0xff);
+    for i in 1..=16 {
+        let id = format!("command-{i}");
+        assert!(t.begin("m", &id, "p", i, "1108").unwrap().1);
+        t.update("p", Some(i), |v| v.phase = "Failed".into());
+        assert!(!t.begin("m", &id, "p", i, "1108").unwrap().1);
+    }
+    assert!(t.flush(Duration::from_secs(3)));
+    let db = Connection::open(&path).unwrap();
+    prune_journal(&db, "2099-01-01T00:00:00Z", 0).unwrap();
+    t.0.state.lock().unwrap().entries.clear();
+    assert!(t
+        .begin("m", "command-1", "p", 17, "1108")
+        .unwrap_err()
+        .contains("never replayed"));
+    assert!(t.begin("other", "command-1", "p", 18, "1108").unwrap().1);
+    assert!(t.begin("m", "command-17", "p", 19, "1108").unwrap().1);
+}
+
+#[test]
 fn degraded_cache_eviction_marks_gap_and_never_replays_evicted_identity() {
     let dir = tempfile::tempdir().unwrap();
     let tracker = Tracker::open(dir.path().join("missing/journal.sqlite"));
@@ -106,6 +130,16 @@ fn degraded_cache_eviction_marks_gap_and_never_replays_evicted_identity() {
     assert_eq!(tracker.0.state.lock().unwrap().entries.len(), CACHE_LIMIT);
     let error = tracker.begin("a", "oldest", "COM1", 3, "1108").unwrap_err();
     assert!(error.contains("never replayed"), "{error}");
+    std::fs::create_dir(dir.path().join("missing")).unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    while !tracker.0.state.lock().unwrap().lost.is_empty() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(tracker
+        .begin("a", "oldest", "COM1", 4, "1108")
+        .unwrap_err()
+        .contains("never replayed"));
 }
 
 #[test]

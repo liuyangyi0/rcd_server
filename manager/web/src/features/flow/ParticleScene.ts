@@ -1,5 +1,5 @@
 import { portRows, sourceCanFlow, type Activity, type FlowPort, type FlowSession, type FlowSource } from './model';
-import { along, burstSize, easeOut, fract, hash, INK, partial, RECENT_MS, SCENE_HEIGHT, SCENE_WIDTH, SceneBase, sheet, SHIFT_S, track, withAlpha, type Point, type SceneCalculation, type SceneFrame, type Shift, type Tone, type Track, type View } from './sceneKit';
+import { along, burstSize, easeOut, hash, INK, partial, RECENT_MS, SCENE_HEIGHT, SCENE_WIDTH, SceneBase, sheet, SHIFT_S, track, withAlpha, type Point, type SceneCalculation, type SceneFrame, type Shift, type Tone, type Track, type View } from './sceneKit';
 export { burstSize } from './sceneKit';
 
 // Scene units. Cards and stage labels in FlowPage.css are placed with the same percentages:
@@ -67,7 +67,7 @@ function layout(state: SceneState, view: View) {
 // or a new calculation evaluation; their number follows that count. The snapshot has no
 // per-port counters, so a source's packets are shared over its ports with a normal station.
 // Alarm and link effects follow real changes between snapshots. The opening sequence,
-// frame scan line and matrix guides are decoration. A stale monitor greys out and
+// frame outline and matrix guides are decoration. A stale monitor greys out and
 // clears every packet and effect.
 export class FlowScene extends SceneBase {
   private evaluated?: string; private calcAt=-1e9;
@@ -195,11 +195,6 @@ export class FlowScene extends SceneBase {
     ctx.strokeStyle=accent;ctx.globalAlpha=.9*drawn;ctx.lineWidth=1.5*u;ctx.beginPath();
     ctx.moveTo(x0,y0+cut+16*u);ctx.lineTo(x0,y0+cut);ctx.lineTo(x0+cut,y0);ctx.lineTo(x0+cut+16*u,y0);
     ctx.moveTo(x1,y1-cut-16*u);ctx.lineTo(x1,y1-cut);ctx.lineTo(x1-cut,y1);ctx.lineTo(x1-cut-16*u,y1);ctx.stroke();
-    // Decorative scan line sweeping the frame.
-    const scan=y0+fract(this.clock*.06)*(y1-y0),beam=ctx.createLinearGradient(0,scan-70*u,0,scan);
-    beam.addColorStop(0,withAlpha(accent,0));beam.addColorStop(1,withAlpha(accent,.03));
-    const edge=ctx.createLinearGradient(x0,0,x1,0);edge.addColorStop(0,withAlpha(accent,0));edge.addColorStop(.5,withAlpha(accent,.16));edge.addColorStop(1,withAlpha(accent,0));
-    ctx.globalAlpha=drawn;ctx.fillStyle=beam;ctx.fillRect(x0,scan-70*u,x1-x0,70*u);ctx.fillStyle=edge;ctx.fillRect(x0,scan-.5*u,x1-x0,u);
   }
 
   private links(ctx: CanvasRenderingContext2D, live: boolean) {

@@ -11,6 +11,31 @@ fn recheck(frame: &mut [u8]) {
 }
 
 #[test]
+fn zero_payload_frames_are_rejected_and_do_not_hide_the_next_frame() {
+    assert!(frame::encode(&[], LIMITS).is_err());
+    assert!(Limits {
+        frame: 10,
+        payload: 1
+    }
+    .validate()
+    .is_err());
+    let mut empty = vec![10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    recheck(&mut empty);
+    assert!(frame::decode(&empty, LIMITS).is_err());
+    let valid = frame::encode(&[1], LIMITS).unwrap();
+    assert_eq!(valid.len(), 11);
+    for offset in [2, 4] {
+        let mut bad = valid.clone();
+        bad[offset..offset + 2].fill(0);
+        recheck(&mut bad);
+        assert!(frame::decode(&bad, LIMITS).is_err());
+    }
+    let mut decoder = FrameDecoder::new(LIMITS).unwrap();
+    let out = decoder.feed(&[empty, valid].concat()).unwrap();
+    assert_eq!(out.payloads, vec![vec![1]]);
+}
+
+#[test]
 fn crc_standard_vector_and_existing_zlib_envelope() {
     assert_eq!(crc32fast::hash(b"123456789"), 0xcbf43926);
     // Independently specified zlib stream for "hello" (not output of encode).
@@ -126,4 +151,97 @@ fn expired_noise_header_recovers_complete_frames_not_unverified_suffixes() {
     assert_eq!(recovered.discarded_bytes, 8);
     assert!(!decoder.has_partial_frame());
     assert_eq!(decoder.feed(&raw).unwrap().payloads.len(), 1);
+}
+
+#[test]
+fn stream_soft_recovery_keeps_delayed_prefixes_at_every_split() {
+    let wire = frame::encode(b"delayed peer snapshot", LIMITS).unwrap();
+    for split in 1..wire.len() {
+        let mut decoder = FrameDecoder::new(LIMITS).unwrap();
+        assert!(decoder.feed(&wire[..split]).unwrap().payloads.is_empty());
+        for _ in 0..5 {
+            let probe = decoder.recover_stream_partial();
+            assert!(probe.payloads.is_empty());
+            assert_eq!(probe.discarded_bytes, 0);
+            assert!(decoder.has_partial_frame());
+        }
+        let result = decoder.feed(&wire[split..]).unwrap();
+        assert_eq!(result.payloads, vec![b"delayed peer snapshot".to_vec()]);
+        assert_eq!(result.traces[0].wire, wire);
+        assert_eq!(result.rejected_frames, 0);
+        assert_eq!(result.discarded_bytes, 0);
+    }
+}
+
+#[test]
+fn stream_soft_recovery_requires_verified_successor_and_preserves_its_partial_tail() {
+    let wire = frame::encode(b"verified successor", LIMITS).unwrap();
+    let noise_header = [0x00, 0x10, 0x69, 0x00, 0xf6, 0x0f];
+    let mut decoder = FrameDecoder::new(LIMITS).unwrap();
+    let input = [noise_header.as_slice(), &wire, &wire[..4]].concat();
+    assert!(decoder.feed(&input).unwrap().payloads.is_empty());
+    let result = decoder.recover_stream_partial();
+    assert_eq!(result.payloads, vec![b"verified successor".to_vec()]);
+    assert_eq!(result.discarded_bytes, noise_header.len() as u64);
+    assert!(decoder.has_partial_frame());
+    assert_eq!(decoder.feed(&wire[4..]).unwrap().payloads.len(), 1);
+
+    let mut corrupt = wire.clone();
+    corrupt[6] ^= 0x20;
+    let mut decoder = FrameDecoder::new(LIMITS).unwrap();
+    decoder
+        .feed(&[noise_header.as_slice(), &corrupt].concat())
+        .unwrap();
+    assert!(decoder.recover_stream_partial().payloads.is_empty());
+    let expired = decoder.recover_expired();
+    assert!(expired.payloads.is_empty());
+    assert!(expired.rejected_frames >= 1);
+    assert!(!decoder.has_partial_frame());
+}
+
+#[test]
+fn stream_hard_expiry_does_not_join_late_tail_and_buffer_limits_stay_enforced() {
+    let wire = frame::encode(b"bounded partial lifetime", LIMITS).unwrap();
+    let mut decoder = FrameDecoder::new(LIMITS).unwrap();
+    decoder.feed(&wire[..1]).unwrap();
+    assert_eq!(decoder.recover_expired().discarded_bytes, 1);
+    assert!(decoder.feed(&wire[1..]).unwrap().payloads.is_empty());
+    decoder.recover_expired();
+    assert_eq!(decoder.feed(&wire).unwrap().payloads.len(), 1);
+    decoder.feed(&wire[..1]).unwrap();
+    decoder.recover_stream_partial();
+    assert!(decoder.feed(&vec![0; LIMITS.frame + 1]).is_err());
+    assert!(!decoder.has_partial_frame());
+}
+
+#[test]
+fn legacy_zlib_level_two_matches_received_wire_bytes() {
+    let hex = include_str!("fixtures/unit1-to9-received-20261030.hex").trim();
+    let wire: Vec<u8> = hex
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let limits = rcd_communicate::frame::Limits {
+        frame: 4096,
+        payload: 4096,
+    };
+    let payload = rcd_communicate::frame::decode(&wire, limits).unwrap();
+    assert_eq!(
+        rcd_communicate::frame::encode(&payload, limits).unwrap(),
+        wire
+    );
+}
+
+#[test]
+fn field_received_default_matches_original_wire() {
+    let hex = include_str!("fixtures/unit1-to9-field-rx-20261030.hex").trim();
+    let wire: Vec<u8> = hex
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let payload = rcd_communicate::unit_report::Layout::Unit1To9.default_transmit_payload();
+    assert_eq!(frame::decode(&wire, LIMITS).unwrap(), payload);
+    assert_eq!(frame::encode(&payload, LIMITS).unwrap(), wire);
 }

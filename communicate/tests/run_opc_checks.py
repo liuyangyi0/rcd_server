@@ -7,10 +7,17 @@ scratch directory is required; evidence is intentionally retained on failure.
 import argparse
 import json
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
 import time
+
+
+def serial_enabled(template):
+    """Match actual serial/task switches, not input_expiry_enabled or comments."""
+    return re.search(r"^[ \t]*(?:enabled|transmit_enabled)[ \t]*=[ \t]*true[ \t]*(?:#.*)?\r?$",
+                     template, re.MULTILINE) is not None
 
 
 def free_port():
@@ -59,7 +66,7 @@ def main():
     if any(scratch.iterdir()) or scratch == source or source in scratch.parents:
         raise RuntimeError("scratch must be empty and outside the source directory")
     template = (source / "examples/config.toml").read_text()
-    if 'bind_ip = "127.0.0.1"' not in template or "enabled = true" in template:
+    if 'bind_ip = "127.0.0.1"' not in template or serial_enabled(template):
         raise RuntimeError("example is not the disabled loopback fixture")
     reports = []
     for mode in ("pending", "sequence"):

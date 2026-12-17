@@ -92,6 +92,55 @@ func TestExpiredTrackedDispatchNeverSubmits(t *testing.T) {
 	r.finishCommand(command.ID, domain.CommandTimedOut, status, "test cleanup")
 }
 
+func TestTrackedCommandPacingBudgetUsesOnlyRemainingQueueLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind       string
+		intervalMS       uint64
+		total, age       time.Duration
+		wantMin, wantMax int64
+	}{
+		{"previous_lower", "Write", 0, 30 * time.Second, 0, 0, 0},
+		{"synchronous_call", "Call", 10000, 30 * time.Second, 0, 0, 0},
+		{"ten_second_interval", "Write", 10000, 30 * time.Second, 0, 10000, 10000},
+		{"long_with_explicit_ttl", "Write", 60000, 70 * time.Second, 0, 60000, 60000},
+		{"used_queue_time", "Write", 60000, 30 * time.Second, 10 * time.Second, 13000, 15000},
+		{"near_expiry", "Write", 60000, 30 * time.Second, 27 * time.Second, 0, 0},
+		{"invalid_advertisement", "Write", ^uint64(0), 30 * time.Second, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := seededRuntime(t)
+			r.options.CommandPendingTTL = tc.total
+			r.options.CommandTimeout = 5 * time.Second
+			if err := r.openSession("paced"); err != nil {
+				t.Fatal(err)
+			}
+			cmd, err := r.routes.BeginCommandWithDetails("paced", "line", "COM1", tc.kind, "COM1_Send", "1108")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.commands.register(cmd.ID, pendingCommandMeta{})
+			lower := &trackingLower{supported: true}
+			target := lowerCommandTarget{client: lower, globalEpoch: 1, localEpoch: 1}
+			info := domain.CommandTrackingHealth{GatewayInstanceID: "gateway", BootID: "boot", CommandIntervalMS: tc.intervalMS}
+			r.tracking.capabilities[cmd.SourceID] = commandCapability{epoch: 1, info: info, supported: true, checked: time.Now()}
+			cmd.StartedAt = time.Now().Add(-tc.age)
+			ctx, cancel := context.WithTimeout(context.Background(), r.options.CommandTimeout)
+			defer cancel()
+			status, err := r.dispatchCommand(ctx, cmd, commandRoute{PhysicalPort: "COM1"}, target, cmd.Request)
+			if err != nil || !status.IsGood() || lower.submitted != 1 {
+				t.Fatal(status, err, lower.submitted)
+			}
+			execution := lower.request["timeout_ms"].(int64)
+			pacing, provided := lower.request["pacing_budget_ms"].(int64)
+			if provided != (pacing > 0) || pacing < tc.wantMin || pacing > tc.wantMax || execution < 1 || execution > 5000 ||
+				execution+pacing > (tc.total-tc.age).Milliseconds() {
+				t.Fatalf("unexpected command budget: execution=%d, pacing=%d, supplied=%v", execution, pacing, provided)
+			}
+			r.finishCommand(cmd.ID, domain.CommandFailed, domain.StatusBadTimeout, "test cleanup")
+		})
+	}
+}
+
 func TestPassiveResetCannotBypassAcceptedQueue(t *testing.T) {
 	r, clients := deviceRuntime(t)
 	if err := r.openSession("queued"); err != nil {

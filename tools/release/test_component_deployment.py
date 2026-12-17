@@ -1,5 +1,6 @@
 """Isolated publisher state tests: no live services, serial or remote traffic."""
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -91,6 +92,45 @@ class ComponentDeploymentTests(unittest.TestCase):
         d = self.stopped_communicate(); self.r.running = True
         with self.assertRaisesRegex(RuntimeError, '排空'):
             d.deploy(self.artifact, 'operator')
+        self.assertEqual(self.r.entry.read_bytes(), b'old')
+        self.assertEqual(self.r.calls, [])
+        self.assertFalse(d.host_marker.exists())
+
+    def test_agent_owned_communication_cannot_hide_behind_inactive_legacy_unit(self):
+        d = self.stopped_communicate()
+        guard = {'url': 'http://127.0.0.1:8092', 'instance_id': 'communicate-agent-46'}
+        self.r.p['communicate_agent'] = guard
+        state = {'instance_id': guard['instance_id'], 'gateway_instance_id': 'communicate-46',
+                 'executable': str(self.r.entry),
+                 'work_dir': str(self.r.runtime), 'state': 'running', 'desired_state': 'running', 'pid': 123}
+        with patch.object(self.r, 'json_request', return_value=state) as request:
+            with self.assertRaisesRegex(RuntimeError, '尚未确认人为停止'):
+                d.deploy(self.artifact, 'operator')
+            request.assert_called_with('/api/v1/process', control=guard)
+            self.assertEqual(self.r.entry.read_bytes(), b'old')
+            state.update(state='stopped', desired_state='stopped', pid=0)
+            self.r.require_stopped_communicate()
+            state['gateway_instance_id'] = 'another-gateway'
+            with self.assertRaises(RuntimeError):
+                self.r.require_stopped_communicate()
+            state['gateway_instance_id'] = 'communicate-46'
+            state['instance_id'] = 'primary-acquisition-agent'
+            with self.assertRaises(RuntimeError):
+                self.r.require_stopped_communicate()
+
+    def test_interrupted_agent_migration_blocks_next_publication_even_without_profile_guard(self):
+        d = self.stopped_communicate()
+        operation = 'interrupted-activation'
+        durable_json(self.r.runtime / 'agent-migration.json', {
+            'operation_id': operation, 'phase': 'activate_intent', 'config_sha256': 'a' * 64,
+            'agent_sha256': 'b' * 64, 'backup': str(self.r.runtime / ('agent-migration-backup-' + operation))})
+        with patch('release_probe.COMMUNICATION_ROOT', self.r.runtime), \
+                patch('release_probe.COMMUNICATION_ENTRY', self.r.entry), \
+                patch('release_probe.COMMUNICATION_RECEIPT_OWNER', os.getuid()), \
+                patch.object(d, 'enter', side_effect=AssertionError('must not enter a release')), \
+                patch.object(self.r, 'json_request', side_effect=AssertionError('must not rely on a missing guard')):
+            with self.assertRaisesRegex(RuntimeError, 'unfinished communication migration'):
+                d.deploy(self.artifact, 'operator')
         self.assertEqual(self.r.entry.read_bytes(), b'old')
         self.assertEqual(self.r.calls, [])
         self.assertFalse(d.host_marker.exists())

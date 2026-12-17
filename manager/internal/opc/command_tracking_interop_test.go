@@ -346,6 +346,16 @@ mode = "manager"
 	stop = start()
 	defer stop()
 	lower, _, epoch, restarted, _ := connect(false, "")
+	if identity.CommandIntervalMS != 0 || restarted.CommandIntervalMS != 500 {
+		t.Fatalf("tracking must report the running interval, got %d before and %d after restart", identity.CommandIntervalMS, restarted.CommandIntervalMS)
+	}
+	request["expected_boot_id"] = restarted.BootID
+	request["command_id"] = "with-pacing"
+	request["pacing_budget_ms"] = 500
+	paced, err := lower.SubmitTrackedCommand(ctx, epoch, request)
+	if err != nil || paced.Accepted || paced.Phase != "Failed" || paced.AttemptCount != 0 || paced.SentCount != 0 {
+		t.Fatalf("a pacing allowance must not bypass a disabled port: %+v, %v", paced, err)
+	}
 	if restarted.GatewayInstanceID != identity.GatewayInstanceID || restarted.BootID == identity.BootID {
 		t.Fatal("invalid restart identities")
 	}

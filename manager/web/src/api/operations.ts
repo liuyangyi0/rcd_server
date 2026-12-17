@@ -3,9 +3,9 @@ import { ApiError, request } from './client';
 import { queryKeys } from './queries';
 import type { ModuleType } from './types';
 
-export type OperationFeature = 'acquisition' | 'configuration' | 'configuration_forms' | 'logs' | 'station_versions' | 'calculation_mode' | 'logging_configuration';
+export type OperationFeature = 'acquisition' | 'configuration' | 'configuration_forms' | 'communication_profiles' | 'communication_diagnostics' | 'logs' | 'station_versions' | 'calculation_mode' | 'logging_configuration';
 
-export interface ConfigField { path: (string | number)[]; key: string; label: string; hint: string; kind: 'string' | 'integer' | 'boolean'; value: string | number | boolean; options: (string | number | boolean)[]; inherited: boolean; readonly: boolean }
+export interface ConfigField { path: (string | number)[]; key: string; label: string; hint: string; kind: 'string' | 'integer' | 'boolean'; value: string | number | boolean; options: (string | number | boolean)[]; disabled_options?: (string | number | boolean)[]; inherited: boolean; readonly: boolean }
 export interface ConfigForm { source_id: string; source_revision: number; content: string; fields: ConfigField[] }
 export interface ConfigEdit { path: (string | number)[]; value: string | number | boolean }
 export type LoggingLevel = 'error' | 'warn' | 'info' | 'debug' | 'trace';
@@ -154,10 +154,21 @@ async function operationRequest<T>(path: string, init: RequestInit = {}): Promis
 
 async function scopedResponse<T extends { source_id: string; source_revision: number }>(id: string, promise: Promise<T>, revision?: number): Promise<T> {
   const result = await promise;
+  if (!result || typeof result !== 'object') {
+    throw new ApiError(502, { code: 'invalid_operation_response', message: '下级返回了无效运维结果，请重新读取核对；不会自动重试写入' }, '无效运维结果');
+  }
   if (result.source_id !== id || (revision !== undefined && result.source_revision !== revision)) {
     throw new ApiError(409, { code: 'source_revision_conflict', message: '来源身份或配置版本已变化；请关闭旧运维面板后重新打开，不会显示新目标的数据' }, '来源配置版本冲突');
   }
   return result;
+}
+
+async function configResponse(name: string, promise: Promise<ConfigDocument>): Promise<ConfigDocument> {
+  const document = await promise;
+  if (document.name !== name) {
+    throw new ApiError(502, { code: 'config_file_mismatch', message: '返回的配置文件与当前目标不一致，已拒绝应用到编辑器；请重新读取核对，不会自动重试保存' }, '配置文件不匹配');
+  }
+  return document;
 }
 
 // During the rolling upgrade some lower builds nest station_version while the
@@ -206,13 +217,16 @@ export const operationsApi = {
   config: (id: string, name: string, backupId = '', signal?: AbortSignal, revision?: number) => {
     const params = new URLSearchParams({ name });
     if (backupId) params.set('backup_id', backupId);
-    return scopedResponse(id, operationRequest<ConfigDocument>(`${prefix(id)}/config?${params}`, { signal }), revision);
+    return configResponse(name, scopedResponse(id, operationRequest<ConfigDocument>(`${prefix(id)}/config?${params}`, { signal }), revision));
   },
-  validate: (id: string, name: string, content: string) => operationRequest<ConfigValidation>(`${prefix(id)}/config/validate`, { method: 'POST', body: JSON.stringify({ name, content }) }),
+  validate: (id: string, name: string, content: string, sourceRevision?: number, signal?: AbortSignal) =>
+    operationRequest<ConfigValidation>(`${prefix(id)}/config/validate`, {
+      method: 'POST', signal, body: JSON.stringify({ source_revision: sourceRevision, name, content }),
+    }),
   prepare: (target: OperationsTarget, name: string, content: string, edits: ConfigEdit[] = [], signal?: AbortSignal) => scopedResponse(target.id, operationRequest<ConfigForm>(`${prefix(target.id)}/config/prepare`, { method: 'POST', signal, body: JSON.stringify({ source_revision: target.revision, name, content, edits }) }), target.revision),
-  save: (target: OperationsTarget, revision: string, name: string, content: string) => operationRequest<ConfigDocument>(`${prefix(target.id)}/config`, {
+  save: (target: OperationsTarget, revision: string, name: string, content: string) => configResponse(name, scopedResponse(target.id, operationRequest<ConfigDocument>(`${prefix(target.id)}/config`, {
     method: 'PUT', headers: { 'If-Match': JSON.stringify(revision) }, body: JSON.stringify({ source_revision: target.revision, name, content }),
-  }),
+  }), target.revision)),
   logs: (id: string, signal?: AbortSignal, revision?: number) => scopedResponse(id, operationRequest<LogFiles>(`${prefix(id)}/logs`, { signal }), revision),
   log: async (id: string, input: LogRequest, signal?: AbortSignal, revision?: number) => {
     const offset = Number.isFinite(input.offset) ? Math.max(0, Math.floor(input.offset)) : 0;
@@ -315,7 +329,7 @@ export function useDeviceVersionMutation() {
   });
 }
 export function useValidateOperationConfig(target: OperationsTarget, name: string) {
-  return useMutation({ retry: false, mutationFn: (content: string) => operationsApi.validate(target.id, name, content) });
+  return useMutation({ retry: false, mutationFn: (content: string) => operationsApi.validate(target.id, name, content, target.revision) });
 }
 export function useSaveOperationConfig(target: OperationsTarget, name: string) {
   const client = useQueryClient();

@@ -1,0 +1,97 @@
+// Read-only post-deployment acceptance on 46. No config save, Write, serial
+// action, process action or replay. Credentials arrive through stdin only.
+const { chromium } = require(process.env.RCD_PLAYWRIGHT_MODULE || 'playwright');
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+
+(async () => {
+  const [output, version] = process.argv.slice(2);
+  assert.equal(process.platform, 'linux');
+  assert.ok(path.isAbsolute(output) && !fs.existsSync(output));
+  fs.mkdirSync(output, { mode: 0o700 });
+  let raw = ''; for await (const chunk of process.stdin) raw += chunk;
+  const credentials = JSON.parse(raw); raw = '';
+  const expected = credentials.expected_serial;
+  assert.ok(expected && typeof expected.device === 'string' && expected.enabled === false);
+  const base = 'http://192.168.10.46:8087';
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'zh-CN' });
+  const errors = [], failures = [], checks = [], reports = {};
+  const save = (name, data) => fs.writeFileSync(path.join(output, name), JSON.stringify(data, null, 2));
+  async function get(url) {
+    const r = await context.request.get(base + url);
+    assert.ok(r.ok(), `${url}: ${r.status()} ${await r.text()}`); return r.json();
+  }
+  try {
+    const login = await context.request.post(base + '/api/v1/auth/login', { data: { username: 'admin', password: credentials.manager }, headers: { Origin: base } });
+    credentials.manager = ''; assert.ok(login.ok());
+    reports.health = await get('/healthz'); reports.ready = await get('/readyz');
+    assert.equal(reports.health.ok, true); assert.equal(reports.ready.ok, true);
+    const prefix = '/api/v1/sources/communicate-46';
+    reports.source = await get(prefix);
+    assert.equal(reports.source.connection_state, 'Connected'); assert.equal(reports.source.catalog_state, 'Ready');
+    reports.capabilities = await get(prefix + '/operations/capabilities');
+    assert.ok(reports.capabilities.features.includes('communication_diagnostics'));
+    reports.status = await get(prefix + '/communication/status?source_revision=' + reports.source.revision);
+    assert.equal(reports.status.software_version, version);
+    const port = reports.status.ports.find(p => p.port_id === 'sync'); assert.ok(port);
+    for (const key of ['device', 'enabled', 'baud_rate', 'data_bits', 'parity', 'stop_bits']) assert.equal(port[key], expected[key], `runtime ${key} differs from deployment baseline`);
+    assert.ok(port.tasks.every(t => !t.enabled));
+    assert.deepEqual(port.tasks, expected.tasks);
+    const unit9 = expected.tasks.some(t => t.protocol === 'unit1-to9-v1');
+    assert.ok(unit9 || expected.tasks.some(t => t.protocol === 'unit9-to1-v1'));
+    assert.equal(port.traffic.received_bytes, 0); assert.equal(port.traffic.completed_transmit_bytes, 0);
+    assert.equal(port.transmit.complete_writes, 0); assert.equal(port.transmit.tx_result_unknown, false);
+    const rx = await get(prefix + '/communication/points?port_id=sync&direction=rx&limit=100');
+    const tx = await get(prefix + '/communication/points?port_id=sync&direction=tx&limit=100');
+    assert.equal(rx.total, unit9 ? 40 : 15); assert.equal(tx.total, unit9 ? 14 : 39);
+    assert.ok(rx.items.every(p => !p.writable && p.quality === 'OutOfService'));
+    assert.ok(tx.items.every(p => !p.writable && p.quality === 'OutOfService'));
+    reports.frames = await get(prefix + '/communication/frames?port_id=sync&limit=25'); assert.equal(reports.frames.total, 0);
+    reports.point_summary = { rx_count: rx.total, tx_count: tx.total, rx_types: [...new Set(rx.items.map(p => p.data_type))], tx_types: [...new Set(tx.items.map(p => p.data_type))] };
+    checks.push('live diagnostic capability, exact version, disabled runtime port/tasks, zero RX/TX and correctly typed read/write point metadata');
+    const page = await context.newPage(); page.setDefaultTimeout(30000);
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('response', r => { if (r.status() >= 400) failures.push({ url: r.url(), status: r.status() }); });
+    await page.goto(base + '/index.html#/communication?source=communicate-46');
+    await page.getByRole('heading', { name: '当前运行配置', exact: true }).waitFor();
+    await page.getByRole('link', { name: '串口通信', exact: true }).waitFor();
+    await page.screenshot({ path: path.join(output, 'communication-overview-1366.png') });
+    await page.getByRole('tab', { name: '接收点位', exact: true }).click();
+    await page.getByText(`ns=2;s=DATA.Buildings.${unit9 ? '11UBE' : '91UBH'}.Fire`, { exact: true }).waitFor();
+    assert.ok(await page.getByText('只读接收', { exact: true }).count());
+    await page.screenshot({ path: path.join(output, 'receive-points-1366.png') });
+    await page.getByRole('tab', { name: '发送输入', exact: true }).click();
+    await page.getByText(`ns=2;s=DATA.Buildings.${unit9 ? '91UBH' : '11UBE'}.Fire`, { exact: true }).waitFor();
+    assert.ok(await page.getByText('发送已停用', { exact: true }).count());
+    await page.getByRole('tab', { name: '原始收发报文', exact: true }).click();
+    await page.getByText('还没有收发报文', { exact: true }).waitFor();
+    await page.getByRole('checkbox', { name: '自动刷新（2秒）' }).uncheck();
+    await page.screenshot({ path: path.join(output, 'disabled-raw-frames-1366.png') });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.getByRole('link', { name: '配置与安全启停', exact: true }).click();
+    await page.getByRole('tab', { name: '配置', exact: true }).click();
+    const parity = page.getByLabel('校验位', { exact: true }); await parity.waitFor();
+    const options = await parity.locator('option').allTextContents();
+    for (const p of ['N / None', 'O / Odd', 'E / Even', 'M / Mark', 'S / Space']) assert.ok(options.some(o => o.includes(p)), options.join(','));
+    reports.parity = { selected: await parity.inputValue(), options };
+    assert.equal(reports.parity.selected, expected.parity);
+    await parity.scrollIntoViewIfNeeded(); await page.screenshot({ path: path.join(output, 'five-parity-options-1366.png') });
+    checks.push('deployed menu, receive/transmit permissions, disabled raw empty-state and five real configuration parity options; no save or serial enable');
+    await page.goto(base + '/index.html#/help');
+    const search = page.getByRole('searchbox').first(); await search.fill('串口通信菜单');
+    await page.getByText('串口通信菜单：原始报文、状态与点位', { exact: true }).first().click();
+    await page.getByText(/最多128条/).first().waitFor(); await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.screenshot({ path: path.join(output, 'diagnostics-help-1920.png') });
+    await search.fill('串口校验方式'); await page.getByText('串口校验方式N、O、E、M、S', { exact: true }).first().click();
+    await page.getByText('校验位固定0', { exact: true }).first().waitFor();
+    await search.fill('_Send状态码0/1/2/3/4');
+    await page.getByText('_Send状态码0/1/2/3/4和IDLE', { exact: true }).first().click();
+    await page.getByText('当前协议未定义此状态，不表示排队、成功或结果未知。', { exact: true }).first().waitFor();
+    checks.push('bundled diagnostics, parity and _Send0/1/2/3/4 help all open');
+    assert.deepEqual(errors, []); assert.deepEqual(failures, []);
+    save('result.json', { passed: true, checks, reports, page_errors: errors, failed_requests: failures, hardware_writes: 0, config_writes: 0 });
+    console.log(JSON.stringify({ passed: true, checks }));
+  } finally { save('page-errors.json', errors); save('failed-requests.json', failures); await browser.close(); }
+})().catch(e => { console.error(e); process.exitCode = 1; });

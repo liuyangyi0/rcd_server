@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::station_version::ModuleType;
 use crate::operations::CommandPermit;
@@ -19,12 +19,44 @@ pub struct Command {
     pub ack_id: Option<u64>,
     /// 内部执行截止时间，防止 OPC 已判定超时后 worker 再执行积压命令。
     #[serde(skip)]
-    pub expires_at: Option<Instant>,
+    pub expires_at: Option<CommandDeadline>,
     /// In-process control confirmation and command reservation are not wire fields.
     #[serde(skip)]
     pub control_receipt: Option<ControlReceipt>,
     #[serde(skip)]
     pub permit: Option<CommandPermit>,
+}
+
+/// Only time that overlaps an existing serial cooldown can supplement the
+/// original execution deadline. A stalled worker must not gain a fresh budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandDeadline {
+    pub received_at: Instant,
+    pub execution_end: Instant,
+    pub max_pacing: Duration,
+}
+
+impl CommandDeadline {
+    pub(crate) fn hard_limit(self) -> Instant {
+        self.execution_end + self.max_pacing
+    }
+
+    pub(crate) fn for_port(self, ready_at: Option<Instant>) -> Instant {
+        let wait = ready_at.map_or(Duration::ZERO, |ready| {
+            ready.saturating_duration_since(self.received_at)
+        });
+        self.execution_end + wait.min(self.max_pacing)
+    }
+}
+
+impl From<Instant> for CommandDeadline {
+    fn from(deadline: Instant) -> Self {
+        Self {
+            received_at: deadline,
+            execution_end: deadline,
+            max_pacing: Duration::ZERO,
+        }
+    }
 }
 
 /// 命令类型枚举。
@@ -152,7 +184,7 @@ mod tests {
         let binary = bincode::serialize(&command).unwrap();
         let json = serde_json::to_value(&command).unwrap();
         command.ack_id = Some(u64::MAX);
-        command.expires_at = Some(Instant::now());
+        command.expires_at = Some(Instant::now().into());
         assert_eq!(binary, bincode::serialize(&command).unwrap());
         assert_eq!(json, serde_json::to_value(&command).unwrap());
     }
@@ -181,7 +213,7 @@ mod tests {
                 command: vec![1, 2, 3],
             }),
             ack_id: Some(42),
-            expires_at: Some(Instant::now()),
+            expires_at: Some(Instant::now().into()),
             control_receipt: Some(ControlReceipt { revision: 3, reply }),
             permit: None,
         };

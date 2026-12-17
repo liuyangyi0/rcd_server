@@ -55,6 +55,79 @@ func TestRCDOperationErrorsNeverInventUnsubmittedResult(t *testing.T) {
 	}
 }
 
+func TestRCDOperationRejectsStaleBrowserIdentityBeforeReadingOrWriting(t *testing.T) {
+	c := rcdOperationsController{}
+	for _, method := range []string{"POST", "GET"} {
+		for _, ids := range [][]string{{"2"}, {""}, {"1", "2"}} {
+			r := httptest.NewRequest(method, "/operations", nil)
+			r = helpers.SetContextValue(r, "user", &db.User{ID: 1})
+			for _, id := range ids {
+				r.Header.Add("X-RCD-Operator-ID", id)
+			}
+			w := httptest.NewRecorder()
+			if method == "GET" {
+				c.lookup(w, r)
+			} else {
+				c.create(w, r)
+			}
+			if w.Code != 403 || !strings.Contains(w.Body.String(), "登录账号已变化") {
+				t.Fatal(method, ids, w.Code, w.Body.String())
+			}
+		}
+	}
+}
+
+func TestRCDOperationReceiptLookupIsReadOnlyAndScopedToCaller(t *testing.T) {
+	store := dbsql.InitConfigCreateTestStore()
+	defer store.Close()
+	dbConn := store.Sql().Db
+	if _, err := dbConn.Exec("insert into project(id,created,name) values(1,CURRENT_TIMESTAMP,'one'),(2,CURRENT_TIMESTAMP,'two')"); err != nil {
+		t.Fatal(err)
+	}
+	o := rcd.Operation{ID: fmt.Sprintf("%064x", 1), Actor: "operator", UserID: 1, State: "created", Revision: 1}
+	raw, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dbConn.Exec("insert into rcd_operation(project_id,id,request_key,request_hash,nonce,body,state,revision,task_id,created_at) values(1,?,'original','internal-hash','private-nonce',?,'queued',2,42,'2026-10-22T00:00:00Z')", o.ID, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	c := rcdOperationsController{repo: store.RCDRepository()}
+	request := func(project, user int, key string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/operations/lookup?request_id="+key, nil)
+		r = helpers.SetContextValue(r, "project", db.Project{ID: project})
+		r = helpers.SetContextValue(r, "user", &db.User{ID: user, Username: "operator"})
+		r.Header.Set("X-RCD-Operator-ID", fmt.Sprint(user))
+		w := httptest.NewRecorder()
+		c.lookup(w, r)
+		return w
+	}
+	for _, w := range []*httptest.ResponseRecorder{request(1, 2, "original"), request(2, 1, "original"), request(1, 1, "missing")} {
+		if w.Code != 404 || strings.Contains(w.Body.String(), o.ID) || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("missing/foreign receipt exposed", w.Code, w.Body.String())
+		}
+	}
+	for _, key := range []string{"", "bad%20key", "original&request_id=other"} {
+		if w := request(1, 1, key); w.Code != 422 {
+			t.Fatal("invalid lookup", key, w.Code, w.Body.String())
+		}
+	}
+	for i := 0; i < 2; i++ {
+		w := request(1, 1, "original")
+		var got rcd.Operation
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.ID != o.ID || got.State != "queued" || got.Revision != 2 || got.TaskID != 42 || w.Header().Get("ETag") != got.ETag() {
+			t.Fatal("lookup changed the original receipt", w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "private-nonce") || strings.Contains(w.Body.String(), "internal-hash") {
+			t.Fatal("private admission fields exposed")
+		}
+	}
+	var count int
+	if err = dbConn.QueryRow("select count(*) from rcd_operation").Scan(&count); err != nil || count != 1 {
+		t.Fatal("lookup created a second operation", count, err)
+	}
+}
+
 func TestRCDOperationSearchUsesPublicTargetAndReleaseFields(t *testing.T) {
 	store := dbsql.InitConfigCreateTestStore()
 	defer store.Close()

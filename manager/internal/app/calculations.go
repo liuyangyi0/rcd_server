@@ -331,7 +331,14 @@ func (r *Runtime) activateCalculationConfigLocked(ctx context.Context, config ca
 
 func (r *Runtime) DeactivateCalculation(ctx context.Context, activeRevision uint64) error {
 	r.configMu.Lock()
-	defer r.configMu.Unlock()
+	var refreshGroups []string
+	defer func() {
+		r.configMu.Unlock()
+		r.queueGroupRefreshes(refreshGroups...)
+	}()
+	if r.closing.Load() {
+		return domain.ErrShuttingDown
+	}
 	r.mu.RLock()
 	plan, version := r.calculations.definition()
 	catalogs := cloneCatalogMap(r.catalogs)
@@ -346,6 +353,7 @@ func (r *Runtime) DeactivateCalculation(ctx context.Context, activeRevision uint
 	if err != nil {
 		return err
 	}
+	conflicts += r.enforceCatalogQuarantine(index, states, "")
 	for _, node := range plan.CatalogNodes() {
 		if _, state := plan.StateInput(node.Key.Identifier); state {
 			// State outputs belong to the manager, not to a lower local engine.
@@ -360,21 +368,31 @@ func (r *Runtime) DeactivateCalculation(ctx context.Context, activeRevision uint
 	for i := range sources {
 		if state, ok := states[sources[i].ID]; ok {
 			sources[i].CatalogState = state
+			catalog := catalogs[sources[i].ID]
+			catalog.State = state
+			catalogs[sources[i].ID] = catalog
 		}
 	}
 	if err = r.validateUpstream(index, groups, sources); err != nil {
 		return err
 	}
-	if err = r.repo.DeactivateCalculation(ctx); err != nil {
-		return err
-	}
-	if err = r.routes.ApplyConfiguration(groups, sources); err != nil {
+	// Validate the route transition before archiving the active definition.
+	// After persistence succeeds CommitConfiguration has no failing apply step.
+	if err = r.routes.CommitConfiguration(groups, sources, func() error {
+		return r.repo.DeactivateCalculation(ctx)
+	}); err != nil {
 		return err
 	}
 	r.mu.Lock()
-	r.index, r.conflictCount = index, conflicts
+	for sourceID, catalog := range catalogs {
+		if r.catalogs[sourceID].State != catalog.State {
+			r.catalogPersistence.queue(catalog)
+		}
+	}
+	r.catalogs, r.index, r.conflictCount = catalogs, index, conflicts
 	r.calculations.install(nil, calculation.Version{}, nil, nil)
 	r.mu.Unlock()
+	refreshGroups = r.syncCatalogStatuses()
 	if err = r.publishCatalog(index, groups, sources); err != nil {
 		return err
 	}

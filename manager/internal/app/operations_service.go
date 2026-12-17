@@ -64,10 +64,15 @@ func (r *Runtime) retryDirtyStatuses(ctx context.Context) {
 	// work for its next pass and honor an earlier shutdown/request deadline.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	persistedEvents, persistedAlarms := r.statusHistory.flush(ctx, func(ctx context.Context, event domain.SourceEvent) error {
-		_, err := r.repo.AppendSourceEvent(ctx, event)
-		return err
-	}, r.reconcileStatusAlarms)
+	r.publishStatusWrites(r.statusHistory.flush(ctx, r.appendStatusEvent, r.reconcileStatusAlarms))
+}
+
+func (r *Runtime) appendStatusEvent(ctx context.Context, event domain.SourceEvent) error {
+	_, err := r.repo.AppendSourceEvent(ctx, event)
+	return err
+}
+
+func (r *Runtime) publishStatusWrites(persistedEvents, persistedAlarms bool) {
 	if persistedEvents {
 		r.broker.Publish(api.Event{Type: "source.event"})
 	}
@@ -182,7 +187,8 @@ func (r *Runtime) ProbeSource(ctx context.Context, id string) (api.SourceProbeRe
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	result, err := opc.ProbeLower(probeCtx, opc.LowerConfig{Source: source, Password: password,
+	result, err := opc.ProbeLower(probeCtx, opc.LowerConfig{Source: source, Password: password, LocalHostIP: r.options.LocalHostIP,
+		LocalEndpoint:   r.options.LocalBindings.Sources[source.ID],
 		CertificateFile: r.options.CertificateFile, PrivateKeyFile: r.options.PrivateKeyFile,
 		OperationTimeout: r.options.CommandTimeout, ConnectTimeout: 10 * time.Second})
 	if err != nil {

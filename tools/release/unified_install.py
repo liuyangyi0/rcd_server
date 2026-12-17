@@ -175,7 +175,8 @@ def prepare(profiles, host, managers, fleet, apply=False, *, _bootstrap=None):
         raise ValueError('read-only token must belong to the manager service user')
     agent_text = agent_start(agent.systemctl('cat', agent.p['control']['unit']), agent.entry, shared, managers)
     manager_text = ('[Unit]\nConditionPathExists=' + stop_condition(manager.runtime / 'manual-stop.json') +
-                    '\n[Service]\nSendSIGKILL=no\nEnvironment=' + fixed_quote('RCD_MANAGER_FLEET_CONFIG=' + str(config)) + '\n')
+                    '\n[Service]\nSendSIGKILL=no\nEnvironment=' + fixed_quote('RCD_MANAGER_FLEET_CONFIG=' + str(config)) +
+                    '\nEnvironment=' + fixed_quote('RCD_MANAGER_LOCAL_HOST_IP=' + host) + '\n')
     result = {'host': host, 'agent_dropin': str(dropin(agent)), 'manager_dropin': str(dropin(manager)),
               'shared_lock': str(shared / '.rcd-host-release.lock'), 'fleet_config': str(config),
               'services_restarted': False, 'applied': False}

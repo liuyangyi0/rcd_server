@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,7 @@ struct State {
 struct Inner {
     maintenance: maintenance::Gate,
     commands: crate::command_tracking::Tracker,
+    command_interval_ms: OnceLock<u64>,
     submit_command: Mutex<Option<CommandSubmit>>,
     state: Mutex<State>,
     senders: Mutex<HashMap<String, mpsc::Sender<Command>>>,
@@ -423,6 +424,7 @@ impl Operations {
             inner: Arc::new(Inner {
                 maintenance,
                 commands,
+                command_interval_ms: OnceLock::new(),
                 submit_command: Mutex::new(None),
                 state: Mutex::new(State {
                     saved,
@@ -440,6 +442,22 @@ impl Operations {
                 logging_environment_override,
             }),
         })
+    }
+
+    /// Use the worker's startup value. A saved draft must not change the
+    /// timing budget advertised by this running boot.
+    pub fn set_command_interval_ms(&self, ms: u64) -> io::Result<()> {
+        if ms > crate::config::MAX_COMMAND_INTERVAL_MS {
+            return Err(io::Error::other("invalid command interval"));
+        }
+        self.inner
+            .command_interval_ms
+            .set(ms)
+            .map_err(|_| io::Error::other("command interval already initialized"))
+    }
+
+    pub(crate) fn command_interval_ms(&self) -> u64 {
+        self.inner.command_interval_ms.get().copied().unwrap_or(0)
     }
 
     /// Publish immutable startup calculation metadata through the operations
@@ -590,7 +608,11 @@ impl Operations {
             "maintenance_status" => Ok(self.maintenance_status()),
             "enter_maintenance" | "leave_maintenance" => self.change_maintenance(request, action),
             "validate_maintenance_configs" => self.validate_maintenance_configs(request),
-            "command_tracking_status" => Ok(self.inner.commands.identity()),
+            "command_tracking_status" => {
+                let mut status = self.inner.commands.identity();
+                status["command_interval_ms"] = json!(self.command_interval_ms());
+                Ok(status)
+            }
             "submit_command" => {
                 let handler = self
                     .inner

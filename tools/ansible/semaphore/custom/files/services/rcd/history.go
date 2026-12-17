@@ -41,12 +41,33 @@ func verifiedStartedImage(o Operation, device, component, hash string, installed
 // version only after a later native start/restart proves this device's exact
 // running image; merely finding a package or a stopped entry is insufficient.
 func (r *Repository) Installations(ctx context.Context, project int, device, component string) ([]Installation, error) {
-	operations, err := r.Operations(ctx, project)
+	// A release with some successful targets still contributes history for
+	// those machines. Filter on the frozen component, not the overall state.
+	query := "select body,state,revision,task_id from rcd_operation where project_id=? and " + r.operationComponent() + "=?"
+	rows, err := r.DB.QueryContext(ctx, r.Bind(query), project, component)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	result := []Installation{}
-	for _, operation := range operations {
+	var starts []Operation
+	for rows.Next() {
+		operation, err := scanOperation(rows)
+		if err != nil {
+			return nil, err
+		}
+		if operation.ServiceControl() {
+			if IsApplicationComponent(component) && operation.State == "succeeded" {
+				for _, target := range operation.Targets {
+					if target.DeviceID == device && target.State == "succeeded" {
+						operation.Targets = []ReleaseTarget{target}
+						starts = append(starts, operation)
+						break
+					}
+				}
+			}
+			continue
+		}
 		if operation.Package.Component != component || !digestPattern.MatchString(operation.Request.PackageID) {
 			continue
 		}
@@ -56,6 +77,9 @@ func (r *Repository) Installations(ctx context.Context, project int, device, com
 				break
 			}
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if IsApplicationComponent(component) {
 		firstInstallSeen := map[string]bool{}
@@ -78,8 +102,8 @@ func (r *Repository) Installations(ctx context.Context, project int, device, com
 				continue
 			}
 			var firstStart *Operation
-			for i := range operations {
-				operation := &operations[i]
+			for i := range starts {
+				operation := &starts[i]
 				if !verifiedStartedImage(*operation, device, component, install.BinarySHA256, installedAt) {
 					continue
 				}

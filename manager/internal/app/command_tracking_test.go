@@ -206,7 +206,7 @@ func TestCommandAuditFailureDoesNotBlockDispatchOrKeepPortLocked(t *testing.T) {
 		t.Fatal("disk failure retained physical command lock")
 	}
 	detail, err := r.CommandDetail(context.Background(), lower.value.CommandID)
-	if err != nil || detail.Command.State != domain.CommandReceived || !detail.Trace.HistoryGap {
+	if err != nil || detail.Command.State != domain.CommandReceived || !detail.Trace.PersistencePending || detail.Trace.HistoryGap {
 		t.Fatalf("volatile audit %v %+v", err, detail)
 	}
 	if r.tracking.audit.health() == "" {
@@ -215,11 +215,15 @@ func TestCommandAuditFailureDoesNotBlockDispatchOrKeepPortLocked(t *testing.T) {
 	r.tracking.audit.repo = r.repo
 	r.retryDirtyCommands()
 	persisted, err := r.repo.CommandDetail(context.Background(), lower.value.CommandID)
-	if err != nil || persisted.Command.State != domain.CommandReceived || persisted.Trace.Snapshot.Phase != "AckReceived" || !persisted.Trace.HistoryGap {
+	if err != nil || persisted.Command.State != domain.CommandReceived || persisted.Trace.Snapshot.Phase != "AckReceived" || persisted.Trace.HistoryGap {
 		t.Fatalf("recovery lost evidence %v %+v", err, persisted)
 	}
 	if lower.submitted != 1 {
 		t.Fatal("audit recovery replayed control")
+	}
+	recovered, _ := r.CommandDetail(context.Background(), lower.value.CommandID)
+	if recovered.Trace.PersistencePending || r.tracking.audit.health() != "" {
+		t.Fatal("temporary persistence warning did not recover")
 	}
 }
 func (f *trackingLower) TrackedCommandEvents(context.Context, uint64, string, uint64) (domain.CommandEventBatch, error) {

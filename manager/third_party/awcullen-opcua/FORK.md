@@ -7,6 +7,11 @@ not silently move to a different server implementation.
 
 ## Local server patches
 
+- `VariableNode.SetAccessLevel` and locked access-level reads allow a hot
+  communication-role change to update permissions on the existing node, keeping
+  monitored items attached. The manager also checks the live write permission
+  inside its permanently installed write handler.
+
 - `EndpointProfile` / `WithEndpointProfiles` advertise and accept only the
   configured security-policy, message-mode, and identity-token combinations.
   Unlisted secure-channel policy/mode pairs are rejected.

@@ -118,7 +118,7 @@ func New(cfg Config) (*Supervisor, error) {
 	s.agentStartedAt = time.Now().UTC()
 	s.agentBuild = buildinfo.ForComponent("agent")
 	if cfg.MaintenanceEndpoint != "" {
-		s.maintenancePeer = opcMaintenancePeer{endpoint: cfg.MaintenanceEndpoint, gateway: cfg.GatewayInstanceID}
+		s.maintenancePeer = opcMaintenancePeer{endpoint: cfg.maintenanceDialEndpoint(), gateway: cfg.GatewayInstanceID}
 	}
 	if err := s.load(); err != nil {
 		cancel()
@@ -203,6 +203,7 @@ func (s *Supervisor) load() error {
 	if err := s.validateLifecycleLoaded(); err != nil {
 		return err
 	}
+	s.repairLifecycleMirrorLocked()
 	s.snapshot = domain.ProcessSnapshot{SchemaVersion: 1, InstanceID: s.cfg.InstanceID, State: "stopped", DesiredState: s.state.DesiredState, Executable: s.cfg.Executable, WorkDir: s.cfg.WorkDir, RestartPolicy: s.cfg.RestartPolicy, RestartCount: s.state.RestartCount, ExitCode: s.state.LastSnapshot.ExitCode, LastExitAt: s.state.LastSnapshot.LastExitAt, LastStopForced: s.state.LastSnapshot.LastStopForced}
 	s.bumpLocked()
 	return s.persistLocked()
@@ -661,7 +662,7 @@ func (s *Supervisor) startOwned() error {
 		defer tick.Stop()
 		ready := false
 		for !ready {
-			conn, err := (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext(s.ctx, "tcp", s.cfg.ReadyAddress)
+			conn, err := (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext(s.ctx, "tcp", s.cfg.readinessDialAddress())
 			if err == nil {
 				_ = conn.Close()
 				ready = true

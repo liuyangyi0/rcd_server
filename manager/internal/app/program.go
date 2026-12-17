@@ -15,6 +15,7 @@ import (
 	"rcd_manager/internal/buildinfo"
 	"rcd_manager/internal/config"
 	"rcd_manager/internal/domain"
+	"rcd_manager/internal/localnet"
 	"rcd_manager/internal/logging"
 	"rcd_manager/internal/opc"
 	"rcd_manager/internal/platform/pki"
@@ -26,6 +27,10 @@ import (
 // RunProgram starts the lower clients, upper OPC UA server and embedded web
 // console, and keeps them alive until ctx is cancelled or a listener fails.
 func RunProgram(ctx context.Context, cfg config.Config) error {
+	localBindings, err := localnet.LoadBindings(cfg.LocalBindingsFile)
+	if err != nil {
+		return fmt.Errorf("load local endpoint identities: %w", err)
+	}
 	if err := cfg.EnsureDirectories(); err != nil {
 		return err
 	}
@@ -57,6 +62,8 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 	}
 	build := buildinfo.Current()
 	runtime, err := NewRuntime(ctx, repository, RuntimeOptions{
+		LocalBindings:   localBindings,
+		LocalHostIP:     cfg.LocalHostIP,
 		FleetConfigFile: cfg.FleetConfigFile,
 		OPCEndpoint:     endpoint, HTTPListen: cfg.HTTPListen, DataDir: cfg.DataDir, DatabasePath: cfg.DatabasePath, LogDir: cfg.LogDir,
 		CertificateFile: pair.CertificatePath, PrivateKeyFile: pair.PrivateKeyPath,
@@ -135,7 +142,16 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
-	apiHandler := api.New(runtime, api.Options{Logger: logger, Auth: webAuth})
+	var logKeys *api.LogIngestKeys
+	if keyFile, configured := os.LookupEnv("RCD_LOG_INGEST_KEYS_FILE"); configured {
+		logKeys, err = api.LoadLogIngestKeys(keyFile)
+		if err != nil {
+			logger.Error("Log ingestion blocked, check RCD_LOG_INGEST_KEYS_FILE", "error", err)
+		}
+	} else {
+		logger.Warn("Lower log sender authentication is disabled. Restrict access to trusted senders.")
+	}
+	apiHandler := api.New(runtime, api.Options{Logger: logger, Auth: webAuth, LogKeys: logKeys})
 	mux := http.NewServeMux()
 	mux.Handle("/api/", apiHandler)
 	mux.Handle("/healthz", apiHandler)
@@ -190,8 +206,27 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 			completed = 3
 		}
 	}
+	// Closing SSE clients needs broker.Close, so the listeners and runtime
+	// must shut down concurrently. A last HTTP handler may have enqueued an
+	// audit failure after Runtime finished draining its own workers.
+	if shutdownContext.Err() == nil {
+		runtime.finishListenerAudits(shutdownContext)
+	}
+	if err := shutdownContext.Err(); err != nil && runErr == nil {
+		runErr = fmt.Errorf("shutdown exceeded %s: %w", cfg.ShutdownTimeout, err)
+	}
 	logger.Info("RCD Manager stopped")
 	return runErr
+}
+
+func (r *Runtime) finishListenerAudits(ctx context.Context) {
+	if r.managementAudit.status().pending == 0 {
+		return
+	}
+	r.managementAudit.drain(ctx, r.repo.AppendAudit)
+	if pending := r.managementAudit.status().pending; pending > 0 {
+		slog.Warn("management audits still pending after listeners stopped", "pending_audits", pending)
+	}
 }
 
 func advertisedEndpoint(listen, advertisedHost string) (string, error) {

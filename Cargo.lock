@@ -1400,6 +1400,7 @@ dependencies = [
  "flexi_logger",
  "fs2",
  "futures",
+ "hmac",
  "log",
  "rcd-config-form",
  "regex",

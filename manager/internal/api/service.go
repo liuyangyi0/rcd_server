@@ -75,6 +75,8 @@ type SessionView struct {
 }
 
 type PointView struct {
+	NodeID           string             `json:"node_id,omitempty"`
+	BrowseName       string             `json:"browse_name,omitempty"`
 	GroupID          string             `json:"group_id"`
 	SourceIDs        []string           `json:"source_ids"`
 	Node             domain.CatalogNode `json:"node"`
@@ -187,6 +189,10 @@ type RuntimeMetrics struct {
 	DirtyAudits               int    `json:"dirty_audits"`
 	DirtyStatusEvents         int    `json:"dirty_status_events"`
 	DirtyStatusAlarms         int    `json:"dirty_status_alarms"`
+	AuditBacklogBytes         int    `json:"audit_backlog_bytes"`
+	StatusEventBacklogBytes   int    `json:"status_event_backlog_bytes"`
+	DroppedAudits             uint64 `json:"dropped_audits"`
+	DroppedStatusEvents       uint64 `json:"dropped_status_events"`
 	EventSubscribers          int    `json:"event_subscribers"`
 	DroppedEventNotifications uint64 `json:"dropped_event_notifications"`
 }

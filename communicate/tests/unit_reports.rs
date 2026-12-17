@@ -12,6 +12,36 @@ const LIMITS: Limits = Limits {
 };
 
 #[test]
+fn unit1_default_preserves_the_entire_received_payload_and_reencodes_crc() {
+    let hex = include_str!("fixtures/unit1-to9-field-rx-20261030.hex").trim();
+    let wire: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let received = frame::decode(&wire, LIMITS).unwrap();
+    let default = Layout::Unit1To9.default_transmit_payload();
+    assert_eq!(default, received);
+    assert_eq!(&default[973..981], &[1, 0, 0, 0, 4, 14, 10, 1]);
+    assert_eq!(&default[1141..1146], &[0, 0x85, 0, 3, 0]);
+    let encoded = Layout::Unit1To9.encode(&default, LIMITS).unwrap();
+    assert_eq!(frame::decode(&encoded, LIMITS).unwrap(), received);
+
+    let mut modified = default.clone();
+    Layout::Unit1To9
+        .write_transmit_field(
+            "sync",
+            "DATA.Buildings.11UBE.Fire",
+            &Value::UInt32(1),
+            &mut modified,
+        )
+        .unwrap();
+    assert_eq!(&modified[981..986], &[10, 0x85, 0, 6, 0]);
+    assert_eq!(&modified[..981], &received[..981]);
+    assert_eq!(&modified[986..], &received[986..]);
+    assert_eq!(Layout::Unit1To9.default_transmit_payload(), received);
+}
+
+#[test]
 fn original_document_names_are_exact_for_receive_and_transmit() {
     for (layout, document) in [
         (
@@ -101,7 +131,7 @@ fn fire_enumeration_encodes_exact_workbook_bytes_and_rejects_unknown() {
 
 #[test]
 fn client_document_complete_json_example_encodes_original_fields() {
-    let document = include_str!("../docs/opc-client-guide.md");
+    let document = include_str!("../docs/opc-client-guide.md").replace("\r\n", "\n");
     let json = document
         .split("<!-- example: unit9-to1 -->")
         .nth(1)
@@ -133,7 +163,7 @@ fn client_document_complete_json_example_encodes_original_fields() {
 
 #[test]
 fn client_document_unit1_complete_json_example_encodes_all_39_inputs() {
-    let document = include_str!("../docs/opc-client-guide.md");
+    let document = include_str!("../docs/opc-client-guide.md").replace("\r\n", "\n");
     let json = document
         .split("<!-- example: unit1-to9 -->")
         .nth(1)

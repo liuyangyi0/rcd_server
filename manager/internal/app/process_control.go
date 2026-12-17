@@ -166,7 +166,7 @@ func validateProcessInput(input domain.ProcessActionInput, revision string) erro
 		return &domain.FieldError{Field: "expected_config_revisions", Message: "too many configuration files"}
 	}
 	for name, revision := range input.ExpectedConfigRevisions {
-		if !domain.ValidOperationResourceName(name) || (name != "config.toml" && name != "calc.toml" && !(strings.HasPrefix(name, "rcd") && strings.HasSuffix(name, ".csv"))) {
+		if !domain.ValidConfigurationGuardName(name) {
 			return &domain.FieldError{Field: "expected_config_revisions", Message: "select a listed configuration filename"}
 		}
 		if len(revision) != 64 || strings.ToLower(revision) != revision {

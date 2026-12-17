@@ -67,7 +67,9 @@ describe('lower operations API contract', () => {
   });
 
   it('keeps validation read-only and saves with the current file revision', async () => {
-    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(json({ valid: true, source_id: target.id, source_revision: target.revision })));
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => Promise.resolve(json(url.endsWith('/validate')
+      ? { valid: true, errors: [], warnings: [], restart_required: true }
+      : { source_id: target.id, source_revision: target.revision, name: init?.method === 'PUT' ? 'serial.toml' : new URL(url, 'http://localhost').searchParams.get('name'), kind: 'application', content: 'enabled = false', revision: 'file-next', active_revision: 'file-current', size_bytes: 15, restart_required: true, backups: [] })));
     vi.stubGlobal('fetch', fetchMock);
     await operationsApi.config(target.id, 'serial ports.toml', 'backup/1');
     await operationsApi.validate(target.id, 'serial.toml', 'enabled = false');
@@ -76,6 +78,23 @@ describe('lower operations API contract', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[1][1].body))).toEqual({ name: 'serial.toml', content: 'enabled = false' });
     expect(fetchMock.mock.calls[2][1].headers).toMatchObject({ 'If-Match': '"file-current"' });
     expect(JSON.parse(String(fetchMock.mock.calls[2][1].body))).toEqual({ source_revision: 7, name: 'serial.toml', content: 'enabled = false' });
+  });
+
+  it.each([
+    ['wrong source', { source_id: 'other', source_revision: 7, name: 'config.toml' }, 409],
+    ['changed revision', { source_id: target.id, source_revision: 8, name: 'config.toml' }, 409],
+    ['wrong file', { source_id: target.id, source_revision: 7, name: 'points.csv' }, 502],
+    ['empty response', null, 502],
+  ])('rejects %s on config save without retrying or accepting a new baseline', async (_case, body, status) => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(json(body)));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(operationsApi.save(target, 'file-1', 'config.toml', 'enabled=false')).rejects.toMatchObject({ status });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a different config file returned by a read', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ source_id: target.id, source_revision: 7, name: 'points.csv' }))));
+    await expect(operationsApi.config(target.id, 'config.toml', '', undefined, 7)).rejects.toMatchObject({ status: 502, code: 'config_file_mismatch' });
   });
 
   it('reads and saves the lower logging level with the config revision', async () => {
