@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode"
 
 	"rcd_manager/internal/api"
 	"rcd_manager/internal/domain"
@@ -261,6 +262,7 @@ func (r *Runtime) writeCommand(ctx context.Context, sessionID string, key domain
 	if passiveSendValue(payload) {
 		return r.writePassiveSendValue(ctx, sessionID, key, payload, groupHint)
 	}
+	clientName, remoteAddress := r.sessionClientInfo(sessionID)
 	r.configMu.Lock()
 	if r.closing.Load() {
 		r.configMu.Unlock()
@@ -284,6 +286,10 @@ func (r *Runtime) writeCommand(ctx context.Context, sessionID string, key domain
 		r.configMu.Unlock()
 		return commandErrorStatus(err), err
 	}
+	command.PayloadPreview = sanitizeCommandPreview(command.Request, 128)
+	command.ClientName = sanitizeCommandPreview(clientName, 128)
+	command.RemoteAddress = sanitizeCommandPreview(remoteAddress, 256)
+	r.routes.SetPendingCommandMeta(command.ID, command.PayloadPreview, command.ClientName, command.RemoteAddress)
 	target, targetOK := r.captureLowerCommandTarget(command.SourceID, port, true)
 	r.rememberCommandRoute(sessionID, key.Identifier, route, command, target.globalEpoch)
 	if targetOK {
@@ -363,6 +369,7 @@ func (r *Runtime) callCommand(ctx context.Context, sessionID string, key domain.
 	if groupHint == "" && !strings.HasSuffix(key.Identifier, "_SendCommand") {
 		return "", domain.StatusBadConfigurationError, domain.ErrInvalid
 	}
+	clientName, remoteAddress := r.sessionClientInfo(sessionID)
 	r.configMu.Lock()
 	if r.closing.Load() {
 		r.configMu.Unlock()
@@ -390,6 +397,10 @@ func (r *Runtime) callCommand(ctx context.Context, sessionID string, key domain.
 	// lower OPC server accepted a fire-and-forget RPC. Reuse the lower _Send
 	// variable because it is the compatibility protocol that carries the
 	// correlated 2 -> 1/3 device ACK state.
+	command.PayloadPreview = sanitizeCommandPreview(command.Request, 128)
+	command.ClientName = sanitizeCommandPreview(clientName, 128)
+	command.RemoteAddress = sanitizeCommandPreview(remoteAddress, 256)
+	r.routes.SetPendingCommandMeta(command.ID, command.PayloadPreview, command.ClientName, command.RemoteAddress)
 	target, targetOK := r.captureLowerCommandTarget(command.SourceID, port, true)
 	r.rememberCommandRoute(sessionID, key.Identifier, route, command, target.globalEpoch)
 	if targetOK {
@@ -887,4 +898,108 @@ func commandDispatchError(status domain.StatusCode, err error) string {
 		return err.Error()
 	}
 	return fmt.Sprintf("lower source rejected command with status 0x%08X", uint32(status))
+}
+
+func (r *Runtime) sourcePointDetails(sourceID string) (opc.PointStatistics, map[string]int) {
+	r.mu.RLock()
+	index := r.index
+	status := r.statuses[sourceID]
+	var indexedNodes map[string]domain.CatalogNode
+	if index != nil {
+		indexedNodes = index.sourceNodes[sourceID]
+	}
+	fallbackBad := 0
+	if len(indexedNodes) == 0 {
+		for _, node := range r.catalogs[sourceID].Nodes {
+			if node.Class == domain.NodeClassVariable {
+				fallbackBad++
+			}
+		}
+	}
+	r.mu.RUnlock()
+
+	if len(indexedNodes) == 0 {
+		var counts map[string]int
+		if fallbackBad > 0 {
+			code := domain.StatusBadNoCommunication
+			if status.Connection == opc.ConnectionConnected && status.Session == opc.SessionActive {
+				code = domain.StatusBadWaitingInitialData
+			}
+			counts = map[string]int{fmt.Sprintf("0x%08X", uint32(code)): fallbackBad}
+		}
+		return opc.PointStatistics{Bad: fallbackBad, Total: fallbackBad}, counts
+	}
+	stats := opc.PointStatistics{}
+	var badCodes map[string]int
+	recordBad := func(code domain.StatusCode) {
+		if badCodes == nil {
+			badCodes = make(map[string]int)
+		}
+		badCodes[fmt.Sprintf("0x%08X", uint32(code))]++
+	}
+	for identifier, node := range indexedNodes {
+		if node.Class != domain.NodeClassVariable {
+			continue
+		}
+		stats.Total++
+		point, exists := index.pointByNode[identifier]
+		if !exists || !containsString(point.SourceIDs, sourceID) {
+			stats.Bad++
+			recordBad(domain.StatusBadConfigurationError)
+			continue
+		}
+		sample := r.sampleForSourceAtIndex(sourceID, point, index)
+		if statusIsGood(sample.StatusCode) {
+			stats.Good++
+		} else {
+			stats.Bad++
+			recordBad(sample.StatusCode)
+		}
+	}
+	return stats, badCodes
+}
+
+func (r *Runtime) sessionClientInfo(sessionID string) (clientName, remoteAddress string) {
+	r.mu.RLock()
+	fast := r.sessionClientInfoFn
+	provider := r.sessionViews
+	r.mu.RUnlock()
+	if fast != nil {
+		if name, addr, ok := fast(sessionID); ok {
+			return name, addr
+		}
+		return "", ""
+	}
+	if provider == nil {
+		return "", ""
+	}
+	views := provider()
+	if view, ok := views[sessionID]; ok {
+		return view.ClientName, view.RemoteAddress
+	}
+	return "", ""
+}
+
+func sanitizeCommandPreview(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 128
+	}
+	var builder strings.Builder
+	builder.Grow(min(len(raw), maxRunes))
+	for _, ch := range raw {
+		if ch == '\r' || ch == '\n' || ch == '\t' {
+			builder.WriteByte(' ')
+			continue
+		}
+		if unicode.IsControl(ch) || unicode.Is(unicode.Cf, ch) {
+			continue
+		}
+		builder.WriteRune(ch)
+	}
+	cleaned := strings.TrimSpace(builder.String())
+	runes := []rune(cleaned)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return cleaned
 }

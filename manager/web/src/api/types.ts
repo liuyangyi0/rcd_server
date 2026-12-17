@@ -50,6 +50,10 @@ export interface CatalogConflict {
 }
 
 export interface Source {
+  connectedAt?: string;
+  disconnectedAt?: string;
+  lastProbeLatencyMs?: number;
+  statusCodeCounts?: Record<string, number>;
   id: string;
   name: string;
   groupId: string;
@@ -118,6 +122,10 @@ export interface SourceTopology {
 }
 
 export interface UaSession {
+  clientApplicationUri?: string;
+  attached?: boolean;
+  subscriptionCount?: number;
+  monitoredItemCount?: number;
   id: string;
   clientName: string;
   remoteAddress: string;

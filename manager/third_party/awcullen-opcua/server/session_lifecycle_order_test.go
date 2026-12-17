@@ -63,6 +63,29 @@ func TestSessionLifecycleDelayedOldDetachCannotDescribeNewBinding(t *testing.T) 
 	if len(events) != 4 || events[3].Kind != SessionDetached || events[3].OldChannelID != 9 || events[3].Session.SecureChannelID != 9 {
 		t.Fatalf("current detach was duplicated or mismatched: %#v", events)
 	}
+	if snapshots := srv.Sessions(); len(snapshots) != 1 || snapshots[0].SecureChannelID != 0 {
+		t.Fatalf("detached session still appears connected: %#v", snapshots)
+	}
+}
+
+func TestLateActivationOnClosedChannelPreservesCurrentBinding(t *testing.T) {
+	srv := newForkUnitServer()
+	session := newForkSession(srv, "late-activation")
+	if err := srv.sessionManager.Add(session); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := newLifecycleTestChannel(srv, 7)
+	current, _ := newLifecycleTestChannel(srv, 9)
+	if err := srv.activateSessionBinding(session, current, ua.AnonymousIdentity{}, "current", nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = first.Close()
+	if err := srv.activateSessionBinding(session, first, ua.AnonymousIdentity{}, "stale", nil); err != ua.BadSecureChannelClosed {
+		t.Fatalf("late activation error = %v", err)
+	}
+	if session.SecureChannelId() != 9 || session.SessionNonce() != "current" {
+		t.Fatal("closed channel replaced the live binding")
+	}
 }
 
 func TestSessionLifecycleSlowDetachOrdersAndBlocksActivationCompletion(t *testing.T) {

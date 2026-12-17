@@ -2,8 +2,12 @@ package opc
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -172,11 +176,14 @@ func NewUpstreamServer(cfg UpstreamConfig, backend UpstreamBackend) (*UpstreamSe
 		awserver.WithMaxSessionCount(cfg.MaxSessions),
 		awserver.WithMaxSubscriptionCount(cfg.MaxSubscriptions),
 		awserver.WithMaxWorkerThreads(cfg.MaxWorkerThreads),
+		awserver.WithTransportLimits(65536, 16*1024*1024, 256),
 		awserver.WithAnonymousIdentity(true),
 		awserver.WithSecurityPolicyNone(true),
 		awserver.WithRolePermissions(controlRolePermissions()),
 		awserver.WithAuthenticateUserNameIdentityFunc(func(identity awu.UserNameIdentity, _, _ string) error {
-			if identity.UserName != cfg.Username || identity.Password != cfg.Password {
+			userOK := subtle.ConstantTimeCompare([]byte(identity.UserName), []byte(cfg.Username)) == 1
+			passOK := subtle.ConstantTimeCompare([]byte(identity.Password), []byte(cfg.Password)) == 1
+			if !userOK || !passOK {
 				return awu.BadUserAccessDenied
 			}
 			return nil
@@ -231,8 +238,52 @@ func controlRolePermissions() []awu.RolePermissionType {
 	return permissions
 }
 
+func (s *UpstreamServer) Listen() (net.Listener, error) {
+	listenAddress := strings.TrimSpace(s.server.ListenAddress())
+	if listenAddress == "" {
+		baseURL, err := url.Parse(s.server.EndpointURL())
+		if err != nil {
+			return nil, fmt.Errorf("parse OPC endpoint URL %q: %w", s.server.EndpointURL(), err)
+		}
+		listenAddress = net.JoinHostPort("", baseURL.Port())
+	}
+	ln, err := net.Listen("tcp", listenAddress)
+	if err != nil {
+		return nil, fmt.Errorf("listen OPC %s: %w", listenAddress, err)
+	}
+	return ln, nil
+}
+
+func (s *UpstreamServer) Serve(ctx context.Context, ln net.Listener) error {
+	if ln == nil {
+		return awu.BadResourceUnavailable
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			_ = ln.Close()
+			return err
+		}
+		if ctx.Done() != nil {
+			done := make(chan struct{})
+			defer close(done)
+			go func() {
+				select {
+				case <-ctx.Done():
+					_ = s.Close()
+				case <-done:
+				}
+			}()
+		}
+	}
+	return s.server.Serve(ln)
+}
+
 func (s *UpstreamServer) ListenAndServe() error {
-	return s.server.ListenAndServe()
+	ln, err := s.Listen()
+	if err != nil {
+		return err
+	}
+	return s.Serve(context.Background(), ln)
 }
 
 func (s *UpstreamServer) Close() error {
@@ -350,6 +401,75 @@ func (s *UpstreamServer) ReconcileCatalog(catalog domain.CatalogUnion, groups []
 func (s *UpstreamServer) ValidateCatalog(catalog domain.CatalogUnion, groups []domain.Group, sources []domain.Source) error {
 	_, err := s.validateCatalog(catalog, groups, sources)
 	return err
+}
+
+// IncompatibleCatalogNodes returns a map of node identifier -> rejection reason
+// for every node in catalog that cannot be published into the running upstream
+// address space (such as hot-incompatible shape changes against already-created
+// business nodes, unsupported types, or reserved names).
+func (s *UpstreamServer) IncompatibleCatalogNodes(catalog domain.CatalogUnion) map[string]string {
+	incompatible := make(map[string]string)
+	desired := make(map[string]domain.CatalogNode)
+	groupForNode := make(map[string]string)
+	reserved := map[string]struct{}{"Devices": {}, "Methods": {}}
+	methodArgReserved := make(map[string]struct{})
+
+	for groupID, nodes := range catalog.Groups {
+		for identifier, node := range nodes {
+			if identifier == "" || node.Key.Identifier != identifier {
+				incompatible[identifier] = fmt.Sprintf("catalog node identifier mismatch for %q", identifier)
+				continue
+			}
+			if node.Key.NamespaceURI != BusinessNamespaceURI {
+				incompatible[identifier] = fmt.Sprintf("node %q uses unsupported namespace %q", identifier, node.Key.NamespaceURI)
+				continue
+			}
+			if _, conflict := reserved[identifier]; conflict {
+				incompatible[identifier] = fmt.Sprintf("node %q conflicts with a reserved address-space node", identifier)
+				continue
+			}
+			if existingGroup, exists := groupForNode[identifier]; exists && existingGroup != groupID {
+				incompatible[identifier] = fmt.Sprintf("node %q appears in groups %q and %q", identifier, existingGroup, groupID)
+				continue
+			}
+			switch node.Class {
+			case domain.NodeClassVariable:
+				if _, err := awcullenDataType(node.DataType); err != nil {
+					incompatible[identifier] = fmt.Sprintf("node %q: %v", identifier, err)
+					continue
+				}
+			case domain.NodeClassMethod:
+				if !validProxyMethod(node) {
+					incompatible[identifier] = fmt.Sprintf("method %q does not match HexData String -> Result String", identifier)
+					continue
+				}
+				methodArgReserved[identifier+"_Input"] = struct{}{}
+				methodArgReserved[identifier+"_Output"] = struct{}{}
+			default:
+				incompatible[identifier] = fmt.Sprintf("unsupported node class %q", node.Class)
+				continue
+			}
+			desired[identifier] = node
+			groupForNode[identifier] = groupID
+		}
+	}
+	for identifier := range desired {
+		if _, conflict := methodArgReserved[identifier]; conflict {
+			incompatible[identifier] = fmt.Sprintf("node %q conflicts with a method argument node", identifier)
+		}
+	}
+	s.mu.RLock()
+	for identifier, spec := range desired {
+		if _, already := incompatible[identifier]; already {
+			continue
+		}
+		if existing := s.business[identifier]; existing != nil &&
+			(existing.spec.Class != spec.Class || existing.spec.DataType != spec.DataType || existing.spec.ValueRank != spec.ValueRank) {
+			incompatible[identifier] = fmt.Sprintf("cannot hot-change shape of node %q", identifier)
+		}
+	}
+	s.mu.RUnlock()
+	return incompatible
 }
 
 func (s *UpstreamServer) validateCatalog(catalog domain.CatalogUnion, groups []domain.Group, sources []domain.Source) (upstreamCatalogPlan, error) {
@@ -507,6 +627,82 @@ func (s *UpstreamServer) Sessions() []awserver.SessionSnapshot {
 	return s.server.Sessions()
 }
 
+// UpstreamSessionInfo enriches an awcullen SessionSnapshot with live session
+// security/identity metadata and subscription/monitored-item counts.
+type UpstreamSessionInfo struct {
+	Snapshot           awserver.SessionSnapshot
+	Attached           bool
+	SecurityPolicy     string
+	SecurityMode       string
+	AuthMechanism      string
+	UserID             string
+	SubscriptionCount  int
+	MonitoredItemCount int
+	TimeoutMs          float64
+}
+
+func (s *UpstreamServer) SessionInfos() []UpstreamSessionInfo {
+	snapshots := s.server.Sessions()
+	sm := s.server.SessionManager()
+	subm := s.server.SubscriptionManager()
+	result := make([]UpstreamSessionInfo, 0, len(snapshots))
+	for _, snap := range snapshots {
+		info := UpstreamSessionInfo{
+			Snapshot:       snap,
+			Attached:       snap.SecureChannelID != 0,
+			SecurityPolicy: shortSecurityPolicy(snap.SecurityPolicyURI),
+			SecurityMode:   snap.SecurityMode.String(),
+			TimeoutMs:      snap.Timeout,
+		}
+		if sm != nil {
+			if sess, ok := sm.GetBySessionID(snap.SessionID); ok && sess != nil {
+				info.AuthMechanism, info.UserID = sessionUserIdentityInfo(sess.UserIdentity())
+				if subm != nil {
+					subs := subm.GetBySession(sess)
+					info.SubscriptionCount = len(subs)
+					for _, sub := range subs {
+						info.MonitoredItemCount += sub.ItemCount()
+					}
+				}
+			}
+		}
+		result = append(result, info)
+	}
+	return result
+}
+
+// SessionClientInfo returns the client session name and remote peer address for
+// one session using only the Server.Sessions() snapshot, avoiding any lock or
+// iteration over SubscriptionManager.
+func (s *UpstreamServer) SessionClientInfo(sessionID string) (clientName, remoteAddr string, ok bool) {
+	if sessionID == "" {
+		return "", "", false
+	}
+	for _, snap := range s.server.Sessions() {
+		if fmt.Sprint(snap.SessionID) == sessionID {
+			return snap.SessionName, snap.RemoteAddress, true
+		}
+	}
+	return "", "", false
+}
+
+func shortSecurityPolicy(uri string) string {
+	return strings.TrimSpace(strings.TrimPrefix(uri, "http://opcfoundation.org/UA/SecurityPolicy#"))
+}
+
+func sessionUserIdentityInfo(identity any) (mechanism, userID string) {
+	switch ui := identity.(type) {
+	case awu.UserNameIdentity:
+		return "UserName", ui.UserName
+	case awu.X509Identity:
+		return "X509", "<certificate>"
+	case awu.IssuedIdentity:
+		return "Issued", "<issued>"
+	default:
+		return "Anonymous", "<anonymous>"
+	}
+}
+
 func (s *UpstreamServer) SubscriptionCount() int {
 	return s.server.SubscriptionManager().Len()
 }
@@ -521,13 +717,88 @@ func (s *UpstreamServer) SubscriptionDiagnostics() []awu.SubscriptionDiagnostics
 
 func (s *UpstreamServer) handleSessionEvent(event awserver.SessionEvent) {
 	sessionID := fmt.Sprint(event.Session.SessionID)
+	kind := sessionEventKindText(event.Kind)
+	level := slog.LevelInfo
+	if event.Kind == awserver.SessionDetached || (event.Kind == awserver.SessionClosed && event.Reason == awserver.SessionCloseReasonTimeout) {
+		level = slog.LevelWarn
+	}
+	attrs := []any{
+		"event", kind,
+		"session_id", sessionID,
+		"session_name", event.Session.SessionName,
+		"client_application_uri", event.Session.ClientApplicationURI,
+		"remote_address", event.Session.RemoteAddress,
+		"channel_id", event.Session.SecureChannelID,
+		"old_channel_id", event.OldChannelID,
+		"endpoint_url", event.Session.EndpointURL,
+		"security_policy", event.Session.SecurityPolicyURI,
+		"security_mode", event.Session.SecurityMode.String(),
+		"session_timeout_ms", event.Session.Timeout,
+		"session_created_at", event.Session.CreatedAt,
+		"last_access_at", event.Session.LastAccess,
+	}
+	if event.Kind == awserver.SessionClosed {
+		attrs = append(attrs, "close_reason", sessionCloseReasonText(event.Reason))
+	}
+	slog.Log(context.Background(), level, "OPC Session lifecycle", attrs...)
+
+	var err error
 	switch event.Kind {
 	case awserver.SessionActivated, awserver.SessionAttached:
-		_ = s.backend.OpenSession(sessionID)
+		err = s.backend.OpenSession(sessionID)
 	case awserver.SessionDetached:
-		_ = s.backend.TouchSession(sessionID)
+		err = s.backend.TouchSession(sessionID)
 	case awserver.SessionClosed:
 		s.backend.CloseSession(sessionID)
+	}
+	if err != nil {
+		if event.Kind == awserver.SessionDetached && (errors.Is(err, domain.ErrSessionClosed) || errors.Is(err, domain.ErrNotFound)) {
+			slog.Debug("OPC Session detach raced with session close",
+				"event", kind,
+				"session_id", sessionID,
+				"remote_address", event.Session.RemoteAddress,
+				"error", err,
+			)
+			return
+		}
+		slog.Error("OPC Session lifecycle synchronization failed",
+			"event", kind,
+			"session_id", sessionID,
+			"remote_address", event.Session.RemoteAddress,
+			"error", err,
+		)
+	}
+}
+
+func sessionEventKindText(kind awserver.SessionEventKind) string {
+	switch kind {
+	case awserver.SessionCreated:
+		return "created"
+	case awserver.SessionActivated:
+		return "activated"
+	case awserver.SessionAttached:
+		return "attached"
+	case awserver.SessionDetached:
+		return "detached"
+	case awserver.SessionClosed:
+		return "closed"
+	default:
+		return fmt.Sprintf("unknown_%d", kind)
+	}
+}
+
+func sessionCloseReasonText(reason awserver.SessionCloseReason) string {
+	switch reason {
+	case awserver.SessionCloseReasonNone:
+		return "none"
+	case awserver.SessionCloseReasonClient:
+		return "client"
+	case awserver.SessionCloseReasonTimeout:
+		return "timeout"
+	case awserver.SessionCloseReasonServerShutdown:
+		return "server_shutdown"
+	default:
+		return fmt.Sprintf("unknown_%d", reason)
 	}
 }
 

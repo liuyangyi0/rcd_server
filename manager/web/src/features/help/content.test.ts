@@ -81,7 +81,7 @@ describe('bundled help contracts', () => {
     expect(platform.category).toBe('软件维护升级');
     for (const phrase of ['上传软件包', '首次安装', '恢复', '命令记录', '人为停止', 'command_interval_ms']) expect(all).toContain(phrase);
     expect(new Set(helpTopics.map((topic) => topic.id)).size).toBe(helpTopics.length);
-    for (const topic of helpTopics) for (const link of topic.links) expect(link.to).toMatch(/^\/(settings|sources|communication|points|groups|calculations|commands|device-versions|lower-logs|operations|flow)?$/);
+    for (const topic of helpTopics) for (const link of topic.links) expect(link.to).toMatch(/^\/(settings|workbench|sources|communication|points|groups|calculations|commands|device-versions|lower-logs|operations|flow)?$/);
   });
 
   it('matches the complete original receive/send node names and types in the client guide', () => {

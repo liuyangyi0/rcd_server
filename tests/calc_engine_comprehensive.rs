@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rcd_server::calc_engine::config::{load_calc_config, CalcRule};
 use rcd_server::calc_engine::engine::CalcEngine;
 use rcd_server::calc_engine::evaluator::{evaluate, EvalError, EvalValue};
-use rcd_server::calc_engine::parser::{extract_variables, parse};
+use rcd_server::calc_engine::parser::{extract_variables, parse, MAX_EXPR_DEPTH};
 use rcd_server::calc_engine::runner::CalcRunner;
 use rcd_server::calc_engine::tokenizer::{tokenize, Token};
 use rcd_server::model::{DeviceStatus, Value};
@@ -402,6 +402,95 @@ fn runner_accumulates_mixed_model_values_across_updates() {
     let third = runner.on_update(&status(&[("ready", Value::Bool(true))]));
     assert_eq!(result_value(&third, "selected"), Value::Float(9.5));
     assert_eq!(result_value(&third, "ready_as_uint"), Value::UInt(1));
+}
+
+#[test]
+fn comprehensive_non_finite_shift_depth_and_scientific_notation_regressions() {
+    // 1. 科学计数法与 KKS 标识符并存
+    assert_eq!(eval("1.0e-3 * 1000", &[]).unwrap(), EvalValue::Float(1.0));
+    assert_eq!(
+        eval("1e+3 + 2.5E+2", &[]).unwrap(),
+        EvalValue::Float(1250.0)
+    );
+    assert_eq!(
+        eval(
+            "1E01 + 10LCA01CP001 + 1CYE01",
+            &[
+                ("1E01", EvalValue::Int(1)),
+                ("10LCA01CP001", EvalValue::Int(2)),
+                ("1CYE01", EvalValue::Int(3)),
+            ]
+        )
+        .unwrap(),
+        EvalValue::Int(6)
+    );
+    assert!(tokenize("1.2abc").is_err());
+
+    // 2. 非有限浮点值必须 Fail-Fast，且 CalcEngine 降质输出默认值
+    assert!(matches!(
+        eval("IF(x, 1, 2)", &[("x", EvalValue::Float(f64::NAN))]),
+        Err(EvalError::InvalidFloat(_))
+    ));
+    assert!(matches!(
+        eval("(1.0e308 * 2.0) > 0", &[]),
+        Err(EvalError::InvalidFloat(_))
+    ));
+    let engine = CalcEngine::new(vec![
+        bounded_rule("nan_gate", "bool", "x > 0", 0.0, 1.0, 0.0),
+        bounded_rule(
+            "inf_cmp",
+            "bool",
+            "(1.0e308 * 2.0) == (1.0e308 * 2.0)",
+            0.0,
+            1.0,
+            0.0,
+        ),
+    ])
+    .unwrap();
+    let quality = engine.run_cycle_with_quality(
+        &vars(&[("x", EvalValue::Float(f64::NAN))]),
+        &HashMap::from([("x".to_string(), true)]),
+    );
+    assert_eq!(
+        quality[0],
+        ("nan_gate".to_string(), Value::Bool(false), false)
+    );
+    assert_eq!(
+        quality[1],
+        ("inf_cmp".to_string(), Value::Bool(false), false)
+    );
+
+    // 3. 移位越界与 i64 精度边界
+    assert!(matches!(eval("1 << 64", &[]), Err(EvalError::TypeError(_))));
+    assert!(matches!(
+        eval("1 << 4294967296", &[]),
+        Err(EvalError::TypeError(_))
+    ));
+    assert!(matches!(
+        eval("x & 1", &[("x", EvalValue::Float((1u64 << 63) as f64))]),
+        Err(EvalError::TypeError(_))
+    ));
+    assert_eq!(
+        eval("9007199254740993 > 9007199254740992", &[]).unwrap(),
+        EvalValue::Bool(true)
+    );
+
+    // 4. 深度超限拒绝，防止栈溢出
+    let too_deep = format!(
+        "{}1{}",
+        "(".repeat(MAX_EXPR_DEPTH),
+        ")".repeat(MAX_EXPR_DEPTH)
+    );
+    assert!(parse(tokenize(&too_deep).unwrap()).is_err());
+
+    // 5. 空 kks_calc 规则跳过
+    let engine_non_empty = CalcEngine::new(vec![
+        rule("   ", "uint", "1"),
+        rule("valid_out", "uint", "a + 1"),
+    ])
+    .unwrap();
+    assert_eq!(engine_non_empty.output_names(), vec!["valid_out"]);
+    assert!(engine_non_empty.required_base_variable_set().contains("a"));
 }
 
 #[test]

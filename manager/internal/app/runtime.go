@@ -157,6 +157,7 @@ type Runtime struct {
 	statusPersistWake    chan struct{}
 	refreshCalculations  func([]string)
 	sessionViews         func() map[string]api.SessionView
+	sessionClientInfoFn  func(string) (string, string, bool)
 	subscriptionCount    func() int
 
 	running atomic.Bool
@@ -678,6 +679,12 @@ func (r *Runtime) retentionSweeper() {
 	}
 }
 
+func (r *Runtime) SetSessionClientInfoHandler(handler func(string) (string, string, bool)) {
+	r.mu.Lock()
+	r.sessionClientInfoFn = handler
+	r.mu.Unlock()
+}
+
 func (r *Runtime) SetSessionViewHandler(handler func() map[string]api.SessionView) {
 	r.mu.Lock()
 	r.sessionViews = handler
@@ -975,7 +982,7 @@ func (r *Runtime) onCatalog(sourceID string, generation uint64, discovered domai
 			slog.Error("persist catalog", "source_id", catalog.SourceID, "error", err)
 		}
 	}
-	if err := r.routes.ApplyConfiguration(groups, sources); err != nil {
+	if _, err := r.routes.ApplyConfiguration(groups, sources); err != nil {
 		slog.Error("apply catalog selection state", "error", err)
 	}
 	changedSources := []string{sourceID}
@@ -1126,7 +1133,7 @@ func (r *Runtime) isolateRejectedCatalog(sourceID string, generation uint64, dis
 	status.UpdatedAt = time.Now().UTC()
 	r.statuses[sourceID] = status
 	r.mu.Unlock()
-	if err := r.routes.ApplyConfiguration(groups, sources); err != nil {
+	if _, err := r.routes.ApplyConfiguration(groups, sources); err != nil {
 		slog.Error("isolate rejected catalog route", "source_id", sourceID, "error", err)
 	}
 	if !statusExisted || lowerStatusControlChanged(previousStatus, status) {
@@ -1385,4 +1392,17 @@ func catalogSlice(catalogs map[string]domain.SourceCatalog) []domain.SourceCatal
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].SourceID < result[j].SourceID })
 	return result
+}
+
+func (r *Runtime) emitSessionRouteChanges(changes []domain.SessionRouteChange) {
+	for _, change := range changes {
+		r.queueSessionRefresh(change.SessionID, change.Route.GroupID)
+		r.broker.Publish(api.Event{
+			Type:      "selection.changed",
+			SessionID: change.SessionID,
+			GroupID:   change.Route.GroupID,
+			Revision:  change.Route.Revision,
+			Data:      change,
+		})
+	}
 }

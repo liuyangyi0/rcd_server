@@ -142,6 +142,14 @@ func NewRulesBasedRolesProvider(rules []IdentityMappingRule) RolesProvider {
 // GetRoles ...
 func (p *RulesBasedRolesProvider) GetRoles(userIdentity any, applicationURI string, endpointURL string) ([]ua.NodeID, error) {
 	roles := []ua.NodeID{}
+	seen := make(map[ua.NodeID]struct{})
+	addRole := func(roleID ua.NodeID) {
+		if _, exists := seen[roleID]; exists {
+			return
+		}
+		seen[roleID] = struct{}{}
+		roles = append(roles, roleID)
+	}
 	for _, rule := range p.identityMappingRules {
 		ok := rule.ApplicationsExclude // true means the following applications should be excluded
 		for _, uri := range rule.Applications {
@@ -151,7 +159,7 @@ func (p *RulesBasedRolesProvider) GetRoles(userIdentity any, applicationURI stri
 			}
 		}
 		if !ok {
-			break // continue with next rule
+			continue // continue with next rule
 		}
 		ok = rule.EndpointsExclude // true means the following endpoints should be excluded
 		for _, ep := range rule.Endpoints {
@@ -161,47 +169,39 @@ func (p *RulesBasedRolesProvider) GetRoles(userIdentity any, applicationURI stri
 			}
 		}
 		if !ok {
-			break // continue with next role
+			continue // continue with next rule
 		}
 		for _, identity := range rule.Identities {
-
 			switch id := userIdentity.(type) {
 			case ua.AnonymousIdentity:
 				if identity.CriteriaType == ua.IdentityCriteriaTypeAnonymous {
-					roles = append(roles, rule.NodeID)
-					break // continue with next identity
+					addRole(rule.NodeID)
 				}
 
 			case ua.UserNameIdentity:
 				if identity.CriteriaType == ua.IdentityCriteriaTypeAuthenticatedUser {
-					roles = append(roles, rule.NodeID)
-					break // continue with next identity
-				}
-				if identity.CriteriaType == ua.IdentityCriteriaTypeUserName && identity.Criteria == id.UserName {
-					roles = append(roles, rule.NodeID)
-					break // continue with next identity
+					addRole(rule.NodeID)
+				} else if identity.CriteriaType == ua.IdentityCriteriaTypeUserName && identity.Criteria == id.UserName {
+					addRole(rule.NodeID)
 				}
 
 			case ua.X509Identity:
 				if identity.CriteriaType == ua.IdentityCriteriaTypeAuthenticatedUser {
-					roles = append(roles, rule.NodeID)
-					break // continue with next identity
-				}
-				thumbprint := fmt.Sprintf("%x", sha1.Sum([]byte(id.Certificate)))
-				if identity.CriteriaType == ua.IdentityCriteriaTypeThumbprint && identity.Criteria == thumbprint {
-					roles = append(roles, rule.NodeID)
-					break // continue with next identity
+					addRole(rule.NodeID)
+				} else {
+					thumbprint := fmt.Sprintf("%x", sha1.Sum([]byte(id.Certificate)))
+					if identity.CriteriaType == ua.IdentityCriteriaTypeThumbprint && identity.Criteria == thumbprint {
+						addRole(rule.NodeID)
+					}
 				}
 
 			case ua.IssuedIdentity:
 				if identity.CriteriaType == ua.IdentityCriteriaTypeAuthenticatedUser {
-					roles = append(roles, rule.NodeID)
-					break // continue with next identity
+					addRole(rule.NodeID)
 				}
 
 			default:
 				return nil, ua.BadUserAccessDenied
-
 			}
 		}
 	}

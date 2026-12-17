@@ -45,20 +45,81 @@ def build_poll_frame(device_id: int, data_len: int) -> bytes:
     return frame + bytes([compute_crc(frame)])
 
 
+def validate_fuzz_params(
+    port: str,
+    baud: int,
+    device_id: int,
+    data_len: int,
+    delay_ms: int,
+    rounds: int,
+) -> tuple[str, int, int, int, int, int]:
+    """校验用户输入的串口与模糊测试参数。"""
+    if not port or not str(port).strip():
+        raise ValueError('请选择串口')
+    if baud <= 0:
+        raise ValueError('波特率必须大于 0')
+    if not (0 <= device_id <= 255):
+        raise ValueError('设备ID范围: 0-255')
+    if not (0 <= data_len <= 255):
+        raise ValueError('数据长度范围: 0-255')
+    if delay_ms < 0:
+        raise ValueError('帧间延迟不能小于 0')
+    if rounds < 1:
+        raise ValueError('随机轮次必须大于等于 1')
+    return str(port).strip(), baud, device_id, data_len, delay_ms, rounds
+
+
 def is_valid_status_response(data: Optional[bytes], device_id: int, data_len: int) -> bool:
-    """验证设备状态响应的地址、命令、长度和校验和。"""
+    """验证设备状态响应的地址、命令、长度和校验和。
+
+    对齐 RCD 协议实际响应：
+    - 地址允许 `0x00`（主机地址）或目标 `device_id`；
+    - 帧总长满足 `len(data) == frame[2] + 5`；
+    - 兼容两种已部署的 `data_len` 口径：`frame[2] == data_len`（总长 `data_len + 5`）
+      与 `frame[2] + 1 == data_len`（总长 `data_len + 4`）；
+    - 拒绝全零帧与校验和错误帧。
+    """
     if not data or len(data) < 5:
         return False
+    if not any(data):
+        return False
 
-    declared_status_len = data[2] + 1
-    expected_frame_len = data[2] + 5
+    wire_len = data[2]
+    expected_frame_len = wire_len + 5
+    len_matches = wire_len == data_len or wire_len + 1 == data_len
     return (
-        data[0] == device_id
+        data[0] in (0x00, device_id)
         and data[1] == READ_STATUS
-        and declared_status_len == data_len
+        and len_matches
         and len(data) == expected_frame_len
         and compute_crc(data[:-1]) == data[-1]
     )
+
+
+def write_serial_frame(
+    ser: serial.Serial,
+    data: bytes,
+    baud: int,
+    mark_space_parity: bool = False,
+) -> None:
+    """按普通 8N1 或 9 位 Mark/Space 校验发送完整帧。"""
+    if not data:
+        return
+    if not mark_space_parity:
+        ser.write(data)
+        ser.flush()
+        return
+
+    # 9 位地址帧：首字节用 Mark 校验，随后切回 Space 校验发送剩余负载并等待应答。
+    ser.parity = serial.PARITY_MARK
+    time.sleep(0.025)
+    ser.write(data[:1])
+    ser.flush()
+    time.sleep(0.025 + 12.0 / max(baud, 1))
+    ser.parity = serial.PARITY_SPACE
+    if len(data) > 1:
+        ser.write(data[1:])
+        ser.flush()
 
 
 def format_hex(data: bytes) -> str:
@@ -121,7 +182,7 @@ TEST_CATEGORIES = [
 class FuzzRunner:
     def __init__(self, port_name: str, baud: int, device_id: int, data_len: int,
                  delay_ms: int, rounds: int, log_queue: queue.Queue,
-                 progress_callback=None):
+                 progress_callback=None, mark_space_parity: bool = False):
         self.port_name = port_name
         self.baud = baud
         self.device_id = device_id
@@ -130,6 +191,7 @@ class FuzzRunner:
         self.rounds = rounds
         self.log_queue = log_queue
         self.progress_callback = progress_callback
+        self.mark_space_parity = bool(mark_space_parity)
         self.port: Optional[serial.Serial] = None
         self.results: list[TestResult] = []
         self.summaries: dict[str, CategorySummary] = {}
@@ -150,24 +212,28 @@ class FuzzRunner:
 
     def open_port(self) -> bool:
         try:
+            initial_parity = serial.PARITY_SPACE if self.mark_space_parity else serial.PARITY_NONE
             self.port = serial.Serial(
                 port=self.port_name,
                 baudrate=self.baud,
                 bytesize=serial.EIGHTBITS,
                 stopbits=serial.STOPBITS_ONE,
-                parity=serial.PARITY_NONE,
+                parity=initial_parity,
                 timeout=DEFAULT_TIMEOUT,
                 write_timeout=1.0,
             )
-            self.log(f'串口 {self.port_name} 已打开 (波特率: {self.baud})')
+            mode_label = 'Mark/Space (9位)' if self.mark_space_parity else 'None (8N1)'
+            self.log(f'串口 {self.port_name} 已打开 (波特率: {self.baud}, 校验: {mode_label})')
             return True
-        except serial.SerialException as e:
+        except (serial.SerialException, ValueError, OSError) as e:
             self.log(f'串口打开失败: {e}', 'ERROR')
             return False
 
     def close_port(self):
-        if self.port and self.port.is_open:
-            self.port.close()
+        port = self.port
+        self.port = None
+        if port and port.is_open:
+            port.close()
             self.log('串口已关闭')
 
     def flush_buffers(self):
@@ -181,8 +247,7 @@ class FuzzRunner:
         old_timeout = self.port.timeout
         try:
             self.flush_buffers()
-            self.port.write(data)
-            self.port.flush()
+            write_serial_frame(self.port, data, self.baud, self.mark_space_parity)
             if read_timeout is not None:
                 self.port.timeout = read_timeout
             resp = self.port.read(1024)
@@ -199,10 +264,18 @@ class FuzzRunner:
             return None
         try:
             self.flush_buffers()
-            for b in data:
+            for idx, b in enumerate(data):
+                if self.mark_space_parity:
+                    if idx == 0:
+                        self.port.parity = serial.PARITY_MARK
+                        time.sleep(0.025)
+                    elif idx == 1:
+                        self.port.parity = serial.PARITY_SPACE
                 self.port.write(bytes([b]))
                 self.port.flush()
                 time.sleep(byte_delay_ms / 1000.0)
+            if self.mark_space_parity and len(data) == 1:
+                self.port.parity = serial.PARITY_SPACE
             resp = self.port.read(1024)
             return resp if resp else None
         except serial.SerialException as e:
@@ -296,22 +369,21 @@ class FuzzRunner:
         return total
 
     def run_categories(self, categories: list[str]):
-        self._stop_event.clear()
-        self.results.clear()
-        self.summaries.clear()
-        self._current_step = 0
-        self._total_steps = self._estimate_total_steps(categories)
-
-        for cat_id, cat_name in TEST_CATEGORIES:
-            if cat_id in categories:
-                self.summaries[cat_id] = CategorySummary(cat_id, cat_name)
-
-        if not self.open_port():
-            self.log_queue.put(('DONE', False))
-            return
-
         completed = False
         try:
+            self._stop_event.clear()
+            self.results.clear()
+            self.summaries.clear()
+            self._current_step = 0
+            self._total_steps = self._estimate_total_steps(categories)
+
+            for cat_id, cat_name in TEST_CATEGORIES:
+                if cat_id in categories:
+                    self.summaries[cat_id] = CategorySummary(cat_id, cat_name)
+
+            if not self.open_port():
+                return
+
             for cat_id in categories:
                 if self.stopped:
                     break
@@ -322,9 +394,14 @@ class FuzzRunner:
                     func()
                     self.log(f'===== 完成: {dict(TEST_CATEGORIES)[cat_id]} =====', 'HEADER')
             completed = not self.stopped
+        except Exception as e:
+            self.log(f'测试执行异常: {e}', 'ERROR')
+            completed = False
         finally:
             try:
                 self.close_port()
+            except Exception as e:
+                self.log(f'关闭串口异常: {e}', 'ERROR')
             finally:
                 self.log_queue.put(('DONE', completed))
 
@@ -479,8 +556,7 @@ class FuzzRunner:
             for i in range(100):
                 if self.stopped:
                     return
-                self.port.write(frame)
-            self.port.flush()
+                write_serial_frame(self.port, frame, self.baud, self.mark_space_parity)
         except serial.SerialException as e:
             self.log(f'[rapid_fire] 写入错误: {e}', 'ERROR')
             send_ok = False
@@ -527,8 +603,7 @@ class FuzzRunner:
             self.flush_buffers()
             t0 = time.monotonic()
             try:
-                self.port.write(frame[:half])
-                self.port.flush()
+                write_serial_frame(self.port, frame[:half], self.baud, self.mark_space_parity)
                 time.sleep(d / 1000.0)
                 self.port.write(frame[half:])
                 self.port.flush()
@@ -631,6 +706,8 @@ class FuzzApp:
         self.runner: Optional[FuzzRunner] = None
         self.test_thread: Optional[threading.Thread] = None
         self.category_vars: dict[str, tk.BooleanVar] = {}
+        self._running = False
+        self._detecting = False
 
         self._build_ui()
         self._poll_log_queue()
@@ -671,6 +748,12 @@ class FuzzApp:
         ttk.Label(row1, text='随机轮次:').pack(side='left')
         self.rounds_var = tk.StringVar(value='10')
         ttk.Entry(row1, textvariable=self.rounds_var, width=5).pack(side='left', padx=(2, 10))
+
+        self.mark_space_var = tk.BooleanVar(value=False)
+        self.mark_space_cb = ttk.Checkbutton(
+            row1, text='9位 Mark/Space 校验', variable=self.mark_space_var
+        )
+        self.mark_space_cb.pack(side='left', padx=(4, 10))
 
         self._refresh_ports()
 
@@ -744,8 +827,8 @@ class FuzzApp:
         self.result_tree.tag_configure('dead', background='#FFD0D0')
         self.result_tree.tag_configure('alive', background='#D0FFD0')
 
-        export_btn = ttk.Button(result_frame, text='导出报告', command=self._export_report)
-        export_btn.pack(anchor='e', pady=(4, 0))
+        self.export_btn = ttk.Button(result_frame, text='导出报告', command=self._export_report)
+        self.export_btn.pack(anchor='e', pady=(4, 0))
 
     def _refresh_ports(self):
         ports = [p.device for p in serial.tools.list_ports.comports()]
@@ -767,40 +850,41 @@ class FuzzApp:
     def _validate_inputs(self) -> Optional[tuple]:
         try:
             port = self.port_var.get()
-            if not port:
-                raise ValueError('请选择串口')
             baud = int(self.baud_var.get())
             device_id = int(self.devid_var.get())
             data_len = int(self.datalen_var.get())
             delay_ms = int(self.delay_var.get())
             rounds = int(self.rounds_var.get())
-            if not (0 <= device_id <= 255):
-                raise ValueError('设备ID范围: 0-255')
-            if not (0 <= data_len <= 255):
-                raise ValueError('数据长度范围: 0-255')
-            return port, baud, device_id, data_len, delay_ms, rounds
+            return validate_fuzz_params(port, baud, device_id, data_len, delay_ms, rounds)
         except ValueError as e:
             messagebox.showerror('参数错误', str(e))
             return None
 
     def _detect_device(self):
+        if self._running or self._detecting:
+            return
         params = self._validate_inputs()
         if not params:
             return
         port, baud, device_id, data_len, _, _ = params
+        mark_space = bool(self.mark_space_var.get())
+
+        self._detecting = True
+        self.start_btn.config(state='disabled')
+        self.detect_btn.config(state='disabled')
+        self.export_btn.config(state='disabled')
 
         def detect():
             try:
-                ser = serial.Serial(port, baud, bytesize=serial.EIGHTBITS,
-                                    stopbits=serial.STOPBITS_ONE, parity=serial.PARITY_NONE,
-                                    timeout=DEFAULT_TIMEOUT)
-                frame = build_poll_frame(device_id, data_len)
-                self.log_queue.put(('INFO', f'检测设备: TX {format_hex(frame)}'))
-                ser.reset_input_buffer()
-                ser.write(frame)
-                ser.flush()
-                resp = ser.read(1024)
-                ser.close()
+                initial_parity = serial.PARITY_SPACE if mark_space else serial.PARITY_NONE
+                with serial.Serial(port, baud, bytesize=serial.EIGHTBITS,
+                                   stopbits=serial.STOPBITS_ONE, parity=initial_parity,
+                                   timeout=DEFAULT_TIMEOUT) as ser:
+                    frame = build_poll_frame(device_id, data_len)
+                    self.log_queue.put(('INFO', f'检测设备: TX {format_hex(frame)}'))
+                    ser.reset_input_buffer()
+                    write_serial_frame(ser, frame, baud, mark_space)
+                    resp = ser.read(1024)
                 if is_valid_status_response(resp, device_id, data_len):
                     self.log_queue.put(('SUCCESS', f'设备在线! RX: {format_hex(resp)}'))
                 elif resp:
@@ -810,16 +894,29 @@ class FuzzApp:
                     ))
                 else:
                     self.log_queue.put(('ERROR', '设备无响应 (超时)'))
-            except serial.SerialException as e:
+            except (serial.SerialException, ValueError, OSError) as e:
                 self.log_queue.put(('ERROR', f'检测失败: {e}'))
+            except Exception as e:
+                self.log_queue.put(('ERROR', f'检测异常: {e}'))
+            finally:
+                self.log_queue.put(('DETECT_DONE', None))
 
         threading.Thread(target=detect, daemon=True).start()
+
+    def _on_detect_done(self):
+        self._detecting = False
+        if not self._running:
+            self.start_btn.config(state='normal')
+            self.detect_btn.config(state='normal')
+            self.export_btn.config(state='normal')
 
     def _update_progress(self, current: int, total: int):
         # FuzzRunner 在后台线程调用此回调；Tk 控件只能由主线程更新。
         self.log_queue.put(('PROGRESS', (current, total)))
 
     def _start_test(self):
+        if self._running or self._detecting:
+            return
         params = self._validate_inputs()
         if not params:
             return
@@ -829,10 +926,13 @@ class FuzzApp:
             return
 
         port, baud, device_id, data_len, delay_ms, rounds = params
+        mark_space = bool(self.mark_space_var.get())
 
+        self._running = True
         self.start_btn.config(state='disabled')
         self.stop_btn.config(state='normal')
         self.detect_btn.config(state='disabled')
+        self.export_btn.config(state='disabled')
         self.progress_var.set(0)
         self.progress_label.config(text='0%')
 
@@ -843,8 +943,17 @@ class FuzzApp:
         for item in self.result_tree.get_children():
             self.result_tree.delete(item)
 
-        self.runner = FuzzRunner(port, baud, device_id, data_len, delay_ms, rounds,
-                                 self.log_queue, self._update_progress)
+        self.runner = FuzzRunner(
+            port,
+            baud,
+            device_id,
+            data_len,
+            delay_ms,
+            rounds,
+            self.log_queue,
+            self._update_progress,
+            mark_space_parity=mark_space,
+        )
 
         def run():
             self.runner.run_categories(categories)
@@ -858,9 +967,11 @@ class FuzzApp:
             self.log_queue.put(('ERROR', '用户停止测试'))
 
     def _on_test_done(self, completed: bool):
+        self._running = False
         self.start_btn.config(state='normal')
         self.stop_btn.config(state='disabled')
         self.detect_btn.config(state='normal')
+        self.export_btn.config(state='normal')
         if completed:
             self.progress_var.set(100)
             self.progress_label.config(text='100%')
@@ -896,6 +1007,9 @@ class FuzzApp:
                 if level == 'DONE':
                     self._on_test_done(bool(msg))
                     continue
+                if level == 'DETECT_DONE':
+                    self._on_detect_done()
+                    continue
                 if level == 'PROGRESS':
                     current, total = msg
                     if total > 0:
@@ -912,6 +1026,8 @@ class FuzzApp:
         self.root.after(50, self._poll_log_queue)
 
     def _export_report(self):
+        if self._running or self._detecting:
+            return
         if not self.runner or not self.runner.summaries:
             messagebox.showinfo('提示', '暂无测试结果可导出')
             return
@@ -928,7 +1044,8 @@ class FuzzApp:
             f.write('=' * 60 + '\n')
             f.write('  下位机健壮性测试报告\n')
             f.write(f'  时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}\n')
-            f.write(f'  端口: {self.port_var.get()}  波特率: {self.baud_var.get()}\n')
+            parity_label = 'Mark/Space (9位)' if self.runner.mark_space_parity else 'None (8N1)'
+            f.write(f'  端口: {self.port_var.get()}  波特率: {self.baud_var.get()}  校验: {parity_label}\n')
             f.write(f'  设备ID: {self.devid_var.get()}  数据长度: {self.datalen_var.get()}\n')
             f.write('=' * 60 + '\n\n')
 

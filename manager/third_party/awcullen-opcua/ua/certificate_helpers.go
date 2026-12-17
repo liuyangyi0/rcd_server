@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,7 +174,7 @@ func ValidateCertificate(certificates []*x509.Certificate, keyUsages []x509.ExtK
 				// check certificate usage
 				useValid := false
 				if j == 0 { // is leaf
-					outer2:
+				outer2:
 					for _, eku := range c.ExtKeyUsage {
 						for _, ku := range keyUsages {
 							if eku == ku {
@@ -231,30 +232,47 @@ func ValidateCertificate(certificates []*x509.Certificate, keyUsages []x509.ExtK
 // readCertificates reads certificates from path.
 // Path may be to a file, comma-separated list of files, or directory.
 func readCertificates(path string) ([]*x509.Certificate, error) {
-	fi, err := os.Stat(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
 	}
 	files := make([]string, 0, 16)
-	if fi != nil && fi.IsDir() {
-		fis, err := os.ReadDir(path)
-		if err != nil {
-			return nil, err
-		}
-		for _, fi := range fis {
-			files = append(files, filepath.Join(path, fi.Name()))
+	if strings.Contains(path, ",") {
+		for _, part := range strings.Split(path, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			if stat, statErr := os.Stat(trimmed); statErr == nil && stat.IsDir() {
+				continue
+			}
+			files = append(files, trimmed)
 		}
 	} else {
-		files = strings.Split(path, ",")
-		for i := range files {
-			files[i] = strings.TrimSpace(files[i])
+		fi, err := os.Stat(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		if fi != nil && fi.IsDir() {
+			fis, err := os.ReadDir(path)
+			if err != nil {
+				return nil, err
+			}
+			for _, entry := range fis {
+				if entry.IsDir() {
+					continue
+				}
+				files = append(files, filepath.Join(path, entry.Name()))
+			}
+		} else {
+			files = append(files, strings.TrimSpace(path))
 		}
 	}
 	list := make([]*x509.Certificate, 0, 16)
 	for _, f := range files {
 		buf, err := os.ReadFile(f)
 		if err != nil {
-			return nil, err
+			log.Printf("Skipping unreadable certificate file %q: %v\n", f, err)
+			continue
 		}
 		for len(buf) > 0 {
 			var block *pem.Block
@@ -279,30 +297,47 @@ func readCertificates(path string) ([]*x509.Certificate, error) {
 // readRevocationLists reads certificate revocation lists from path.
 // Path may be to a file, comma-separated list of files, or directory.
 func readRevocationLists(path string) ([]*x509.RevocationList, error) {
-	fi, err := os.Stat(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
 	}
 	files := make([]string, 0, 16)
-	if fi != nil && fi.IsDir() {
-		fis, err := os.ReadDir(path)
-		if err != nil {
-			return nil, err
-		}
-		for _, fi := range fis {
-			files = append(files, filepath.Join(path, fi.Name()))
+	if strings.Contains(path, ",") {
+		for _, part := range strings.Split(path, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			if stat, statErr := os.Stat(trimmed); statErr == nil && stat.IsDir() {
+				continue
+			}
+			files = append(files, trimmed)
 		}
 	} else {
-		files = strings.Split(path, ",")
-		for i := range files {
-			files[i] = strings.TrimSpace(files[i])
+		fi, err := os.Stat(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		if fi != nil && fi.IsDir() {
+			fis, err := os.ReadDir(path)
+			if err != nil {
+				return nil, err
+			}
+			for _, entry := range fis {
+				if entry.IsDir() {
+					continue
+				}
+				files = append(files, filepath.Join(path, entry.Name()))
+			}
+		} else {
+			files = append(files, strings.TrimSpace(path))
 		}
 	}
 	list := make([]*x509.RevocationList, 0, 16)
 	for _, f := range files {
 		buf, err := os.ReadFile(f)
 		if err != nil {
-			return nil, err
+			log.Printf("Skipping unreadable CRL file %q: %v\n", f, err)
+			continue
 		}
 		for len(buf) > 0 {
 			var block *pem.Block
@@ -329,32 +364,45 @@ func isSelfSigned(certificate *x509.Certificate) bool {
 	return bytes.Equal(certificate.RawIssuer, certificate.RawSubject)
 }
 
-// checkRevocation returns error if certificate was revoked, or revokation list was not found.
+// checkRevocation returns error if certificate was revoked, or revocation list was not found.
 func checkRevocation(chain []*x509.Certificate, index int, crls []*x509.RevocationList, suppressCertificateRevocationUnknown bool) error {
 	if index+1 >= len(chain) {
 		return nil
 	}
-	flag := false
+	foundValidCRL := false
 	cert := chain[index]
 	issuer := chain[index+1]
 	isLeaf := index == 0
+	now := time.Now()
 	for _, crl := range crls {
-		if time.Now().Before(crl.NextUpdate) {
-			if err := crl.CheckSignatureFrom(issuer); err == nil {
-				flag = true
-				for _, c := range crl.RevokedCertificates {
-					if c.SerialNumber.Cmp(cert.SerialNumber) == 0 {
-						if isLeaf {
-							return BadCertificateRevoked
-						}
-						return BadCertificateIssuerRevoked
-					}
+		if crl == nil {
+			continue
+		}
+		if !crl.NextUpdate.IsZero() && !now.Before(crl.NextUpdate) {
+			continue
+		}
+		if err := crl.CheckSignatureFrom(issuer); err != nil {
+			continue
+		}
+		foundValidCRL = true
+		for _, c := range crl.RevokedCertificateEntries {
+			if c.SerialNumber != nil && c.SerialNumber.Cmp(cert.SerialNumber) == 0 {
+				if isLeaf {
+					return BadCertificateRevoked
 				}
-				break
+				return BadCertificateIssuerRevoked
+			}
+		}
+		for _, c := range crl.RevokedCertificates {
+			if c.SerialNumber != nil && c.SerialNumber.Cmp(cert.SerialNumber) == 0 {
+				if isLeaf {
+					return BadCertificateRevoked
+				}
+				return BadCertificateIssuerRevoked
 			}
 		}
 	}
-	if !flag && !suppressCertificateRevocationUnknown {
+	if !foundValidCRL && !suppressCertificateRevocationUnknown {
 		if isLeaf {
 			return BadCertificateRevocationUnknown
 		}

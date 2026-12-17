@@ -288,7 +288,7 @@ func (r *Runtime) activateCalculationConfigLocked(ctx context.Context, config ca
 		catalog.State = state
 		catalogs[sourceID] = catalog
 	}
-	if err = r.routes.ApplyConfiguration(groups, sources); err != nil {
+	if _, err = r.routes.ApplyConfiguration(groups, sources); err != nil {
 		return calculation.Version{}, err
 	}
 	now := time.Now().UTC()
@@ -378,7 +378,7 @@ func (r *Runtime) DeactivateCalculation(ctx context.Context, activeRevision uint
 	}
 	// Validate the route transition before archiving the active definition.
 	// After persistence succeeds CommitConfiguration has no failing apply step.
-	if err = r.routes.CommitConfiguration(groups, sources, func() error {
+	if _, err = r.routes.CommitConfiguration(groups, sources, func() error {
 		return r.repo.DeactivateCalculation(ctx)
 	}); err != nil {
 		return err

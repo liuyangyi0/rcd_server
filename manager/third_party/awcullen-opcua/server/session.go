@@ -9,11 +9,14 @@ import (
 	"github.com/awcullen/opcua/ua"
 )
 
+const maxUnactivatedSessionTimeout float64 = 30 * 1000
+
 type publishOp struct {
-	ch        *serverSecureChannel
-	requestId uint32
-	req       *ua.PublishRequest
-	results   []ua.StatusCode
+	ch         *serverSecureChannel
+	requestId  uint32
+	req        *ua.PublishRequest
+	results    []ua.StatusCode
+	receivedAt time.Time
 }
 
 type stateChangeOp struct {
@@ -44,6 +47,9 @@ type Session struct {
 	securityMode                            ua.MessageSecurityMode
 	securityPolicyURI                       string
 	clientCertificate                       ua.ByteString
+	activated                               bool
+	initialSecurityPolicyURI                string
+	initialSecurityMode                     ua.MessageSecurityMode
 	browseCPs                               map[uint32]browseCP
 	lastBrowseCP                            uint32
 	maxBrowseContinuationPoints             int
@@ -130,6 +136,7 @@ func NewSession(server *Server, sessionId ua.NodeID, sessionName string, authent
 		sessionNonce:                 sessionNonce,
 		securityMode:                 ua.MessageSecurityModeNone,
 		securityPolicyURI:            ua.SecurityPolicyURINone,
+		clientCertificate:            clientCertificate,
 		lastAccess:                   time.Now(),
 		publishRequests:              make(chan *publishOp, 64),
 		stateChanges:                 make(chan *stateChangeOp, 64),
@@ -150,7 +157,38 @@ func NewSession(server *Server, sessionId ua.NodeID, sessionName string, authent
 func (s *Session) IsExpired() bool {
 	s.RLock()
 	defer s.RUnlock()
-	return time.Since(s.lastAccess).Milliseconds() > int64(s.timeout)
+	effectiveTimeout := s.timeout
+	if !s.activated && effectiveTimeout > maxUnactivatedSessionTimeout {
+		effectiveTimeout = maxUnactivatedSessionTimeout
+	}
+	return time.Since(s.lastAccess).Milliseconds() > int64(effectiveTimeout)
+}
+
+func (s *Session) Activated() bool {
+	s.RLock()
+	defer s.RUnlock()
+	return s.activated
+}
+
+func (s *Session) SetActivated(value bool) {
+	s.Lock()
+	defer s.Unlock()
+	s.activated = value
+}
+
+func (s *Session) InitialSecurity() (string, ua.MessageSecurityMode) {
+	s.RLock()
+	defer s.RUnlock()
+	return s.initialSecurityPolicyURI, s.initialSecurityMode
+}
+
+func (s *Session) SetInitialSecurity(policyURI string, mode ua.MessageSecurityMode) {
+	s.Lock()
+	defer s.Unlock()
+	s.initialSecurityPolicyURI = policyURI
+	s.initialSecurityMode = mode
+	s.securityPolicyURI = policyURI
+	s.securityMode = mode
 }
 
 func (s *Session) delete() {
@@ -161,12 +199,15 @@ func (s *Session) delete() {
 
 func (s *Session) deleteLocked() {
 	s.deleted = true
+	s.activated = false
 	//s.sessionId = nil  // need to keep to look up diagnostics node
 	s.authenticationToken = nil
 	s.userIdentity = nil
 	s.channelId = 0
 	s.securityMode = ua.MessageSecurityModeNone
 	s.securityPolicyURI = ua.SecurityPolicyURINone
+	s.initialSecurityMode = ua.MessageSecurityModeNone
+	s.initialSecurityPolicyURI = ""
 	s.sessionNonce = ua.ByteString("")
 	s.clientCertificate = ua.ByteString("")
 	// Keep the channel allocated: closing it would race senders and replacing
@@ -440,7 +481,13 @@ func (s *Session) addPublishRequest(ch *serverSecureChannel, requestid uint32, r
 			return status
 		}
 		select {
-		case s.publishRequests <- &publishOp{ch, requestid, req, results}:
+		case s.publishRequests <- &publishOp{
+			ch:         ch,
+			requestId:  requestid,
+			req:        req,
+			results:    results,
+			receivedAt: time.Now(),
+		}:
 			s.Unlock()
 			return nil
 		default:
@@ -489,7 +536,7 @@ func (s *Session) removePublishRequest() (*serverSecureChannel, uint32, *ua.Publ
 			rid := op.requestId
 			results := op.results
 			// check if expired
-			if req.TimeoutHint > 0 && time.Now().After(req.Timestamp.Add(time.Duration(req.TimeoutHint)*time.Millisecond)) {
+			if req.TimeoutHint > 0 && time.Since(op.receivedAt) > time.Duration(req.TimeoutHint)*time.Millisecond {
 				// Best effort only: a timeout response may race reconnection. Its
 				// failure must not prevent this call from finding the next valid
 				// Publish request (which may already be on the replacement channel).
@@ -530,7 +577,7 @@ func (s *Session) addBrowseContinuationPoint(data []ua.ReferenceDescription, max
 }
 
 func (s *Session) removeBrowseContinuationPoint(cp []byte) ([]ua.ReferenceDescription, int, bool) {
-	if cp == nil {
+	if len(cp) != 4 {
 		return nil, 0, false
 	}
 	s.Lock()

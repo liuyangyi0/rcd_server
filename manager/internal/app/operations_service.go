@@ -255,3 +255,128 @@ func requestActor(ctx context.Context) string {
 	}
 	return "manager"
 }
+
+func (r *Runtime) AcknowledgeAllAlarms(ctx context.Context) (api.AcknowledgeAllAlarmsResult, error) {
+	actor := requestActor(ctx)
+	count, err := r.repo.AcknowledgeAllOpenAlarms(ctx, actor)
+	if err != nil {
+		return api.AcknowledgeAllAlarmsResult{}, err
+	}
+	if count > 0 {
+		r.audit(ctx, "alarm.acknowledge_all", "alarms", uint64(count), map[string]any{"acknowledged_count": count})
+		r.broker.Publish(api.Event{Type: "alarm.changed", Data: map[string]any{"acknowledged_count": count}})
+	}
+	return api.AcknowledgeAllAlarmsResult{AcknowledgedCount: int(count)}, nil
+}
+
+const (
+	maxOPCEndpointLength     = 512
+	maxOPCUsernameLength     = 256
+	maxOPCPasswordLength     = 1024
+	maxConcurrentDraftProbes = 8
+)
+
+var draftProbeSlots = make(chan struct{}, maxConcurrentDraftProbes)
+
+func (r *Runtime) ProbeSourceDraft(ctx context.Context, req api.SourceProbeDraftRequest) (api.SourceProbeResult, error) {
+	if len(req.Endpoint) > maxOPCEndpointLength {
+		return api.SourceProbeResult{}, &domain.FieldError{Field: "endpoint", Message: fmt.Sprintf("must not exceed %d bytes", maxOPCEndpointLength)}
+	}
+	if len(req.Username) > maxOPCUsernameLength {
+		return api.SourceProbeResult{}, &domain.FieldError{Field: "username", Message: fmt.Sprintf("must not exceed %d bytes", maxOPCUsernameLength)}
+	}
+	if req.Password != nil && len(*req.Password) > maxOPCPasswordLength {
+		return api.SourceProbeResult{}, &domain.FieldError{Field: "password", Message: fmt.Sprintf("must not exceed %d bytes", maxOPCPasswordLength)}
+	}
+	if err := validateOPCEndpointURL(req.Endpoint); err != nil {
+		return api.SourceProbeResult{}, err
+	}
+	policy, mode := normalizedSecurity(req.SecurityPolicy, req.SecurityMode)
+	if !((policy == "None" && mode == "None") || (policy == "Basic256Sha256" && mode == "SignAndEncrypt")) {
+		return api.SourceProbeResult{}, &domain.FieldError{Field: "security", Message: "supported combinations are None/None and Basic256Sha256/SignAndEncrypt"}
+	}
+	sourceID := strings.TrimSpace(req.SourceID)
+	endpoint := strings.TrimSpace(req.Endpoint)
+	username := strings.TrimSpace(req.Username)
+
+	password := ""
+	probeSource := domain.Source{
+		ID:             "draft-probe",
+		GroupID:        "draft",
+		Endpoint:       endpoint,
+		SecurityPolicy: policy,
+		SecurityMode:   mode,
+		Username:       username,
+	}
+	var auditRevision uint64
+	if req.Password != nil {
+		password = *req.Password
+	}
+
+	select {
+	case draftProbeSlots <- struct{}{}:
+		defer func() { <-draftProbeSlots }()
+	default:
+		return api.SourceProbeResult{}, domain.ErrGroupPending
+	}
+	r.configMu.RLock()
+	if r.closing.Load() {
+		r.configMu.RUnlock()
+		return api.SourceProbeResult{}, domain.ErrShuttingDown
+	}
+	if sourceID != "" {
+		current, err := r.source(sourceID)
+		if err != nil {
+			r.configMu.RUnlock()
+			return api.SourceProbeResult{}, err
+		}
+		probeSource.ID = current.ID
+		probeSource.GroupID = current.GroupID
+		auditRevision = current.Revision
+		if req.Password == nil && current.HasPassword &&
+			current.Username == username &&
+			!endpointTargetChanged(current.Endpoint, endpoint) &&
+			!securityDowngraded(current.SecurityPolicy, current.SecurityMode, policy, mode) {
+			storedUsername, storedPassword, credErr := r.repo.SourceCredential(ctx, sourceID)
+			if credErr != nil {
+				r.configMu.RUnlock()
+				return api.SourceProbeResult{}, credErr
+			}
+			if storedUsername == username {
+				password = storedPassword
+			}
+		}
+	}
+
+	r.configMu.RUnlock()
+	return r.executeProbeDraft(ctx, probeSource, password, sourceID, auditRevision)
+}
+func (r *Runtime) executeProbeDraft(auditCtx context.Context, probeSource domain.Source, password, reportedSourceID string, auditRevision uint64) (api.SourceProbeResult, error) {
+	probeCtx, cancel := context.WithTimeout(auditCtx, 45*time.Second)
+	defer cancel()
+	result, err := opc.ProbeLower(probeCtx, opc.LowerConfig{
+		Source: probeSource, Password: password,
+		CertificateFile: r.options.CertificateFile, PrivateKeyFile: r.options.PrivateKeyFile,
+		OperationTimeout: r.options.CommandTimeout, ConnectTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		return api.SourceProbeResult{}, err
+	}
+	view := api.SourceProbeResult{
+		SourceID: reportedSourceID, Endpoint: probeSource.Endpoint, OK: result.Error == "", Error: result.Error,
+		EndpointCount: result.EndpointCount, NamespaceCount: result.NamespaceCount, VariableCount: result.VariableCount,
+		MethodCount: result.MethodCount, DurationMS: result.DurationMS, TestedAt: result.TestedAt,
+		Stages: make([]api.SourceProbeStage, len(result.Stages)),
+	}
+	for index, stage := range result.Stages {
+		view.Stages[index] = api.SourceProbeStage{Name: stage.Name, OK: stage.OK, Message: stage.Message, DurationMS: stage.DurationMS}
+	}
+	auditTarget := reportedSourceID
+	if auditTarget == "" {
+		auditTarget = probeSource.Endpoint
+	}
+	r.audit(auditCtx, "source.probe_draft", auditTarget, auditRevision, map[string]any{
+		"endpoint": probeSource.Endpoint, "ok": view.OK, "error": view.Error,
+	})
+	return view, nil
+}

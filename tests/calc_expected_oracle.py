@@ -22,9 +22,28 @@ from typing import Any
 FLOAT_EQ_EPSILON = 1e-9
 I64_MIN = -(2**63)
 I64_MAX = 2**63 - 1
+I64_UPPER_BOUND_F64 = float(1 << 63)
 U32_MAX = 2**32 - 1
+F32_MAX = struct.unpack("!f", b"\x7f\x7f\xff\xff")[0]
 F64_MAX = float.fromhex("0x1.fffffffffffffp+1023")
 F64_MIN = -F64_MAX
+MAX_EXPR_DEPTH = 128
+
+
+def _is_ascii_space(ch: str) -> bool:
+    return ch in (" ", "\t", "\n", "\r", "\x0c")
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
+def _is_ascii_alpha(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    return _is_ascii_alpha(ch) or _is_ascii_digit(ch)
 
 
 class EvalFailure(Exception):
@@ -41,6 +60,22 @@ class DivisionByZero(EvalFailure):
 
 class TypeFailure(EvalFailure):
     pass
+
+
+class InvalidFloat(EvalFailure):
+    pass
+
+
+def check_finite(value: float) -> float:
+    if not math.isfinite(value):
+        raise InvalidFloat(f"non-finite float {value}")
+    return value
+
+
+def check_value_finite(value: "EvalValue") -> "EvalValue":
+    if value.kind == "float":
+        check_finite(float(value.value))
+    return value
 
 
 @dataclass(frozen=True)
@@ -67,7 +102,7 @@ class EvalValue:
             return bool(self.value)
         if self.kind == "int":
             return int(self.value) != 0
-        return float(self.value) != 0.0
+        return check_finite(float(self.value)) != 0.0
 
     def as_f64(self) -> float:
         if self.kind == "bool":
@@ -89,10 +124,10 @@ class EvalValue:
             return 1 if self.value else 0
         value = float(self.value)
         if not math.isfinite(value):
-            raise TypeFailure(f"float {value} is not finite")
+            raise InvalidFloat(f"float {value} is not finite")
         if math.trunc(value) != value:
             raise TypeFailure(f"float {value} is not an integer")
-        if value < I64_MIN or value > I64_MAX:
+        if value < I64_MIN or value >= I64_UPPER_BOUND_F64:
             raise TypeFailure(f"float {value} outside i64 range")
         return int(value)
 
@@ -108,31 +143,64 @@ def tokenize(text: str) -> list[Token]:
     pos = 0
     while pos < len(text):
         ch = text[pos]
-        if ch.isspace():
+        if _is_ascii_space(ch):
             pos += 1
             continue
 
-        if ch.isdigit() or (ch == "." and pos + 1 < len(text) and text[pos + 1].isdigit()):
+        if _is_ascii_digit(ch) or (ch == "." and pos + 1 < len(text) and _is_ascii_digit(text[pos + 1])):
             start = pos
             has_dot = False
-            while pos < len(text) and (text[pos].isdigit() or text[pos] == "."):
+            while pos < len(text) and (_is_ascii_digit(text[pos]) or text[pos] == "."):
                 if text[pos] == ".":
                     if has_dot:
                         break
                     has_dot = True
                 pos += 1
-            if pos < len(text) and (text[pos].isalpha() or text[pos] == "_"):
-                while pos < len(text) and (text[pos].isalnum() or text[pos] == "_"):
+            if has_dot:
+                if pos < len(text) and text[pos] in ("e", "E"):
+                    pos += 1
+                    if pos < len(text) and text[pos] in ("+", "-"):
+                        pos += 1
+                    exp_start = pos
+                    while pos < len(text) and _is_ascii_digit(text[pos]):
+                        pos += 1
+                    if pos == exp_start:
+                        raise ValueError(f"missing exponent digits in float {text[start:pos]!r}")
+                if pos < len(text) and (_is_ascii_alpha(text[pos]) or text[pos] in ("_", ".")):
+                    raise ValueError(f"malformed float literal {text[start : pos + 1]!r}")
+                raw = text[start:pos]
+                num = float(raw)
+                if not math.isfinite(num):
+                    raise ValueError(f"non-finite float literal {raw!r}")
+                tokens.append(Token("float", num))
+            elif (
+                pos + 2 < len(text)
+                and text[pos] in ("e", "E")
+                and text[pos + 1] in ("+", "-")
+                and _is_ascii_digit(text[pos + 2])
+            ):
+                pos += 2
+                while pos < len(text) and _is_ascii_digit(text[pos]):
+                    pos += 1
+                if pos < len(text) and (_is_ascii_alpha(text[pos]) or text[pos] in ("_", ".")):
+                    raise ValueError(f"malformed scientific float literal {text[start : pos + 1]!r}")
+                raw = text[start:pos]
+                num = float(raw)
+                if not math.isfinite(num):
+                    raise ValueError(f"non-finite float literal {raw!r}")
+                tokens.append(Token("float", num))
+            elif pos < len(text) and (_is_ascii_alpha(text[pos]) or text[pos] == "_"):
+                while pos < len(text) and (_is_ascii_alnum(text[pos]) or text[pos] == "_"):
                     pos += 1
                 tokens.append(Token("ident", text[start:pos]))
             else:
                 raw = text[start:pos]
-                tokens.append(Token("float" if has_dot else "int", float(raw) if has_dot else int(raw)))
+                tokens.append(Token("int", int(raw)))
             continue
 
-        if ch.isalpha() or ch == "_":
+        if _is_ascii_alpha(ch) or ch == "_":
             start = pos
-            while pos < len(text) and (text[pos].isalnum() or text[pos] == "_"):
+            while pos < len(text) and (_is_ascii_alnum(text[pos]) or text[pos] == "_"):
                 pos += 1
             tokens.append(Token("ident", text[start:pos]))
             continue
@@ -195,6 +263,7 @@ class Parser:
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
         self.pos = 0
+        self.depth = 0
 
     def peek(self) -> Token:
         return self.tokens[self.pos] if self.pos < len(self.tokens) else Token("eof")
@@ -211,6 +280,15 @@ class Parser:
         return expr
 
     def expr_bp(self, min_bp: int) -> Any:
+        if self.depth >= MAX_EXPR_DEPTH:
+            raise ValueError(f"expression nesting depth exceeded limit ({MAX_EXPR_DEPTH})")
+        self.depth += 1
+        try:
+            return self._expr_bp_inner(min_bp)
+        finally:
+            self.depth -= 1
+
+    def _expr_bp_inner(self, min_bp: int) -> Any:
         token = self.advance()
         if token.kind == "int":
             lhs: Any = ("lit", EvalValue.int(token.value))
@@ -290,10 +368,10 @@ def checked_i64(value: int, message: str) -> EvalValue:
 def eval_expr(expr: Any, variables: dict[str, EvalValue]) -> EvalValue:
     tag = expr[0]
     if tag == "lit":
-        return expr[1]
+        return check_value_finite(expr[1])
     if tag == "var":
         try:
-            return variables[expr[1]]
+            return check_value_finite(variables[expr[1]])
         except KeyError as exc:
             raise MissingVariable(expr[1]) from exc
     if tag == "unary":
@@ -301,7 +379,7 @@ def eval_expr(expr: Any, variables: dict[str, EvalValue]) -> EvalValue:
         value = eval_expr(expr[2], variables)
         if op == "-":
             if value.kind == "float":
-                return EvalValue.float(-float(value.value))
+                return EvalValue.float(check_finite(-float(value.value)))
             return checked_i64(-value.as_int_for_integer_op(), "integer negation overflow")
         if op == "!":
             return EvalValue.bool(not value.as_bool())
@@ -325,28 +403,39 @@ def eval_expr(expr: Any, variables: dict[str, EvalValue]) -> EvalValue:
 def eval_binary(op: str, left: EvalValue, right: EvalValue) -> EvalValue:
     if op == "+":
         if left.is_float() or right.is_float():
-            return EvalValue.float(left.as_f64() + right.as_f64())
+            return EvalValue.float(check_finite(check_finite(left.as_f64()) + check_finite(right.as_f64())))
         return checked_i64(left.as_int_for_integer_op() + right.as_int_for_integer_op(), "integer add overflow")
     if op == "-":
         if left.is_float() or right.is_float():
-            return EvalValue.float(left.as_f64() - right.as_f64())
+            return EvalValue.float(check_finite(check_finite(left.as_f64()) - check_finite(right.as_f64())))
         return checked_i64(left.as_int_for_integer_op() - right.as_int_for_integer_op(), "integer sub overflow")
     if op == "*":
         if left.is_float() or right.is_float():
-            return EvalValue.float(left.as_f64() * right.as_f64())
+            return EvalValue.float(check_finite(check_finite(left.as_f64()) * check_finite(right.as_f64())))
         return checked_i64(left.as_int_for_integer_op() * right.as_int_for_integer_op(), "integer mul overflow")
     if op == "/":
-        if right.as_f64() == 0.0:
+        lf = check_finite(left.as_f64())
+        rf = check_finite(right.as_f64())
+        if rf == 0.0:
             raise DivisionByZero()
-        return EvalValue.float(left.as_f64() / right.as_f64())
+        return EvalValue.float(check_finite(lf / rf))
     if op == "%":
-        if right.as_f64() == 0.0:
-            raise DivisionByZero()
         if left.is_float() or right.is_float():
-            return EvalValue.float(math.fmod(left.as_f64(), right.as_f64()))
+            lf = check_finite(left.as_f64())
+            rf = check_finite(right.as_f64())
+            if rf == 0.0:
+                raise DivisionByZero()
+            return EvalValue.float(check_finite(math.fmod(lf, rf)))
         a = left.as_int_for_integer_op()
         b = right.as_int_for_integer_op()
-        return EvalValue.int(a - math.trunc(a / b) * b)
+        if b == 0:
+            raise DivisionByZero()
+        if a == I64_MIN and b == -1:
+            raise TypeFailure("integer mod overflow")
+        q = abs(a) // abs(b)
+        if (a < 0) ^ (b < 0):
+            q = -q
+        return EvalValue.int(a - q * b)
     if op == "&":
         return EvalValue.int(left.as_int_for_integer_op() & right.as_int_for_integer_op())
     if op == "|":
@@ -354,40 +443,51 @@ def eval_binary(op: str, left: EvalValue, right: EvalValue) -> EvalValue:
     if op == "^":
         return EvalValue.int(left.as_int_for_integer_op() ^ right.as_int_for_integer_op())
     if op == "<<":
-        shift = min(checked_shift(right.as_int_for_integer_op()), 63)
-        return EvalValue.int(left.as_int_for_integer_op() << shift)
+        shift = checked_shift(right.as_int_for_integer_op())
+        raw = (left.as_int_for_integer_op() << shift) & 0xFFFF_FFFF_FFFF_FFFF
+        if raw >= (1 << 63):
+            raw -= 1 << 64
+        return EvalValue.int(raw)
     if op == ">>":
-        shift = min(checked_shift(right.as_int_for_integer_op()), 63)
+        shift = checked_shift(right.as_int_for_integer_op())
         return EvalValue.int(left.as_int_for_integer_op() >> shift)
     if op == "==":
         return EvalValue.bool(eq_values(left, right))
     if op == "!=":
         return EvalValue.bool(not eq_values(left, right))
     if op == "<":
-        return EvalValue.bool(left.as_f64() < right.as_f64())
+        return EvalValue.bool(cmp_values(left, right) < 0)
     if op == ">":
-        return EvalValue.bool(left.as_f64() > right.as_f64())
+        return EvalValue.bool(cmp_values(left, right) > 0)
     if op == "<=":
-        return EvalValue.bool(left.as_f64() <= right.as_f64())
+        return EvalValue.bool(cmp_values(left, right) <= 0)
     if op == ">=":
-        return EvalValue.bool(left.as_f64() >= right.as_f64())
+        return EvalValue.bool(cmp_values(left, right) >= 0)
     raise ValueError(f"unknown binary operator {op}")
 
 
 def checked_shift(value: int) -> int:
-    if value < 0:
-        raise TypeFailure(f"negative shift {value}")
+    if value < 0 or value >= 64:
+        raise TypeFailure(f"shift {value} out of range 0..64")
     return value
 
 
 def eq_values(left: EvalValue, right: EvalValue) -> bool:
-    if left.kind == "bool" and right.kind == "bool":
-        return bool(left.value) == bool(right.value)
-    if left.kind == "int" and right.kind == "int":
-        return int(left.value) == int(right.value)
-    if left.kind == "float" and right.kind == "float":
-        return abs(float(left.value) - float(right.value)) <= FLOAT_EQ_EPSILON
-    return abs(left.as_f64() - right.as_f64()) <= FLOAT_EQ_EPSILON
+    if not left.is_float() and not right.is_float():
+        return left.as_int_for_integer_op() == right.as_int_for_integer_op()
+    lf = check_finite(left.as_f64())
+    rf = check_finite(right.as_f64())
+    return abs(lf - rf) <= FLOAT_EQ_EPSILON
+
+
+def cmp_values(left: EvalValue, right: EvalValue) -> int:
+    if not left.is_float() and not right.is_float():
+        li = left.as_int_for_integer_op()
+        ri = right.as_int_for_integer_op()
+        return -1 if li < ri else (1 if li > ri else 0)
+    lf = check_finite(left.as_f64())
+    rf = check_finite(right.as_f64())
+    return -1 if lf < rf else (1 if lf > rf else 0)
 
 
 def normalize_data_type(raw: str) -> str | None:
@@ -421,6 +521,8 @@ def compile_rules(raw_rules: list[dict[str, Any]]) -> list[CompiledRule]:
     for raw in raw_rules:
         try:
             kks_calc = str(raw["kks_calc"])
+            if not kks_calc.strip():
+                continue
             data_type = normalize_data_type(str(raw["data_type"]))
             if data_type is None:
                 continue
@@ -520,6 +622,10 @@ def output_to_eval(value: EvalValue) -> EvalValue:
 
 
 def to_f32(value: float) -> float:
+    if value > F32_MAX:
+        return F32_MAX
+    if value < -F32_MAX:
+        return -F32_MAX
     return struct.unpack("!f", struct.pack("!f", float(value)))[0]
 
 

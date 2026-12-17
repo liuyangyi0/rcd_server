@@ -12,6 +12,7 @@ const MOBILE_NAV_QUERY = '(max-width: 820px)';
 const NAV_SECTIONS = [
   { label: '运行监视', items: [
     { to: '/', label: '运行总览', icon: Gauge, end: true },
+    { to: '/workbench', label: '网关工作台', icon: Gauge },
     { to: '/flow', label: '数据流监视', icon: Activity },
     { to: '/points', label: '点位浏览', icon: Tags },
     { to: '/operations', label: '告警与审计', icon: TriangleAlert },

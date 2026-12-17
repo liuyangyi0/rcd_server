@@ -43,6 +43,7 @@ type DataChangeMonitoredItem struct {
 	triggeredItems                 []MonitoredItem
 	triggered                      bool
 	deleted                        bool
+	sampleGen                      uint64
 }
 
 // NewDataChangeMonitoredItem constructs a new DataChangeMonitoredItem.
@@ -73,8 +74,12 @@ func NewDataChangeMonitoredItem(sub *Subscription, node Node, itemToMonitor ua.R
 	mi.setFilter(parameters.Filter)
 
 	mi.Lock()
-	mi.startMonitoring()
+	needInitialRead := mi.startMonitoringLocked()
+	gen := mi.sampleGen
 	mi.Unlock()
+	if needInitialRead {
+		mi.sampleInitial(srv, session, itemToMonitor, gen)
+	}
 	return mi
 }
 
@@ -138,18 +143,27 @@ func (mi *DataChangeMonitoredItem) SetTriggered(val bool) {
 // Modify modifies the MonitoredItem.
 func (mi *DataChangeMonitoredItem) Modify(req ua.MonitoredItemModifyRequest) ua.MonitoredItemModifyResult {
 	mi.Lock()
-	defer mi.Unlock()
 	if mi.deleted {
-		return ua.MonitoredItemModifyResult{RevisedSamplingInterval: mi.samplingInterval, RevisedQueueSize: mi.queueSize}
+		res := ua.MonitoredItemModifyResult{RevisedSamplingInterval: mi.samplingInterval, RevisedQueueSize: mi.queueSize}
+		mi.Unlock()
+		return res
 	}
 	mi.stopMonitoring()
+	mi.sampleGen++
 	mi.clientHandle = req.RequestedParameters.ClientHandle
 	mi.discardOldest = req.RequestedParameters.DiscardOldest
 	mi.setQueueSize(req.RequestedParameters.QueueSize)
 	mi.setSamplingInterval(req.RequestedParameters.SamplingInterval)
 	mi.setFilter(req.RequestedParameters.Filter)
-	mi.startMonitoring()
-	return ua.MonitoredItemModifyResult{RevisedSamplingInterval: mi.samplingInterval, RevisedQueueSize: mi.queueSize}
+	needInitialRead := mi.startMonitoringLocked()
+	gen := mi.sampleGen
+	srv, session, itemToMonitor := mi.srv, mi.session, mi.itemToMonitor
+	res := ua.MonitoredItemModifyResult{RevisedSamplingInterval: mi.samplingInterval, RevisedQueueSize: mi.queueSize}
+	mi.Unlock()
+	if needInitialRead {
+		mi.sampleInitial(srv, session, itemToMonitor, gen)
+	}
+	return res
 }
 
 // Delete deletes the DataMonitoredItem.
@@ -170,23 +184,32 @@ func (mi *DataChangeMonitoredItem) Delete() {
 // SetMonitoringMode sets the MonitoringMode of the MonitoredItem.
 func (mi *DataChangeMonitoredItem) SetMonitoringMode(mode ua.MonitoringMode) {
 	mi.Lock()
-	defer mi.Unlock()
 	if mi.deleted {
+		mi.Unlock()
 		return
 	}
 	if mi.monitoringMode == mode {
+		mi.Unlock()
 		return
 	}
+	oldMode := mi.monitoringMode
 	mi.stopMonitoring()
+	mi.sampleGen++
 	mi.monitoringMode = mode
 	if mode == ua.MonitoringModeDisabled {
 		mi.queue.Clear()
 		mi.previousQueuedValue = ua.NewDataValue(nil, ua.BadWaitingForInitialData, time.Time{}, 0, time.Time{}, 0)
 		atomic.AddUint32(&mi.sub.disabledMonitoredItemCount, 1)
-	} else {
+	} else if oldMode == ua.MonitoringModeDisabled {
 		atomic.AddUint32(&mi.sub.disabledMonitoredItemCount, ^uint32(0))
 	}
-	mi.startMonitoring()
+	needInitialRead := mi.startMonitoringLocked()
+	gen := mi.sampleGen
+	srv, session, itemToMonitor := mi.srv, mi.session, mi.itemToMonitor
+	mi.Unlock()
+	if needInitialRead {
+		mi.sampleInitial(srv, session, itemToMonitor, gen)
+	}
 }
 
 func (mi *DataChangeMonitoredItem) setQueueSize(queueSize uint32) {
@@ -209,6 +232,7 @@ func (mi *DataChangeMonitoredItem) setQueueSize(queueSize uint32) {
 			// set overflow bit of statuscode
 			v := mi.queue.Front()
 			v.StatusCode = ua.StatusCode(uint32(v.StatusCode) | ua.InfoTypeDataValue | ua.Overflow)
+			mi.queue.Set(0, v)
 		}
 	} else {
 		for mi.queue.Len() > int(mi.queueSize) {
@@ -219,11 +243,15 @@ func (mi *DataChangeMonitoredItem) setQueueSize(queueSize uint32) {
 			// set overflow bit of statuscode
 			v := mi.queue.Back()
 			v.StatusCode = ua.StatusCode(uint32(v.StatusCode) | ua.InfoTypeDataValue | ua.Overflow)
+			mi.queue.Set(mi.queue.Len()-1, v)
 		}
 	}
 }
 
 func (mi *DataChangeMonitoredItem) setSamplingInterval(samplingInterval float64) {
+	if math.IsNaN(samplingInterval) || math.IsInf(samplingInterval, 0) {
+		samplingInterval = mi.subscriptionPublishingInterval
+	}
 	switch mi.itemToMonitor.AttributeID {
 	case ua.AttributeIDValue:
 		if samplingInterval < 0 {
@@ -236,7 +264,7 @@ func (mi *DataChangeMonitoredItem) setSamplingInterval(samplingInterval float64)
 			samplingInterval = maxSamplingInterval
 		}
 		if v, ok := mi.node.(*VariableNode); ok {
-			if min := v.MinimumSamplingInterval(); samplingInterval < min {
+			if min := v.MinimumSamplingInterval(); !math.IsNaN(min) && !math.IsInf(min, 0) && samplingInterval < min {
 				samplingInterval = min
 			}
 		}
@@ -251,6 +279,9 @@ func (mi *DataChangeMonitoredItem) setSamplingInterval(samplingInterval float64)
 			samplingInterval = maxSamplingInterval
 		}
 	}
+	if math.IsNaN(samplingInterval) || math.IsInf(samplingInterval, 0) || samplingInterval < 0 {
+		samplingInterval = maxSamplingInterval
+	}
 	mi.samplingInterval = samplingInterval
 	mi.ti = time.Duration(mi.samplingInterval) * time.Millisecond
 }
@@ -263,29 +294,73 @@ func (mi *DataChangeMonitoredItem) setFilter(filter any) {
 	}
 }
 
-func (mi *DataChangeMonitoredItem) startMonitoring() {
+func (mi *DataChangeMonitoredItem) startMonitoringLocked() bool {
 	mi.ts = time.Now()
 	if mi.monitoringMode == ua.MonitoringModeDisabled {
+		return false
+	}
+	if mi.srv != nil && mi.srv.Scheduler() != nil {
+		mi.srv.Scheduler().Subscribe(time.Duration(mi.samplingInterval)*time.Millisecond, mi)
+	}
+	return mi.srv != nil
+}
+
+func (mi *DataChangeMonitoredItem) maxPrequeueLen() int {
+	limit := int(mi.queueSize) * 4
+	if limit < 1024 {
+		limit = 1024
+	}
+	return limit
+}
+
+func (mi *DataChangeMonitoredItem) pushPrequeueLocked(v ua.DataValue) {
+	limit := mi.maxPrequeueLen()
+	for mi.prequeue.Len() >= limit {
+		mi.prequeue.PopFront()
+	}
+	mi.prequeue.PushBack(v)
+}
+
+func (mi *DataChangeMonitoredItem) sampleInitial(srv *Server, session *Session, itemToMonitor ua.ReadValueID, gen uint64) {
+	if srv == nil {
 		return
 	}
-	v := mi.srv.readValue(mi.session, mi.itemToMonitor)
-	mi.prequeue.PushBack(v)
-	mi.srv.Scheduler().GetPollGroup(time.Duration(mi.samplingInterval) * time.Millisecond).Subscribe(mi)
+	v := srv.readValue(session, itemToMonitor)
+	mi.Lock()
+	if !mi.deleted && mi.monitoringMode != ua.MonitoringModeDisabled && mi.sampleGen == gen {
+		mi.pushPrequeueLocked(v)
+	}
+	mi.Unlock()
 }
 
 func (mi *DataChangeMonitoredItem) stopMonitoring() {
 	if mi.monitoringMode == ua.MonitoringModeDisabled || mi.srv == nil || mi.srv.Scheduler() == nil {
 		return
 	}
-	mi.srv.Scheduler().GetPollGroup(time.Duration(mi.samplingInterval) * time.Millisecond).Unsubscribe(mi)
+	mi.srv.Scheduler().Unsubscribe(time.Duration(mi.samplingInterval)*time.Millisecond, mi)
 }
 
 // Poll reads the value of the itemToMonitor.
 func (mi *DataChangeMonitoredItem) Poll() {
+	mi.RLock()
+	if mi.deleted || mi.monitoringMode == ua.MonitoringModeDisabled {
+		mi.RUnlock()
+		return
+	}
+	gen := mi.sampleGen
+	srv := mi.srv
+	session := mi.session
+	itemToMonitor := mi.itemToMonitor
+	mi.RUnlock()
+
+	if srv == nil {
+		return
+	}
+	v := srv.readValue(session, itemToMonitor)
+
 	mi.Lock()
-	if !mi.deleted {
-		v := mi.srv.readValue(mi.session, mi.itemToMonitor)
-		mi.prequeue.PushBack(v)
+	if !mi.deleted && mi.monitoringMode != ua.MonitoringModeDisabled && mi.sampleGen == gen {
+		mi.pushPrequeueLocked(v)
 	}
 	mi.Unlock()
 }
@@ -297,24 +372,48 @@ func (mi *DataChangeMonitoredItem) Poll() {
 // follows the subscription's normal cadence and notification limits.
 func (mi *DataChangeMonitoredItem) ForceSample() {
 	mi.Lock()
-	defer mi.Unlock()
 	if mi.deleted {
+		mi.Unlock()
 		return
 	}
-	v := mi.srv.readValue(mi.session, mi.itemToMonitor)
-	// A forced resample represents a route boundary. Samples or ready
-	// notifications captured from the previously selected source must not be
-	// emitted after the new route becomes active.
+	// A forced resample represents a route boundary. Advance sampleGen so any
+	// concurrent Poll/sampleInitial read from the previous route is discarded.
+	mi.sampleGen++
+	gen := mi.sampleGen
 	mi.prequeue.Clear()
 	mi.queue.Clear()
+	if mi.monitoringMode == ua.MonitoringModeDisabled {
+		mi.Unlock()
+		return
+	}
+	srv := mi.srv
+	session := mi.session
+	itemToMonitor := mi.itemToMonitor
+	mi.Unlock()
+
+	if srv == nil {
+		return
+	}
+	v := srv.readValue(session, itemToMonitor)
+
+	mi.Lock()
+	if mi.deleted || mi.monitoringMode == ua.MonitoringModeDisabled || mi.sampleGen != gen {
+		mi.Unlock()
+		return
+	}
+	mi.prequeue.Clear()
+	mi.queue.Clear()
+	var triggered []MonitoredItem
 	if mi.monitoringMode == ua.MonitoringModeReporting {
-		mi.enqueue(withTimestamps(v, mi.timestampsToReturn))
+		triggered = mi.enqueue(withTimestamps(v, mi.timestampsToReturn))
 		mi.previousQueuedValue = v
 	} else {
-		// Sampling/disabled items retain the new source's value without bypassing
+		// Sampling items retain the new source's value without bypassing
 		// their OPC UA monitoring-mode semantics.
-		mi.prequeue.PushBack(v)
+		mi.pushPrequeueLocked(v)
 	}
+	mi.Unlock()
+	notifyTriggeredItems(triggered)
 }
 
 // QueueValue publishes a captured command result, including an equal-valued
@@ -335,10 +434,19 @@ func (mi *DataChangeMonitoredItem) QueueValue(value ua.DataValue) {
 
 // AddTriggeredItem adds a item to be triggered by this item.
 func (mi *DataChangeMonitoredItem) AddTriggeredItem(item MonitoredItem) bool {
+	if item == nil || item.ID() == mi.id {
+		return false
+	}
 	mi.Lock()
 	if mi.deleted {
 		mi.Unlock()
 		return false
+	}
+	for _, existing := range mi.triggeredItems {
+		if existing.ID() == item.ID() {
+			mi.Unlock()
+			return true
+		}
 	}
 	mi.triggeredItems = append(mi.triggeredItems, item)
 	mi.Unlock()
@@ -347,6 +455,9 @@ func (mi *DataChangeMonitoredItem) AddTriggeredItem(item MonitoredItem) bool {
 
 // RemoveTriggeredItem removes an item to be triggered by this item.
 func (mi *DataChangeMonitoredItem) RemoveTriggeredItem(item MonitoredItem) bool {
+	if item == nil {
+		return false
+	}
 	mi.Lock()
 	if mi.deleted {
 		mi.Unlock()
@@ -366,7 +477,13 @@ func (mi *DataChangeMonitoredItem) RemoveTriggeredItem(item MonitoredItem) bool 
 	return ret
 }
 
-func (mi *DataChangeMonitoredItem) enqueue(item ua.DataValue) {
+func notifyTriggeredItems(items []MonitoredItem) {
+	for _, item := range items {
+		item.SetTriggered(true)
+	}
+}
+
+func (mi *DataChangeMonitoredItem) enqueue(item ua.DataValue) []MonitoredItem {
 	overflow := false
 	if mi.discardOldest {
 		for mi.queue.Len() >= int(mi.queueSize) {
@@ -378,7 +495,10 @@ func (mi *DataChangeMonitoredItem) enqueue(item ua.DataValue) {
 			// set overflow bit of statuscode
 			v := mi.queue.Front()
 			v.StatusCode = ua.StatusCode(uint32(v.StatusCode) | ua.InfoTypeDataValue | ua.Overflow)
-			atomic.AddUint32(&mi.sub.monitoringQueueOverflowCount, 1)
+			mi.queue.Set(0, v)
+			if mi.sub != nil {
+				atomic.AddUint32(&mi.sub.monitoringQueueOverflowCount, 1)
+			}
 		}
 	} else {
 		for mi.queue.Len() >= int(mi.queueSize) {
@@ -390,16 +510,42 @@ func (mi *DataChangeMonitoredItem) enqueue(item ua.DataValue) {
 			// set overflow bit of statuscode
 			v := mi.queue.Back()
 			v.StatusCode = ua.StatusCode(uint32(v.StatusCode) | ua.InfoTypeDataValue | ua.Overflow)
-			atomic.AddUint32(&mi.sub.monitoringQueueOverflowCount, 1)
+			mi.queue.Set(mi.queue.Len()-1, v)
+			if mi.sub != nil {
+				atomic.AddUint32(&mi.sub.monitoringQueueOverflowCount, 1)
+			}
 		}
 	}
-	if mi.triggeredItems != nil {
-		for _, item := range mi.triggeredItems {
-			item.SetTriggered(true)
-			// log.Printf("Item %d triggered %d", mi.id, item.id)
-		}
+	if len(mi.triggeredItems) == 0 {
+		return nil
 	}
+	return append([]MonitoredItem(nil), mi.triggeredItems...)
+}
 
+func (mi *DataChangeMonitoredItem) resendTarget() (*Server, *Session, ua.ReadValueID, uint64, bool) {
+	mi.RLock()
+	defer mi.RUnlock()
+	if mi.deleted || mi.monitoringMode != ua.MonitoringModeReporting || mi.queue.Len() > 0 || mi.srv == nil {
+		return nil, nil, ua.ReadValueID{}, 0, false
+	}
+	return mi.srv, mi.session, mi.itemToMonitor, mi.sampleGen, true
+}
+
+func (mi *DataChangeMonitoredItem) applyResendValue(v ua.DataValue, gen uint64) bool {
+	mi.Lock()
+	if mi.deleted || mi.monitoringMode != ua.MonitoringModeReporting || mi.sampleGen != gen {
+		mi.Unlock()
+		return false
+	}
+	var triggered []MonitoredItem
+	if mi.queue.Len() == 0 {
+		triggered = mi.enqueue(withTimestamps(v, mi.timestampsToReturn))
+		mi.previousQueuedValue = v
+	}
+	available := mi.queue.Len() > 0 && (mi.monitoringMode == ua.MonitoringModeReporting || mi.triggered)
+	mi.Unlock()
+	notifyTriggeredItems(triggered)
+	return available
 }
 
 func (mi *DataChangeMonitoredItem) notifications(max int) (notifications []any, more bool) {
@@ -427,18 +573,34 @@ func (mi *DataChangeMonitoredItem) notifications(max int) (notifications []any, 
 func (mi *DataChangeMonitoredItem) notificationsAvailable(tn time.Time, late bool, resend bool) bool {
 	_ = late
 	mi.Lock()
-	defer mi.Unlock()
 	if mi.deleted {
+		mi.Unlock()
 		return false
 	}
 	// if disabled, then report false.
 	if mi.monitoringMode == ua.MonitoringModeDisabled {
 		mi.ts = tn
+		mi.Unlock()
 		return false
 	}
+	var triggered []MonitoredItem
 	// update queue and report if queue has notifications available.
 	// if in sampling interval mode, queue the last value of each sampling interval
 	if mi.ti > 0 {
+		if mi.ts.IsZero() {
+			mi.ts = tn
+		} else {
+			wallDiff := tn.Round(0).Sub(mi.ts.Round(0))
+			monoDiff := tn.Sub(mi.ts)
+			wallDrift := wallDiff - monoDiff
+			if wallDiff < -mi.ti || wallDiff > 10*mi.ti || wallDrift < -mi.ti || wallDrift > mi.ti || monoDiff < -mi.ti {
+				// Wall clock jumped (NTP step) or clock moved backward; re-anchor to tn.
+				mi.ts = tn
+			} else if monoDiff > 10*mi.ti {
+				// Long stall without wall-clock jump; clamp so sampling loop stays bounded.
+				mi.ts = tn.Add(-10 * mi.ti)
+			}
+		}
 		// log.Printf("Sample from %s to %s", mi.ts.Add(-mi.ti).Format(time.StampMilli), tn.Format(time.StampMilli))
 		v := mi.previousQueuedValue
 		// for each interval
@@ -461,7 +623,9 @@ func (mi *DataChangeMonitoredItem) notificationsAvailable(tn time.Time, late boo
 			// v.ServerTimestamp = mi.ts
 			// v.ServerPicoseconds = 0
 			if mi.isDataChange(v, mi.previousQueuedValue) {
-				mi.enqueue(withTimestamps(v, mi.timestampsToReturn))
+				if t := mi.enqueue(withTimestamps(v, mi.timestampsToReturn)); t != nil {
+					triggered = t
+				}
 				mi.previousQueuedValue = v
 			}
 		}
@@ -470,19 +634,36 @@ func (mi *DataChangeMonitoredItem) notificationsAvailable(tn time.Time, late boo
 		for mi.prequeue.Len() > 0 {
 			v := mi.prequeue.PopFront()
 			if mi.isDataChange(v, mi.previousQueuedValue) {
-				mi.enqueue(withTimestamps(v, mi.timestampsToReturn))
+				if t := mi.enqueue(withTimestamps(v, mi.timestampsToReturn)); t != nil {
+					triggered = t
+				}
 				mi.previousQueuedValue = v
 			}
 		}
 	}
-	if resend && mi.monitoringMode == ua.MonitoringModeReporting {
-		if mi.queue.Len() == 0 {
-			v := mi.srv.readValue(mi.session, mi.itemToMonitor)
-			mi.enqueue(withTimestamps(v, mi.timestampsToReturn))
-			mi.previousQueuedValue = v
-		}
+	var (
+		needResend    bool
+		srv           *Server
+		session       *Session
+		itemToMonitor ua.ReadValueID
+		resendGen     uint64
+	)
+	if resend && mi.monitoringMode == ua.MonitoringModeReporting && mi.queue.Len() == 0 && mi.srv != nil {
+		needResend = true
+		srv = mi.srv
+		session = mi.session
+		itemToMonitor = mi.itemToMonitor
+		resendGen = mi.sampleGen
 	}
-	return mi.queue.Len() > 0 && (mi.monitoringMode == ua.MonitoringModeReporting || mi.triggered)
+	available := mi.queue.Len() > 0 && (mi.monitoringMode == ua.MonitoringModeReporting || mi.triggered)
+	mi.Unlock()
+
+	notifyTriggeredItems(triggered)
+	if needResend {
+		v := srv.readValue(session, itemToMonitor)
+		available = mi.applyResendValue(v, resendGen)
+	}
+	return available
 }
 
 func (mi *DataChangeMonitoredItem) isDataChange(current, previous ua.DataValue) bool {
@@ -522,6 +703,9 @@ func (mi *DataChangeMonitoredItem) isDataChange(current, previous ua.DataValue) 
 }
 
 func equalDeadbandAbsolute(current, previous ua.Variant, deadband float64) bool {
+	if math.IsNaN(deadband) || deadband < 0 {
+		return false
+	}
 	if current == nil || previous == nil {
 		return current == previous
 	}
@@ -533,7 +717,11 @@ func equalDeadbandAbsolute(current, previous ua.Variant, deadband float64) bool 
 	switch vc.Kind() {
 	case reflect.Array:
 		for i := 0; i < vc.Len(); i++ {
-			if !equalDeadbandAbsolute(vc.Index(i), vp.Index(i), deadband) {
+			elemC, elemP := vc.Index(i), vp.Index(i)
+			if !elemC.CanInterface() || !elemP.CanInterface() {
+				return false
+			}
+			if !equalDeadbandAbsolute(elemC.Interface(), elemP.Interface(), deadband) {
 				return false
 			}
 		}
@@ -545,23 +733,41 @@ func equalDeadbandAbsolute(current, previous ua.Variant, deadband float64) bool 
 		if vc.Len() != vp.Len() {
 			return false
 		}
-		if vc.UnsafePointer() == vp.UnsafePointer() {
+		if vc.Len() == 0 {
 			return true
 		}
-		// special case for []byte, which is common.
-		if vc.Type().Elem().Kind() == reflect.Uint8 {
+		// special case for []byte with zero deadband, which is common.
+		if deadband == 0 && vc.Type().Elem().Kind() == reflect.Uint8 {
 			return bytes.Equal(vc.Bytes(), vp.Bytes())
 		}
 		for i := 0; i < vc.Len(); i++ {
-			if !equalDeadbandAbsolute(vc.Index(i), vp.Index(i), deadband) {
+			elemC, elemP := vc.Index(i), vp.Index(i)
+			if !elemC.CanInterface() || !elemP.CanInterface() {
+				return false
+			}
+			if !equalDeadbandAbsolute(elemC.Interface(), elemP.Interface(), deadband) {
 				return false
 			}
 		}
 		return true
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return math.Abs(float64(vc.Int()-vp.Int())) <= deadband
+		a, b := vc.Int(), vp.Int()
+		var diff uint64
+		if a >= b {
+			diff = uint64(a) - uint64(b)
+		} else {
+			diff = uint64(b) - uint64(a)
+		}
+		return float64(diff) <= deadband
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return math.Abs(float64(vc.Uint()-vp.Uint())) <= deadband
+		a, b := vc.Uint(), vp.Uint()
+		var diff uint64
+		if a >= b {
+			diff = a - b
+		} else {
+			diff = b - a
+		}
+		return float64(diff) <= deadband
 	case reflect.Float32, reflect.Float64:
 		return math.Abs(vc.Float()-vp.Float()) <= deadband
 	}

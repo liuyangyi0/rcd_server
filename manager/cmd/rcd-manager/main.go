@@ -65,17 +65,18 @@ func execute(args []string) error {
 	if err != nil {
 		return err
 	}
-	runner := func(ctx context.Context) error { return app.RunProgram(ctx, cfg) }
 	isService, err := service.IsService()
 	if err != nil {
 		return fmt.Errorf("detect Windows service context: %w", err)
 	}
 	if isService {
-		return service.Run(runner)
+		return service.RunWithReady(func(ctx context.Context, ready func()) error {
+			return app.RunProgramWithReady(ctx, cfg, ready)
+		})
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runner(ctx)
+	return app.RunProgram(ctx, cfg)
 }
 
 func agentCommand(args []string) error {
@@ -152,9 +153,13 @@ Runtime options:
   --opc-advertise-host HOST
   --opc-username NAME
   --http-listen HOST:PORT
+  --http-allowed-hosts HOSTS
   --command-timeout DURATION
   --command-pending-timeout DURATION
+  --data-stale-threshold DURATION
   --shutdown-timeout DURATION
+  --audit-retention DURATION
+  --max-audit-rows COUNT
   --dev
 
 Linux process-agent options:

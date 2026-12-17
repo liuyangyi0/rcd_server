@@ -124,7 +124,7 @@ const baseHelpTopics: readonly HelpTopic[] = [
         { name: 'ns=3;s=Groups/<组ID>/PointNodeIds', type: 'String[]', access: '只读', description: '返回本组业务点的标识字符串，不是完整NodeId；读取时使用ns=2;s=<返回的字符串>。' },
         { name: 'ns=3;s=Groups/<组ID>/CatalogRevision', type: 'UInt64', access: '只读', description: '读取目录前后版本必须相同、非零且为偶数；否则重读，避免拼接两版目录。' },
       ], steps: ['先读CatalogRevision，再读PointNodeIds及成员覆盖信息，最后重读CatalogRevision；一致后才使用这份目录。', '成员的ProvidedPointNodeIds / MissingPointNodeIds说明覆盖，CoverageKnown=false表示还不能确认。MemberSourceIds只是配置成员，不代表每台都有全部点。', '优先Browse或使用目录返回的原始标识，不从显示名称猜NodeId。目录revision与Session选源revision分别使用。'] },
-    ], links: [{ to: '/groups', label: '打开分组与 Session 选源' }, { to: '/sources', label: '查看稳定来源 ID' }],
+    ], links: [{ to: '/workbench', label: '网关工作台 · 查看来源质量、会话与选源偏离' }, { to: '/groups', label: '打开分组与 Session 选源' }, { to: '/sources', label: '查看稳定来源 ID' }],
   },
   {
     id: 'commands', category: '日常操作', title: '下发命令、队列与结果',

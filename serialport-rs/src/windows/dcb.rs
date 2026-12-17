@@ -85,7 +85,13 @@ pub(crate) fn set_parity(dcb: &mut DCB, parity: Parity) {
         Parity::Space => SPACEPARITY,
     };
 
-    dcb.set_fParity(if parity == Parity::None { FALSE } else { TRUE } as DWORD);
+    // Enable input parity checking only for Odd/Even. For Mark/Space (e.g. 9-bit
+    // addressing), keeping fParity disabled prevents Win32 CE_RXPARITY byte drops
+    // or replacements and aligns with Linux raw reception behavior.
+    dcb.set_fParity(match parity {
+        Parity::Odd | Parity::Even => TRUE as DWORD,
+        Parity::None | Parity::Mark | Parity::Space => FALSE as DWORD,
+    });
 }
 
 pub(crate) fn set_stop_bits(dcb: &mut DCB, stop_bits: StopBits) {
@@ -98,22 +104,86 @@ pub(crate) fn set_stop_bits(dcb: &mut DCB, stop_bits: StopBits) {
 pub(crate) fn set_flow_control(dcb: &mut DCB, flow_control: FlowControl) {
     match flow_control {
         FlowControl::None => {
-            dcb.set_fOutxCtsFlow(0);
-            dcb.set_fRtsControl(0);
-            dcb.set_fOutX(0);
-            dcb.set_fInX(0);
+            dcb.set_fOutxCtsFlow(FALSE as DWORD);
+            dcb.set_fRtsControl(RTS_CONTROL_DISABLE);
+            dcb.set_fOutX(FALSE as DWORD);
+            dcb.set_fInX(FALSE as DWORD);
         }
         FlowControl::Software => {
-            dcb.set_fOutxCtsFlow(0);
-            dcb.set_fRtsControl(0);
-            dcb.set_fOutX(1);
-            dcb.set_fInX(1);
+            dcb.set_fOutxCtsFlow(FALSE as DWORD);
+            dcb.set_fRtsControl(RTS_CONTROL_DISABLE);
+            dcb.set_fOutX(TRUE as DWORD);
+            dcb.set_fInX(TRUE as DWORD);
         }
         FlowControl::Hardware => {
-            dcb.set_fOutxCtsFlow(1);
-            dcb.set_fRtsControl(1);
-            dcb.set_fOutX(0);
-            dcb.set_fInX(0);
+            dcb.set_fOutxCtsFlow(TRUE as DWORD);
+            dcb.set_fRtsControl(RTS_CONTROL_HANDSHAKE);
+            dcb.set_fOutX(FALSE as DWORD);
+            dcb.set_fInX(FALSE as DWORD);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zeroed_dcb() -> DCB {
+        unsafe { MaybeUninit::zeroed().assume_init() }
+    }
+
+    #[test]
+    fn set_parity_configures_all_variants() {
+        let mut dcb = zeroed_dcb();
+
+        set_parity(&mut dcb, Parity::Odd);
+        assert_eq!(dcb.Parity, ODDPARITY);
+        assert_eq!(dcb.fParity(), TRUE as DWORD);
+
+        set_parity(&mut dcb, Parity::Even);
+        assert_eq!(dcb.Parity, EVENPARITY);
+        assert_eq!(dcb.fParity(), TRUE as DWORD);
+
+        // Transitioning from Even to Mark/Space/None must clear fParity back to FALSE.
+        set_parity(&mut dcb, Parity::Mark);
+        assert_eq!(dcb.Parity, MARKPARITY);
+        assert_eq!(dcb.fParity(), FALSE as DWORD);
+
+        set_parity(&mut dcb, Parity::Even);
+        assert_eq!(dcb.fParity(), TRUE as DWORD);
+
+        set_parity(&mut dcb, Parity::Space);
+        assert_eq!(dcb.Parity, SPACEPARITY);
+        assert_eq!(dcb.fParity(), FALSE as DWORD);
+
+        set_parity(&mut dcb, Parity::Odd);
+        assert_eq!(dcb.fParity(), TRUE as DWORD);
+
+        set_parity(&mut dcb, Parity::None);
+        assert_eq!(dcb.Parity, NOPARITY);
+        assert_eq!(dcb.fParity(), FALSE as DWORD);
+    }
+
+    #[test]
+    fn set_flow_control_configures_all_variants() {
+        let mut dcb = zeroed_dcb();
+
+        set_flow_control(&mut dcb, FlowControl::Hardware);
+        assert_eq!(dcb.fOutxCtsFlow(), TRUE as DWORD);
+        assert_eq!(dcb.fRtsControl(), RTS_CONTROL_HANDSHAKE);
+        assert_eq!(dcb.fOutX(), FALSE as DWORD);
+        assert_eq!(dcb.fInX(), FALSE as DWORD);
+
+        set_flow_control(&mut dcb, FlowControl::Software);
+        assert_eq!(dcb.fOutxCtsFlow(), FALSE as DWORD);
+        assert_eq!(dcb.fRtsControl(), RTS_CONTROL_DISABLE);
+        assert_eq!(dcb.fOutX(), TRUE as DWORD);
+        assert_eq!(dcb.fInX(), TRUE as DWORD);
+
+        set_flow_control(&mut dcb, FlowControl::None);
+        assert_eq!(dcb.fOutxCtsFlow(), FALSE as DWORD);
+        assert_eq!(dcb.fRtsControl(), RTS_CONTROL_DISABLE);
+        assert_eq!(dcb.fOutX(), FALSE as DWORD);
+        assert_eq!(dcb.fInX(), FALSE as DWORD);
     }
 }

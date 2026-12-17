@@ -157,6 +157,10 @@ export function normalizeSource(payload: unknown): Source {
     id: text(first(body, 'id', 'source_id', 'sourceId')),
     name: text(first(body, 'name', 'display_name', 'displayName'), text(first(body, 'id', 'source_id', 'sourceId'))),
     groupId: text(first(body, 'group_id', 'groupId')),
+    connectedAt: timestamp(body.connected_at),
+    disconnectedAt: timestamp(body.disconnected_at),
+    lastProbeLatencyMs: number(body.last_probe_latency_ms),
+    statusCodeCounts: Object.fromEntries(Object.entries(record(body.status_code_counts)).map(([code, count]) => [code, number(count)])),
     groupBindings: Array.isArray(rawBindings) ? rawBindings.map((value) => {
       const binding = record(value);
       return { groupId: text(first(binding, 'group_id', 'groupId')), portId: text(first(binding, 'port_id', 'portId')), deviceId: text(first(binding, 'device_id', 'deviceId')) };
@@ -198,6 +202,10 @@ export function normalizeSession(payload: unknown): UaSession {
   }
   return {
     id: text(first(body, 'id', 'session_id', 'sessionId')),
+    clientApplicationUri: text(body.client_application_uri),
+    attached: body.attached === undefined ? undefined : bool(body.attached),
+    subscriptionCount: number(first(body, 'subscriptions', 'subscription_count')),
+    monitoredItemCount: number(first(body, 'monitored_items', 'monitored_item_count')),
     clientName: text(first(body, 'client_name', 'clientName', 'application_name', 'applicationName', 'client_application_uri', 'clientApplicationURI'), '匿名客户端'),
     remoteAddress: text(first(body, 'remote_address', 'remoteAddress', 'remote'), '—'),
     connectedAt: timestamp(first(body, 'connected_at', 'connectedAt', 'activated_at', 'activatedAt')),

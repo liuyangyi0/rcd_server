@@ -37,7 +37,8 @@ not silently move to a different server implementation.
   value.
 - `DataChangeMonitoredItem.ForceSample` and
   `Server.ForceResampleSessionNodes` enqueue a fresh sample only for matching
-  `(session, node)` monitored items after a route switch.
+  `(session, node)` monitored items after a route switch. Disabled items clear
+  stale queues and return without growing `prequeue`.
 - `Server.Sessions` returns immutable lifecycle snapshots. Endpoint caching is
   synchronized and returns defensive slice copies.
 - `QueueSessionNodeValue` / `DataChangeMonitoredItem.QueueValue` append a captured

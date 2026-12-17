@@ -6,7 +6,7 @@ use std::{
 
 use super::{
     monitored_item::MonitoredItem,
-    subscription::{MonitoredItemHandle, Subscription, TickReason, TickResult},
+    subscription::{MonitoredItemHandle, Subscription, SubscriptionState, TickReason, TickResult},
     CreateMonitoredItem, NonAckedPublish, PendingPublish, PersistentSessionKey,
 };
 use hashbrown::{HashMap, HashSet};
@@ -558,10 +558,12 @@ impl SessionSubscriptions {
         now: &DateTimeUtc,
         now_instant: Instant,
         mut request: PendingPublish,
-    ) {
+    ) -> Vec<u32> {
+        let mut removed_subscriptions = Vec::new();
         if self.publish_request_queue.len() >= self.max_publish_requests() {
             // Tick to trigger publish, maybe remove a request to make space for new one
-            let _ = self.tick(now, now_instant, TickReason::ReceivePublishRequest);
+            let (_, removed) = self.tick(now, now_instant, TickReason::ReceivePublishRequest);
+            removed_subscriptions.extend(removed);
         }
 
         if self.publish_request_queue.len() >= self.max_publish_requests() {
@@ -580,7 +582,9 @@ impl SessionSubscriptions {
 
         request.ack_results = self.process_subscription_acks(&request.request);
         self.publish_request_queue.push_back(request);
-        self.tick(now, now_instant, TickReason::ReceivePublishRequest);
+        let (_, removed) = self.tick(now, now_instant, TickReason::ReceivePublishRequest);
+        removed_subscriptions.extend(removed);
+        removed_subscriptions
     }
 
     pub(crate) fn tick(
@@ -588,8 +592,9 @@ impl SessionSubscriptions {
         now: &DateTimeUtc,
         now_instant: Instant,
         tick_reason: TickReason,
-    ) -> Vec<MonitoredItemRef> {
+    ) -> (Vec<MonitoredItemRef>, Vec<u32>) {
         let mut to_delete = Vec::new();
+        let mut removed_subscriptions = Vec::new();
         if self.subscriptions.is_empty() {
             for pb in self.publish_request_queue.drain(..) {
                 let _ = pb.response.send(
@@ -597,10 +602,11 @@ impl SessionSubscriptions {
                         .into(),
                 );
             }
-            return to_delete;
+            return (to_delete, removed_subscriptions);
         }
 
         self.remove_expired_publish_requests(now_instant);
+        let session_closed = self.session.read().is_closed();
 
         let subscription_ids = {
             // Sort subscriptions by priority
@@ -634,6 +640,13 @@ impl SessionSubscriptions {
                     break;
                 }
             }
+            // If the owning session is already closed, no client will ever send a PublishRequest
+            // to drain the queued StatusChangeNotification on a Closed subscription. Discard it so
+            // ready_to_remove() becomes true and periodic_tick can reclaim all subscription state.
+            if session_closed && subscription.state() == SubscriptionState::Closed {
+                subscription.clear_notifications();
+            }
+
             // Make sure to note if there are more notifications in any subscription.
             more_notifications |= subscription.more_notifications();
 
@@ -656,6 +669,16 @@ impl SessionSubscriptions {
                 self.subscriptions.remove(&sub_id);
                 self.retransmission_queue
                     .retain(|f| f.subscription_id != sub_id);
+                removed_subscriptions.push(sub_id);
+            }
+        }
+
+        if self.subscriptions.is_empty() {
+            for pb in self.publish_request_queue.drain(..) {
+                let _ = pb.response.send(
+                    ServiceFault::new(&pb.request.request_header, StatusCode::BadNoSubscription)
+                        .into(),
+                );
             }
         }
 
@@ -666,12 +689,14 @@ impl SessionSubscriptions {
             let is_last = idx == num_responses - 1;
             let max_retransmission_queue_len = self.max_publish_requests() * 2;
 
-            Self::enqueue_retransmission_notification(
-                &mut self.retransmission_queue,
-                max_retransmission_queue_len,
-                subscription_id,
-                &notification,
-            );
+            if self.subscriptions.contains_key(&subscription_id) {
+                Self::enqueue_retransmission_notification(
+                    &mut self.retransmission_queue,
+                    max_retransmission_queue_len,
+                    subscription_id,
+                    &notification,
+                );
+            }
 
             // Take note of the available sequence numbers after we have added the NonAckedPublish
             // to the list. This makes sure that the available sequence numbers list is not empty and contains
@@ -696,7 +721,7 @@ impl SessionSubscriptions {
             );
         }
 
-        to_delete
+        (to_delete, removed_subscriptions)
     }
 
     fn find_notification_message(
@@ -853,5 +878,151 @@ mod tests {
         assert_eq!(retransmission_queue.len(), 1);
         assert_eq!(retransmission_queue[0].subscription_id, 1);
         assert_eq!(retransmission_queue[0].message.sequence_number, 7);
+    }
+
+    #[tokio::test]
+    async fn expired_subscription_does_not_reenter_retransmission_queue() {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        use chrono::Utc;
+        use opcua_core::{sync::RwLock, ResponseMessage};
+        use opcua_types::{
+            ApplicationDescription, ByteString, MessageSecurityMode, NodeId, PublishRequest,
+            StatusChangeNotification, UAString,
+        };
+
+        use crate::{
+            diagnostics::NamespaceMetadata,
+            identity_token::IdentityToken,
+            node_manager::memory::simple_node_manager,
+            session::instance::Session,
+            subscriptions::{
+                subscription::{Subscription, TickReason},
+                PendingPublish, PersistentSessionKey,
+            },
+            ServerBuilder, SubscriptionLimits,
+        };
+
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_session_subs_retransmit_test_{}",
+            std::process::id()
+        ));
+        let (_server, handle) = ServerBuilder::new_anonymous("session-subs-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:session-subs-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build");
+
+        let session = Arc::new(RwLock::new(Session::create(
+            handle.info(),
+            NodeId::new(0, 1u32),
+            1,
+            60_000,
+            65536,
+            65536,
+            UAString::from("opc.tcp://127.0.0.1:4840/"),
+            "http://opcfoundation.org/UA/SecurityPolicy#None".to_owned(),
+            IdentityToken::None,
+            None,
+            ByteString::null(),
+            UAString::from("test-session"),
+            ApplicationDescription::default(),
+            MessageSecurityMode::None,
+        )));
+
+        let type_tree_static = handle.info().type_tree_getter.get_type_tree_static(
+            &crate::node_manager::RequestContext {
+                current_node_manager_index: 0,
+                inner: Arc::new(crate::node_manager::RequestContextInner {
+                    session: session.clone(),
+                    session_id: 1,
+                    authenticator: handle.info().authenticator.clone(),
+                    token: crate::authenticator::UserToken("ANONYMOUS".to_owned()),
+                    type_tree: handle.info().type_tree.clone(),
+                    subscriptions: handle.subscriptions().clone(),
+                    info: handle.info().clone(),
+                    type_tree_getter: handle.info().type_tree_getter.clone(),
+                }),
+            },
+        );
+
+        let mut session_subs = SessionSubscriptions::new(
+            SubscriptionLimits::default(),
+            PersistentSessionKey {
+                token: crate::authenticator::UserToken("ANONYMOUS".to_owned()),
+                application_uri: String::new(),
+                security_mode: MessageSecurityMode::None,
+            },
+            session,
+            type_tree_static,
+        );
+
+        let sub_id = 77;
+        // max_lifetime_counter = 2, max_keep_alive_counter = 1
+        let sub = Subscription::new(sub_id, true, Duration::from_millis(100), 2, 1, 1, 10, 100);
+        assert!(session_subs.insert(sub, Vec::new()).is_ok());
+
+        let start = Instant::now();
+        let start_dt = Utc::now();
+
+        // Creating -> Normal
+        session_subs.tick(&start_dt, start, TickReason::TickTimerFired);
+        // Normal -> Late (IntervalElapsed8 because no publish request queued, lifetime_counter 2 -> 1)
+        let t1 = start + Duration::from_millis(150);
+        let dt1 = start_dt + chrono::Duration::try_milliseconds(150).unwrap();
+        session_subs.tick(&dt1, t1, TickReason::TickTimerFired);
+
+        // Now queue a PublishRequest BEFORE the final tick that triggers Closed27.
+        // Push directly to simulate a PublishRequest waiting when the subscription expires.
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        session_subs
+            .publish_request_queue
+            .push_back(PendingPublish {
+                request: Box::new(PublishRequest::default()),
+                response: resp_tx,
+                deadline: t1 + Duration::from_secs(30),
+                ack_results: None,
+            });
+
+        // Final tick: Late with lifetime_counter == 1 -> Closed27!
+        // Delivers StatusChangeNotification(BadTimeout) and removes the subscription.
+        let t2 = t1 + Duration::from_millis(150);
+        let dt2 = dt1 + chrono::Duration::try_milliseconds(150).unwrap();
+        let (_deleted_items, removed_subs) =
+            session_subs.tick(&dt2, t2, TickReason::TickTimerFired);
+
+        assert_eq!(removed_subs, vec![sub_id]);
+        assert!(!session_subs.contains(sub_id));
+        assert!(
+            session_subs.retransmission_queue.is_empty(),
+            "removed expired subscription must not leave zombie entries in retransmission_queue"
+        );
+
+        let msg = resp_rx.try_recv().expect("publish response should be sent");
+        let ResponseMessage::Publish(pub_resp) = msg else {
+            panic!("expected PublishResponse");
+        };
+        assert_eq!(pub_resp.subscription_id, sub_id);
+        assert_eq!(pub_resp.available_sequence_numbers, None);
+        let status_change = pub_resp
+            .notification_message
+            .notification_data
+            .as_ref()
+            .unwrap()[0]
+            .inner_as::<StatusChangeNotification>()
+            .unwrap();
+        assert_eq!(status_change.status, StatusCode::BadTimeout);
     }
 }

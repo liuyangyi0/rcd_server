@@ -26,7 +26,7 @@ pub(crate) async fn read(node_managers: NodeManagers, request: Request<ReadReque
         request.request.nodes_to_read,
         request.info.operational_limits.max_nodes_per_read
     );
-    if request.request.max_age < 0.0 {
+    if request.request.max_age.is_nan() || request.request.max_age < 0.0 {
         return service_fault!(request, StatusCode::BadMaxAgeInvalid);
     }
     if request.request.timestamps_to_return == TimestampsToReturn::Invalid {
@@ -419,5 +419,95 @@ pub(crate) async fn history_update(
         }
         .into(),
         request_id: request.request_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use opcua_core::{sync::RwLock, ResponseMessage};
+    use opcua_types::{
+        ApplicationDescription, AttributeId, ByteString, MessageSecurityMode, NodeId, ReadRequest,
+        ReadValueId, StatusCode, TimestampsToReturn, UAString,
+    };
+
+    use crate::{
+        authenticator::UserToken,
+        diagnostics::NamespaceMetadata,
+        identity_token::IdentityToken,
+        node_manager::memory::simple_node_manager,
+        session::{instance::Session, message_handler::Request},
+        ServerBuilder,
+    };
+
+    use super::read;
+
+    #[tokio::test]
+    async fn read_rejects_nan_and_negative_max_age() {
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_attribute_read_test_{}",
+            std::process::id()
+        ));
+        let (_server, handle) = ServerBuilder::new_anonymous("attr-read-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:attr-read-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build");
+
+        let session = Arc::new(RwLock::new(Session::create(
+            handle.info(),
+            NodeId::new(0, 1u32),
+            1,
+            60_000,
+            65536,
+            65536,
+            UAString::from("opc.tcp://127.0.0.1:4840/"),
+            "http://opcfoundation.org/UA/SecurityPolicy#None".to_owned(),
+            IdentityToken::None,
+            None,
+            ByteString::null(),
+            UAString::from("test-session"),
+            ApplicationDescription::default(),
+            MessageSecurityMode::None,
+        )));
+
+        for invalid_max_age in [f64::NAN, -1.0, f64::NEG_INFINITY] {
+            let req = Request {
+                request: Box::new(ReadRequest {
+                    max_age: invalid_max_age,
+                    timestamps_to_return: TimestampsToReturn::Both,
+                    nodes_to_read: Some(vec![ReadValueId {
+                        node_id: NodeId::new(1, "x"),
+                        attribute_id: AttributeId::Value as u32,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                request_id: 1,
+                request_handle: 1,
+                info: handle.info().clone(),
+                session: session.clone(),
+                token: UserToken("ANONYMOUS".to_owned()),
+                subscriptions: handle.subscriptions().clone(),
+                session_id: 1,
+            };
+
+            let resp = read(handle.node_managers().clone(), req).await;
+            assert!(matches!(resp.message, ResponseMessage::ServiceFault(_)));
+            assert_eq!(
+                resp.message.response_header().service_result,
+                StatusCode::BadMaxAgeInvalid
+            );
+        }
     }
 }

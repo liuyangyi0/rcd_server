@@ -118,3 +118,27 @@ func TestCommandEvidenceSharedGatewaySkipsOtherSourceWithoutRebinding(t *testing
 		t.Fatal(err)
 	}
 }
+
+func TestCommandAuditIdentitySurvivesFinishAndSearch(t *testing.T) {
+	r := openTestRepository(t)
+	ctx := context.Background()
+	cmd := domain.PendingCommand{ID: "audit-client", SessionID: "s", GroupID: "g", SourceID: "src", Port: "COM1", State: domain.CommandQueued, StartedAt: time.Now(), ClientName: "Client ABC", RemoteAddress: "127.0.0.1:7788", PayloadPreview: "preview"}
+	if err := r.SaveCommand(ctx, cmd); err != nil {
+		t.Fatal(err)
+	}
+	cmd.State = domain.CommandReceived
+	cmd.FinishedAt = time.Now()
+	if err := r.SaveCommand(ctx, cmd); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{cmd.ClientName, cmd.RemoteAddress, cmd.PayloadPreview} {
+		page, total, err := r.ListCommandsFiltered(ctx, CommandFilter{Query: query})
+		if err != nil || total != 1 || len(page) != 1 || page[0].ClientName != cmd.ClientName || page[0].State != cmd.State {
+			t.Fatalf("%s: %+v %v", query, page, err)
+		}
+	}
+	detail, err := r.CommandDetail(ctx, cmd.ID)
+	if err != nil || detail.Command.RemoteAddress != cmd.RemoteAddress || detail.Command.PayloadPreview != cmd.PayloadPreview {
+		t.Fatalf("%+v %v", detail, err)
+	}
+}

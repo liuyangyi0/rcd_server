@@ -11,6 +11,7 @@ import (
 	awu "github.com/awcullen/opcua/ua"
 	gopcua "github.com/gopcua/opcua"
 	"github.com/gopcua/opcua/id"
+	"github.com/gopcua/opcua/monitor"
 	gu "github.com/gopcua/opcua/ua"
 
 	"rcd_manager/internal/domain"
@@ -156,6 +157,18 @@ func TestUpstreamServerReturnsDifferentValuesForSameNodeBySession(t *testing.T) 
 	}
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.ListenAndServe() }()
+	serverClosed := false
+	t.Cleanup(func() {
+		if serverClosed {
+			return
+		}
+		_ = server.Close()
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Errorf("server did not stop in cleanup")
+		}
+	})
 
 	clientOne := connectAnonymousClient(t, endpoint)
 	clientTwo := connectAnonymousClient(t, endpoint)
@@ -274,6 +287,16 @@ func TestUpstreamServerReturnsDifferentValuesForSameNodeBySession(t *testing.T) 
 	if commandCount != 2 {
 		t.Fatalf("proxied command count = %d", commandCount)
 	}
+	infos := server.SessionInfos()
+	if len(infos) != 2 {
+		t.Fatalf("SessionInfos len = %d, want 2", len(infos))
+	}
+	for _, info := range infos {
+		if !info.Attached || info.SecurityPolicy != "None" || info.SecurityMode != "None" ||
+			info.AuthMechanism != "Anonymous" || info.UserID != "<anonymous>" || info.TimeoutMs <= 0 {
+			t.Fatalf("unexpected SessionInfo = %#v", info)
+		}
+	}
 
 	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	_ = clientOne.Close(closeCtx)
@@ -282,6 +305,7 @@ func TestUpstreamServerReturnsDifferentValuesForSameNodeBySession(t *testing.T) 
 	if err := server.Close(); err != nil {
 		t.Fatal(err)
 	}
+	serverClosed = true
 	select {
 	case <-serverDone:
 	case <-time.After(5 * time.Second):
@@ -382,6 +406,74 @@ func TestUpstreamSecureEndpointSupportsAnonymousAndUsername(t *testing.T) {
 			t.Fatalf("%s secure NamespaceArray = %#v", label, namespaces)
 		}
 	}
+
+	// Reconcile two variables so we can attach a real subscription with 2 monitored items
+	// and verify SessionInfos() (via Subscription.ItemCount()) and SessionClientInfo().
+	if err := server.ReconcileCatalog(domain.CatalogUnion{Groups: map[string]map[string]domain.CatalogNode{
+		"g": {
+			"KKS1": {
+				Key: domain.NodeKey{NamespaceURI: BusinessNamespaceURI, Identifier: "KKS1"}, BrowseName: "KKS1",
+				ParentPath: "Objects/Devices", Class: domain.NodeClassVariable, DataType: domain.DataTypeUInt32, ValueRank: -1,
+			},
+			"KKS2": {
+				Key: domain.NodeKey{NamespaceURI: BusinessNamespaceURI, Identifier: "KKS2"}, BrowseName: "KKS2",
+				ParentPath: "Objects/Devices", Class: domain.NodeClassVariable, DataType: domain.DataTypeUInt32, ValueRank: -1,
+			},
+		},
+	}}, []domain.Group{{ID: "g", DefaultSourceID: "a", Revision: 1}}, []domain.Source{{ID: "a", GroupID: "g", Enabled: true, CatalogState: domain.CatalogReady}}); err != nil {
+		t.Fatal(err)
+	}
+	mon, err := monitor.NewNodeMonitor(username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subCtx, subCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer subCancel()
+	sub, err := mon.Subscribe(subCtx, &gopcua.SubscriptionParameters{
+		Interval: 250 * time.Millisecond, LifetimeCount: 60, MaxKeepAliveCount: 10,
+	}, func(_ *monitor.Subscription, _ *monitor.DataChangeMessage) {})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	defer func() {
+		unsubCtx, unsubCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer unsubCancel()
+		_ = sub.Unsubscribe(unsubCtx)
+	}()
+	if _, err := sub.AddMonitorItems(subCtx,
+		monitor.Request{NodeID: gu.NewStringNodeID(2, "KKS1"), MonitoringMode: gu.MonitoringModeReporting, MonitoringParameters: &gu.MonitoringParameters{SamplingInterval: 250, QueueSize: 1}},
+		monitor.Request{NodeID: gu.NewStringNodeID(2, "KKS2"), MonitoringMode: gu.MonitoringModeReporting, MonitoringParameters: &gu.MonitoringParameters{SamplingInterval: 250, QueueSize: 1}},
+	); err != nil {
+		t.Fatalf("AddMonitorItems: %v", err)
+	}
+
+	infos := server.SessionInfos()
+	if len(infos) != 2 {
+		t.Fatalf("SessionInfos len = %d, want 2", len(infos))
+	}
+	byMech := make(map[string]UpstreamSessionInfo, len(infos))
+	for _, info := range infos {
+		byMech[info.AuthMechanism] = info
+		sid := fmt.Sprint(info.Snapshot.SessionID)
+		name, addr, ok := server.SessionClientInfo(sid)
+		if !ok || name != info.Snapshot.SessionName || addr != info.Snapshot.RemoteAddress || addr == "" {
+			t.Fatalf("SessionClientInfo(%q) = (%q, %q, %v), want (%q, %q, true)", sid, name, addr, ok, info.Snapshot.SessionName, info.Snapshot.RemoteAddress)
+		}
+	}
+	anonInfo, okAnon := byMech["Anonymous"]
+	userInfo, okUser := byMech["UserName"]
+	if !okAnon || !anonInfo.Attached || anonInfo.UserID != "<anonymous>" || anonInfo.SubscriptionCount != 0 || anonInfo.MonitoredItemCount != 0 {
+		t.Fatalf("anonymous SessionInfo = %#v", anonInfo)
+	}
+	if !okUser || !userInfo.Attached || userInfo.UserID != "operator" || userInfo.SubscriptionCount != 1 || userInfo.MonitoredItemCount != 2 {
+		t.Fatalf("username SessionInfo = %#v", userInfo)
+	}
+	if _, _, ok := server.SessionClientInfo("missing-session"); ok {
+		t.Fatal("SessionClientInfo returned ok for missing session")
+	}
+	if _, _, ok := server.SessionClientInfo(""); ok {
+		t.Fatal("SessionClientInfo returned ok for empty session")
+	}
 }
 
 func connectAnonymousClient(t *testing.T, endpoint string) *gopcua.Client {
@@ -415,6 +507,11 @@ func connectAnonymousClient(t *testing.T, endpoint string) *gopcua.Client {
 	if err := client.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer closeCancel()
+		_ = client.Close(closeCtx)
+	})
 	return client
 }
 
@@ -468,4 +565,71 @@ func connectSecureClient(t *testing.T, endpoint string, pair pki.Pair, username,
 		_ = client.Close(closeCtx)
 	})
 	return client
+}
+
+func TestUpstreamServerListenAndServeSplitBind(t *testing.T) {
+	pair, err := pki.Ensure(t.TempDir(), "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := newSessionIsolationBackend()
+
+	// 1. Listen() fails immediately when the target port is already occupied.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	occupiedPort := occupied.Addr().(*net.TCPAddr).Port
+	blockedSrv, err := NewUpstreamServer(UpstreamConfig{
+		EndpointURL:        fmt.Sprintf("opc.tcp://127.0.0.1:%d", occupiedPort),
+		ListenAddress:      occupied.Addr().String(),
+		CertificateFile:    pair.CertificatePath,
+		PrivateKeyFile:     pair.PrivateKeyPath,
+		InsecureSkipVerify: true,
+	}, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blockedSrv.Close()
+	if ln, err := blockedSrv.Listen(); err == nil {
+		_ = ln.Close()
+		t.Fatal("Listen() unexpectedly succeeded on an occupied port")
+	}
+
+	// 2. Listen() + Serve(ctx, ln) binds synchronously and stops cleanly on context cancellation.
+	srv, err := NewUpstreamServer(UpstreamConfig{
+		EndpointURL:        "opc.tcp://127.0.0.1:0",
+		ListenAddress:      "127.0.0.1:0",
+		CertificateFile:    pair.CertificatePath,
+		PrivateKeyFile:     pair.PrivateKeyPath,
+		InsecureSkipVerify: true,
+	}, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("Listen() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(ctx, ln)
+	}()
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		cancel()
+		t.Fatalf("dial bound OPC listener failed: %v", err)
+	}
+	_ = conn.Close()
+
+	cancel()
+	select {
+	case <-serveDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve(ctx, ln) did not exit after context cancellation")
+	}
 }

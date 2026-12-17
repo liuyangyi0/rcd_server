@@ -3,14 +3,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
+	"log/slog"
 	"math"
 	"reflect"
 	"sort"
@@ -21,15 +25,10 @@ import (
 	"time"
 
 	"github.com/awcullen/opcua/ua"
-	"github.com/djherbis/buffer"
 	"github.com/google/uuid"
 )
 
-// RSA ciphertext is padded to the modulus size. The private exponent may be
-// shorter, so its encoded length must never determine username-token blocks.
-func rsaCiphertextBlockSize(key *rsa.PrivateKey) int {
-	return key.Size()
-}
+func rsaCiphertextBlockSize(key *rsa.PrivateKey) int { return key.Size() }
 
 // FindServers returns the Servers known to a Server or Discovery Server.
 func (srv *Server) findServers(ch *serverSecureChannel, requestid uint32, req *ua.FindServersRequest) error {
@@ -106,7 +105,29 @@ func (srv *Server) handleCreateSession(ch *serverSecureChannel, requestid uint32
 		ch.Abort(ua.BadSecurityPolicyRejected, "")
 		return nil
 	}
-	// check nonce
+	// check nonce and certificate binding
+	if ch.SecurityPolicyURI() != ua.SecurityPolicyURINone {
+		if len(req.ClientCertificate) == 0 || !bytes.Equal([]byte(req.ClientCertificate), ch.RemoteCertificate()) {
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+			err := ch.Write(
+				&ua.ServiceFault{
+					ResponseHeader: ua.ResponseHeader{
+						Timestamp:     time.Now(),
+						RequestHandle: req.RequestHandle,
+						ServiceResult: ua.BadSecurityChecksFailed,
+					},
+				},
+				requestid,
+			)
+			if err != nil {
+				return err
+			}
+			return nil
+		}
+	}
 	switch ch.SecurityPolicyURI() {
 	case ua.SecurityPolicyURIBasic128Rsa15, ua.SecurityPolicyURIBasic256, ua.SecurityPolicyURIBasic256Sha256,
 		ua.SecurityPolicyURIAes128Sha256RsaOaep, ua.SecurityPolicyURIAes256Sha256RsaPss:
@@ -219,18 +240,21 @@ func (srv *Server) handleCreateSession(ch *serverSecureChannel, requestid uint32
 		sessionName = req.ClientDescription.ApplicationURI
 	}
 	sessionTimeout := req.RequestedSessionTimeout
-	if sessionTimeout < minSessionTimeout {
+	if math.IsNaN(sessionTimeout) || math.IsInf(sessionTimeout, 0) || sessionTimeout < minSessionTimeout {
 		sessionTimeout = minSessionTimeout
 	}
 	if sessionTimeout > maxSessionTimeout {
 		sessionTimeout = maxSessionTimeout
 	}
+	sessionID := ua.NewNodeIDOpaque(1, ua.ByteString(getNextNonce(15)))
+	authToken := ua.NewNodeIDOpaque(0, ua.ByteString(getNextNonce(nonceLength)))
+	serverNonce := ua.ByteString(getNextNonce(nonceLength))
 	session := NewSession(
 		srv,
-		ua.NewNodeIDOpaque(1, ua.ByteString(getNextNonce(15))),
+		sessionID,
 		sessionName,
-		ua.NewNodeIDOpaque(0, ua.ByteString(getNextNonce(nonceLength))),
-		ua.ByteString(getNextNonce(nonceLength)),
+		authToken,
+		serverNonce,
 		sessionTimeout,
 		req.ClientDescription,
 		req.ServerURI,
@@ -239,6 +263,7 @@ func (srv *Server) handleCreateSession(ch *serverSecureChannel, requestid uint32
 		req.MaxResponseMessageSize,
 	)
 	session.SetRemoteAddress(ch.RemoteAddress())
+	session.SetInitialSecurity(ch.SecurityPolicyURI(), ch.SecurityMode())
 	err := srv.SessionManager().Add(session)
 	if err != nil {
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
@@ -266,10 +291,10 @@ func (srv *Server) handleCreateSession(ch *serverSecureChannel, requestid uint32
 				Timestamp:     time.Now(),
 				RequestHandle: req.RequestHeader.RequestHandle,
 			},
-			SessionID:                  session.sessionId,
-			AuthenticationToken:        session.authenticationToken,
-			RevisedSessionTimeout:      session.timeout,
-			ServerNonce:                session.sessionNonce,
+			SessionID:                  sessionID,
+			AuthenticationToken:        authToken,
+			RevisedSessionTimeout:      sessionTimeout,
+			ServerNonce:                serverNonce,
 			ServerCertificate:          ua.ByteString(srv.LocalCertificate()),
 			ServerEndpoints:            srv.Endpoints(),
 			ServerSoftwareCertificates: nil,
@@ -317,41 +342,134 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 		return nil
 	}
 
-	// verify the client's signature.
+	// Prevent security downgrade and bind secured sessions to the client certificate from CreateSession.
+	initialPolicy, initialMode := session.InitialSecurity()
+	securedSession := initialPolicy != "" && initialPolicy != ua.SecurityPolicyURINone
+	chPolicy := ch.SecurityPolicyURI()
+	if securedSession {
+		if chPolicy == "" || chPolicy == ua.SecurityPolicyURINone || securityPolicyStrength(chPolicy) < securityPolicyStrength(initialPolicy) {
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+			err := ch.Write(
+				&ua.ServiceFault{
+					ResponseHeader: ua.ResponseHeader{
+						Timestamp:     time.Now(),
+						RequestHandle: req.RequestHandle,
+						ServiceResult: ua.BadSecurityPolicyRejected,
+					},
+				},
+				requestid,
+			)
+			if err != nil {
+				return err
+			}
+			return nil
+		}
+		if ch.SecurityMode() < initialMode {
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
+			atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+			err := ch.Write(
+				&ua.ServiceFault{
+					ResponseHeader: ua.ResponseHeader{
+						Timestamp:     time.Now(),
+						RequestHandle: req.RequestHandle,
+						ServiceResult: ua.BadSecurityModeRejected,
+					},
+				},
+				requestid,
+			)
+			if err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+
+	// verify the client's certificate binding and signature.
 	var err error
-	switch ch.SecurityPolicyURI() {
-	case ua.SecurityPolicyURIBasic128Rsa15, ua.SecurityPolicyURIBasic256:
-		hash := crypto.SHA1.New()
-		hash.Write(srv.LocalCertificate())
-		hash.Write([]byte(session.SessionNonce()))
-		hashed := hash.Sum(nil)
-		err = rsa.VerifyPKCS1v15(ch.RemotePublicKey(), crypto.SHA1, hashed, []byte(req.ClientSignature.Signature))
+	if securedSession || chPolicy != ua.SecurityPolicyURINone {
+		sessionCert := []byte(session.ClientCertificate())
+		var verifyKey *rsa.PublicKey
+		if securedSession || len(sessionCert) > 0 {
+			if len(sessionCert) == 0 || !bytes.Equal(ch.RemoteCertificate(), sessionCert) {
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+				err := ch.Write(
+					&ua.ServiceFault{
+						ResponseHeader: ua.ResponseHeader{
+							Timestamp:     time.Now(),
+							RequestHandle: req.RequestHandle,
+							ServiceResult: ua.BadSecurityChecksFailed,
+						},
+					},
+					requestid,
+				)
+				if err != nil {
+					return err
+				}
+				return nil
+			}
+			var keyOK bool
+			verifyKey, keyOK = parseRSAPublicKey(sessionCert)
+			if !keyOK {
+				err = ua.BadApplicationSignatureInvalid
+			}
+		} else {
+			verifyKey = ch.RemotePublicKey()
+			if verifyKey == nil {
+				err = ua.BadApplicationSignatureInvalid
+			}
+		}
+		if err == nil {
+			switch chPolicy {
+			case ua.SecurityPolicyURIBasic128Rsa15, ua.SecurityPolicyURIBasic256:
+				hash := crypto.SHA1.New()
+				hash.Write(srv.LocalCertificate())
+				hash.Write([]byte(session.SessionNonce()))
+				hashed := hash.Sum(nil)
+				err = rsa.VerifyPKCS1v15(verifyKey, crypto.SHA1, hashed, []byte(req.ClientSignature.Signature))
 
-	case ua.SecurityPolicyURIBasic256Sha256, ua.SecurityPolicyURIAes128Sha256RsaOaep:
-		hash := crypto.SHA256.New()
-		hash.Write(srv.LocalCertificate())
-		hash.Write([]byte(session.SessionNonce()))
-		hashed := hash.Sum(nil)
-		err = rsa.VerifyPKCS1v15(ch.RemotePublicKey(), crypto.SHA256, hashed, []byte(req.ClientSignature.Signature))
+			case ua.SecurityPolicyURIBasic256Sha256, ua.SecurityPolicyURIAes128Sha256RsaOaep:
+				hash := crypto.SHA256.New()
+				hash.Write(srv.LocalCertificate())
+				hash.Write([]byte(session.SessionNonce()))
+				hashed := hash.Sum(nil)
+				err = rsa.VerifyPKCS1v15(verifyKey, crypto.SHA256, hashed, []byte(req.ClientSignature.Signature))
 
-	case ua.SecurityPolicyURIAes256Sha256RsaPss:
-		hash := crypto.SHA256.New()
-		hash.Write(srv.LocalCertificate())
-		hash.Write([]byte(session.SessionNonce()))
-		hashed := hash.Sum(nil)
-		err = rsa.VerifyPSS(ch.RemotePublicKey(), crypto.SHA256, hashed, []byte(req.ClientSignature.Signature), &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+			case ua.SecurityPolicyURIAes256Sha256RsaPss:
+				hash := crypto.SHA256.New()
+				hash.Write(srv.LocalCertificate())
+				hash.Write([]byte(session.SessionNonce()))
+				hashed := hash.Sum(nil)
+				err = rsa.VerifyPSS(verifyKey, crypto.SHA256, hashed, []byte(req.ClientSignature.Signature), &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+
+			default:
+				err = ua.BadSecurityPolicyRejected
+			}
+		}
 	}
 	if err != nil {
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+		status := ua.BadApplicationSignatureInvalid
+		var code ua.StatusCode
+		if errors.As(err, &code) {
+			status = code
+		}
 		err = ch.Write(
 			&ua.ServiceFault{
 				ResponseHeader: ua.ResponseHeader{
 					Timestamp:     time.Now(),
 					RequestHandle: req.RequestHandle,
-					ServiceResult: ua.BadApplicationSignatureInvalid,
+					ServiceResult: status,
 				},
 			},
 			requestid,
@@ -368,7 +486,7 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 	case ua.IssuedIdentityToken:
 		var tokenPolicy *ua.UserTokenPolicy
 		for _, t := range ch.LocalEndpoint().UserIdentityTokens {
-			if t.TokenType == ua.UserTokenTypeCertificate && t.PolicyID == userIdentityToken.PolicyID {
+			if t.TokenType == ua.UserTokenTypeIssuedToken && t.PolicyID == userIdentityToken.PolicyID {
 				tokenPolicy = &t
 				break
 			}
@@ -492,18 +610,26 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 			hash.Write([]byte(session.SessionNonce()))
 			hashed := hash.Sum(nil)
 			err = rsa.VerifyPSS(userKey, crypto.SHA256, hashed, []byte(req.UserTokenSignature.Signature), &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+
+		default:
+			err = ua.BadSecurityPolicyRejected
 		}
 		if err != nil {
 			atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
 			atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
 			atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
 			atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+			status := ua.BadIdentityTokenRejected
+			var code ua.StatusCode
+			if errors.As(err, &code) {
+				status = code
+			}
 			err := ch.Write(
 				&ua.ServiceFault{
 					ResponseHeader: ua.ResponseHeader{
 						Timestamp:     time.Now(),
 						RequestHandle: req.RequestHandle,
-						ServiceResult: ua.BadIdentityTokenRejected,
+						ServiceResult: status,
 					},
 				},
 				requestid,
@@ -591,30 +717,25 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 				}
 				return nil
 			}
-			plainBuf := buffer.NewPartitionAt(ch.bufferPool)
-			cipherBuf := buffer.NewPartitionAt(ch.bufferPool)
-			cipherBuf.Write(cipherBytes)
-			cipherText := make([]byte, rsaCiphertextBlockSize(srv.localPrivateKey))
-			for cipherBuf.Len() > 0 {
-				cipherBuf.Read(cipherText)
-				// decrypt with local private key.
-				plainText, err := rsa.DecryptPKCS1v15(rand.Reader, srv.localPrivateKey, cipherText)
-				if err != nil {
-					return err
-				}
-				plainBuf.Write(plainText)
-			}
-			plainLength := uint32(0)
-			if plainBuf.Len() > 0 {
-				binary.Read(plainBuf, binary.LittleEndian, &plainLength)
-			}
-			if plainLength < 32 || plainLength > 96 {
+			password, status := decryptUserNamePassword(
+				srv.localPrivateKey,
+				cipherBytes,
+				[]byte(session.SessionNonce()),
+				func(block []byte) ([]byte, error) {
+					return rsa.DecryptPKCS1v15(rand.Reader, srv.localPrivateKey, block)
+				},
+			)
+			if status != ua.Good {
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
 				err := ch.Write(
 					&ua.ServiceFault{
 						ResponseHeader: ua.ResponseHeader{
 							Timestamp:     time.Now(),
 							RequestHandle: req.RequestHandle,
-							ServiceResult: ua.BadIdentityTokenRejected,
+							ServiceResult: status,
 						},
 					},
 					requestid,
@@ -624,11 +745,7 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 				}
 				return nil
 			}
-			passwordBytes := make([]byte, plainLength-32)
-			plainBuf.Read(passwordBytes)
-			cipherBuf.Reset()
-			plainBuf.Reset()
-			userIdentity = ua.UserNameIdentity{UserName: userIdentityToken.UserName, Password: string(passwordBytes)}
+			userIdentity = ua.UserNameIdentity{UserName: userIdentityToken.UserName, Password: password}
 
 		case ua.SecurityPolicyURIBasic256, ua.SecurityPolicyURIBasic256Sha256, ua.SecurityPolicyURIAes128Sha256RsaOaep:
 			if userIdentityToken.EncryptionAlgorithm != ua.RsaOaepKeyWrap {
@@ -651,30 +768,25 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 				}
 				return nil
 			}
-			plainBuf := buffer.NewPartitionAt(ch.bufferPool)
-			cipherBuf := buffer.NewPartitionAt(ch.bufferPool)
-			cipherBuf.Write(cipherBytes)
-			cipherText := make([]byte, rsaCiphertextBlockSize(srv.localPrivateKey))
-			for cipherBuf.Len() > 0 {
-				cipherBuf.Read(cipherText)
-				// decrypt with local private key.
-				plainText, err := rsa.DecryptOAEP(sha1.New(), rand.Reader, srv.localPrivateKey, cipherText, []byte{})
-				if err != nil {
-					return err
-				}
-				plainBuf.Write(plainText)
-			}
-			plainLength := uint32(0)
-			if plainBuf.Len() > 0 {
-				binary.Read(plainBuf, binary.LittleEndian, &plainLength)
-			}
-			if plainLength < 32 || plainLength > 96 {
+			password, status := decryptUserNamePassword(
+				srv.localPrivateKey,
+				cipherBytes,
+				[]byte(session.SessionNonce()),
+				func(block []byte) ([]byte, error) {
+					return rsa.DecryptOAEP(sha1.New(), rand.Reader, srv.localPrivateKey, block, []byte{})
+				},
+			)
+			if status != ua.Good {
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
 				err := ch.Write(
 					&ua.ServiceFault{
 						ResponseHeader: ua.ResponseHeader{
 							Timestamp:     time.Now(),
 							RequestHandle: req.RequestHandle,
-							ServiceResult: ua.BadIdentityTokenRejected,
+							ServiceResult: status,
 						},
 					},
 					requestid,
@@ -684,11 +796,7 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 				}
 				return nil
 			}
-			passwordBytes := make([]byte, plainLength-32)
-			plainBuf.Read(passwordBytes)
-			cipherBuf.Reset()
-			plainBuf.Reset()
-			userIdentity = ua.UserNameIdentity{UserName: userIdentityToken.UserName, Password: string(passwordBytes)}
+			userIdentity = ua.UserNameIdentity{UserName: userIdentityToken.UserName, Password: password}
 
 		case ua.SecurityPolicyURIAes256Sha256RsaPss:
 			if userIdentityToken.EncryptionAlgorithm != ua.RsaOaepSha256KeyWrap {
@@ -711,24 +819,15 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 				}
 				return nil
 			}
-			plainBuf := buffer.NewPartitionAt(ch.bufferPool)
-			cipherBuf := buffer.NewPartitionAt(ch.bufferPool)
-			cipherBuf.Write(cipherBytes)
-			cipherText := make([]byte, rsaCiphertextBlockSize(srv.localPrivateKey))
-			for cipherBuf.Len() > 0 {
-				cipherBuf.Read(cipherText)
-				// decrypt with local private key.
-				plainText, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, srv.localPrivateKey, cipherText, []byte{})
-				if err != nil {
-					return err
-				}
-				plainBuf.Write(plainText)
-			}
-			plainLength := uint32(0)
-			if plainBuf.Len() > 0 {
-				binary.Read(plainBuf, binary.LittleEndian, &plainLength)
-			}
-			if plainLength < 32 || plainLength > 96 {
+			password, status := decryptUserNamePassword(
+				srv.localPrivateKey,
+				cipherBytes,
+				[]byte(session.SessionNonce()),
+				func(block []byte) ([]byte, error) {
+					return rsa.DecryptOAEP(sha256.New(), rand.Reader, srv.localPrivateKey, block, []byte{})
+				},
+			)
+			if status != ua.Good {
 				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedSessionCount, 1)
 				atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
 				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
@@ -738,7 +837,7 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 						ResponseHeader: ua.ResponseHeader{
 							Timestamp:     time.Now(),
 							RequestHandle: req.RequestHandle,
-							ServiceResult: ua.BadIdentityTokenRejected,
+							ServiceResult: status,
 						},
 					},
 					requestid,
@@ -748,11 +847,7 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 				}
 				return nil
 			}
-			passwordBytes := make([]byte, plainLength-32)
-			plainBuf.Read(passwordBytes)
-			cipherBuf.Reset()
-			plainBuf.Reset()
-			userIdentity = ua.UserNameIdentity{UserName: userIdentityToken.UserName, Password: string(passwordBytes)}
+			userIdentity = ua.UserNameIdentity{UserName: userIdentityToken.UserName, Password: password}
 
 		default:
 			userIdentity = ua.UserNameIdentity{UserName: userIdentityToken.UserName, Password: string(cipherBytes)}
@@ -830,12 +925,16 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+		var status ua.StatusCode
+		if !errors.As(err, &status) {
+			status = ua.BadIdentityTokenRejected
+		}
 		err = ch.Write(
 			&ua.ServiceFault{
 				ResponseHeader: ua.ResponseHeader{
 					Timestamp:     time.Now(),
 					RequestHandle: req.RequestHandle,
-					ServiceResult: err.(ua.StatusCode),
+					ServiceResult: status,
 				},
 			},
 			requestid,
@@ -846,10 +945,24 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 		return nil
 	}
 
-	if err := srv.activateSessionBinding(session, ch, userIdentity, ua.ByteString(getNextNonce(nonceLength)), req.LocaleIDs); err != nil {
-		return ch.Write(&ua.ServiceFault{ResponseHeader: ua.ResponseHeader{
-			Timestamp: time.Now(), RequestHandle: req.RequestHandle, ServiceResult: err.(ua.StatusCode),
-		}}, requestid)
+	newNonce := ua.ByteString(getNextNonce(nonceLength))
+	if err := srv.activateSessionBinding(session, ch, userIdentity, newNonce, req.LocaleIDs); err != nil {
+		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedSessionCount, 1)
+		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+		err := ch.Write(
+			&ua.ServiceFault{
+				ResponseHeader: ua.ResponseHeader{
+					Timestamp:     time.Now(),
+					RequestHandle: req.RequestHandle,
+					ServiceResult: ua.BadSessionIDInvalid,
+				},
+			},
+			requestid,
+		)
+		if err != nil {
+			return err
+		}
+		return nil
 	}
 
 	err = ch.Write(
@@ -858,7 +971,7 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 				Timestamp:     time.Now(),
 				RequestHandle: req.RequestHeader.RequestHandle,
 			},
-			ServerNonce:     session.SessionNonce(),
+			ServerNonce:     newNonce,
 			Results:         nil,
 			DiagnosticInfos: nil,
 		},
@@ -867,7 +980,90 @@ func (srv *Server) handleActivateSession(ch *serverSecureChannel, requestid uint
 	if err != nil {
 		return err
 	}
+
 	return nil
+}
+
+const maxBrowsePathDepth = 32
+
+func parseRSAPublicKey(der []byte) (*rsa.PublicKey, bool) {
+	if len(der) == 0 {
+		return nil, false
+	}
+	certs, err := x509.ParseCertificates(der)
+	if err != nil || len(certs) == 0 {
+		return nil, false
+	}
+	pub, ok := certs[0].PublicKey.(*rsa.PublicKey)
+	return pub, ok && pub != nil
+}
+
+func securityPolicyStrength(policyURI string) int {
+	switch policyURI {
+	case ua.SecurityPolicyURIBasic128Rsa15:
+		return 1
+	case ua.SecurityPolicyURIBasic256:
+		return 2
+	case ua.SecurityPolicyURIBasic256Sha256, ua.SecurityPolicyURIAes128Sha256RsaOaep:
+		return 3
+	case ua.SecurityPolicyURIAes256Sha256RsaPss:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func (srv *Server) maxMonitoredItemsPerCall() int {
+	if srv.serverCapabilities != nil && srv.serverCapabilities.OperationLimits != nil && srv.serverCapabilities.OperationLimits.MaxMonitoredItemsPerCall > 0 {
+		return int(srv.serverCapabilities.OperationLimits.MaxMonitoredItemsPerCall)
+	}
+	return 1000
+}
+
+func decryptUserNamePassword(priv *rsa.PrivateKey, cipherBytes []byte, nonce []byte, decrypt func([]byte) ([]byte, error)) (string, ua.StatusCode) {
+	if priv == nil {
+		return "", ua.BadIdentityTokenRejected
+	}
+	blockSize := rsaCiphertextBlockSize(priv)
+	if blockSize <= 0 || len(cipherBytes) == 0 || len(cipherBytes)%blockSize != 0 {
+		return "", ua.BadIdentityTokenRejected
+	}
+	const maxPasswordLength = 1024
+	if len(nonce) == 0 {
+		return "", ua.BadIdentityTokenRejected
+	}
+	maxPlainLen := 4 + maxPasswordLength + len(nonce) + blockSize
+	var plainBuf bytes.Buffer
+	for offset := 0; offset < len(cipherBytes); offset += blockSize {
+		plainText, err := decrypt(cipherBytes[offset : offset+blockSize])
+		if err != nil {
+			return "", ua.BadIdentityTokenRejected
+		}
+		plainBuf.Write(plainText)
+		if plainBuf.Len() > maxPlainLen {
+			return "", ua.BadIdentityTokenRejected
+		}
+	}
+	plain := plainBuf.Bytes()
+	if len(plain) < 4 {
+		return "", ua.BadIdentityTokenRejected
+	}
+	plainLength := binary.LittleEndian.Uint32(plain[:4])
+	nonceLen := uint32(len(nonce))
+	if plainLength < nonceLen || plainLength > maxPasswordLength+nonceLen {
+		return "", ua.BadIdentityTokenRejected
+	}
+	if uint64(len(plain)) < 4+uint64(plainLength) {
+		return "", ua.BadIdentityTokenRejected
+	}
+	payload := plain[4 : 4+plainLength]
+	passwordLen := plainLength - nonceLen
+	passwordBytes := payload[:passwordLen]
+	tokenNonce := payload[passwordLen:]
+	if subtle.ConstantTimeCompare(tokenNonce, nonce) != 1 {
+		return "", ua.BadIdentityTokenRejected
+	}
+	return string(passwordBytes), ua.Good
 }
 
 // closeSession closes a session.
@@ -1215,23 +1411,27 @@ func (srv *Server) handleBrowse(ch *serverSecureChannel, requestid uint32, req *
 	for ii := 0; ii < l; ii++ {
 		i := ii
 		wp.Submit(func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("OPC workerpool panic recovered", "service", "Browse", "panic", r)
+					results[i] = ua.BrowseResult{StatusCode: ua.BadInternalError}
+				}
+			}()
 			d := req.NodesToBrowse[i]
 			if d.BrowseDirection < ua.BrowseDirectionForward || d.BrowseDirection > ua.BrowseDirectionBoth {
 				results[i] = ua.BrowseResult{StatusCode: ua.BadBrowseDirectionInvalid}
-				wg.Done()
 				return
 			}
 			m := srv.NamespaceManager()
 			node, ok := m.FindNode(d.NodeID)
 			if !ok {
 				results[i] = ua.BrowseResult{StatusCode: ua.BadNodeIDUnknown}
-				wg.Done()
 				return
 			}
 			rp := node.UserRolePermissions(session.UserIdentity())
 			if !IsUserPermitted(rp, ua.PermissionTypeBrowse) {
 				results[i] = ua.BrowseResult{StatusCode: ua.BadNodeIDUnknown}
-				wg.Done()
 				return
 			}
 			both := d.BrowseDirection == ua.BrowseDirectionBoth
@@ -1242,12 +1442,10 @@ func (srv *Server) handleBrowse(ch *serverSecureChannel, requestid uint32, req *
 				rt, ok := m.FindNode(d.ReferenceTypeID)
 				if !ok {
 					results[i] = ua.BrowseResult{StatusCode: ua.BadReferenceTypeIDInvalid}
-					wg.Done()
 					return
 				}
 				if rt.NodeClass() != ua.NodeClassReferenceType {
 					results[i] = ua.BrowseResult{StatusCode: ua.BadReferenceTypeIDInvalid}
-					wg.Done()
 					return
 				}
 			}
@@ -1263,7 +1461,6 @@ func (srv *Server) handleBrowse(ch *serverSecureChannel, requestid uint32, req *
 				t, ok := m.FindNode(ua.ToNodeID(r.TargetID, srv.NamespaceUris()))
 				if !ok {
 					results[i] = ua.BrowseResult{StatusCode: ua.BadNodeIDUnknown}
-					wg.Done()
 					return
 				}
 				rp2 := t.UserRolePermissions(session.UserIdentity())
@@ -1326,21 +1523,18 @@ func (srv *Server) handleBrowse(ch *serverSecureChannel, requestid uint32, req *
 					results[i] = ua.BrowseResult{
 						StatusCode: status,
 					}
-					wg.Done()
 					return
 				}
 				results[i] = ua.BrowseResult{
 					ContinuationPoint: ua.ByteString(cp),
 					References:        rds[:max],
 				}
-				wg.Done()
 				return
 			}
 
 			results[i] = ua.BrowseResult{
 				References: rds,
 			}
-			wg.Done()
 		})
 	}
 
@@ -1483,12 +1677,18 @@ func (srv *Server) handleBrowseNext(ch *serverSecureChannel, requestid uint32, r
 	for ii := 0; ii < l; ii++ {
 		i := ii
 		wp.Submit(func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("OPC workerpool panic recovered", "service", "BrowseNext", "panic", r)
+					results[i] = ua.BrowseResult{StatusCode: ua.BadInternalError}
+				}
+			}()
 			cp := req.ContinuationPoints[i]
 			if len(cp) == 0 {
 				results[i] = ua.BrowseResult{
 					StatusCode: ua.Good,
 				}
-				wg.Done()
 				return
 			}
 			rds, max, ok := session.removeBrowseContinuationPoint([]byte(cp))
@@ -1496,14 +1696,12 @@ func (srv *Server) handleBrowseNext(ch *serverSecureChannel, requestid uint32, r
 				results[i] = ua.BrowseResult{
 					StatusCode: ua.BadContinuationPointInvalid,
 				}
-				wg.Done()
 				return
 			}
 			if req.ReleaseContinuationPoints {
 				results[i] = ua.BrowseResult{
 					StatusCode: 0,
 				}
-				wg.Done()
 				return
 			}
 			if len(rds) > max {
@@ -1516,20 +1714,17 @@ func (srv *Server) handleBrowseNext(ch *serverSecureChannel, requestid uint32, r
 					results[i] = ua.BrowseResult{
 						StatusCode: status,
 					}
-					wg.Done()
 					return
 				}
 				results[i] = ua.BrowseResult{
 					ContinuationPoint: ua.ByteString(cp),
 					References:        rds[:max],
 				}
-				wg.Done()
 				return
 			}
 			results[i] = ua.BrowseResult{
 				References: rds,
 			}
-			wg.Done()
 		})
 	}
 
@@ -1672,47 +1867,47 @@ func (srv *Server) handleTranslateBrowsePathsToNodeIds(ch *serverSecureChannel, 
 	for ii := 0; ii < l; ii++ {
 		i := ii
 		wp.Submit(func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("OPC workerpool panic recovered", "service", "TranslateBrowsePathsToNodeIds", "panic", r)
+					results[i] = ua.BrowsePathResult{StatusCode: ua.BadInternalError, Targets: []ua.BrowsePathTarget{}}
+				}
+			}()
 			d := req.BrowsePaths[i]
 			if len(d.RelativePath.Elements) == 0 {
 				results[i] = ua.BrowsePathResult{StatusCode: ua.BadNothingToDo, Targets: []ua.BrowsePathTarget{}}
-				wg.Done()
+				return
+			}
+			if len(d.RelativePath.Elements) > maxBrowsePathDepth {
+				results[i] = ua.BrowsePathResult{StatusCode: ua.BadTooManyOperations, Targets: []ua.BrowsePathTarget{}}
 				return
 			}
 			for _, element := range d.RelativePath.Elements {
 				if element.TargetName.Name == "" {
 					results[i] = ua.BrowsePathResult{StatusCode: ua.BadBrowseNameInvalid, Targets: []ua.BrowsePathTarget{}}
-					wg.Done()
 					return
 				}
 			}
 			targets, err1 := srv.follow(d.StartingNode, d.RelativePath.Elements)
-			if err1 == ua.BadNodeIDUnknown {
-				results[i] = ua.BrowsePathResult{StatusCode: ua.BadNodeIDUnknown, Targets: []ua.BrowsePathTarget{}}
-				wg.Done()
-				return
-			}
-			if err1 == ua.BadNothingToDo {
-				results[i] = ua.BrowsePathResult{StatusCode: ua.BadNothingToDo, Targets: []ua.BrowsePathTarget{}}
-				wg.Done()
-				return
-			}
-			if err1 == ua.BadNoMatch {
-				results[i] = ua.BrowsePathResult{StatusCode: ua.BadNoMatch, Targets: []ua.BrowsePathTarget{}}
-				wg.Done()
+			if err1 != nil {
+				status := ua.BadNoMatch
+				var code ua.StatusCode
+				if errors.As(err1, &code) {
+					status = code
+				}
+				results[i] = ua.BrowsePathResult{StatusCode: status, Targets: []ua.BrowsePathTarget{}}
 				return
 			}
 			if targets != nil {
 				if len(targets) > 0 {
 					results[i] = ua.BrowsePathResult{StatusCode: ua.Good, Targets: targets}
-					wg.Done()
 					return
 				}
 				results[i] = ua.BrowsePathResult{StatusCode: ua.BadNoMatch, Targets: targets}
-				wg.Done()
 				return
 			}
 			results[i] = ua.BrowsePathResult{StatusCode: ua.BadNoMatch, Targets: []ua.BrowsePathTarget{}}
-			wg.Done()
 		})
 	}
 
@@ -1994,9 +2189,17 @@ func (srv *Server) handleUnregisterNodes(ch *serverSecureChannel, requestid uint
 }
 
 func (srv *Server) follow(nodeID ua.NodeID, elements []ua.RelativePathElement) ([]ua.BrowsePathTarget, error) {
+	return srv.followDepth(nodeID, elements, 0)
+}
+
+func (srv *Server) followDepth(nodeID ua.NodeID, elements []ua.RelativePathElement, depth int) ([]ua.BrowsePathTarget, error) {
 	if len(elements) == 0 {
 		return nil, ua.BadNothingToDo
-	} else if len(elements) == 1 {
+	}
+	if depth >= maxBrowsePathDepth || len(elements) > maxBrowsePathDepth {
+		return nil, ua.BadTooManyOperations
+	}
+	if len(elements) == 1 {
 		ns, err2 := srv.target(nodeID, elements[0])
 		if err2 != nil {
 			return nil, err2
@@ -2006,31 +2209,29 @@ func (srv *Server) follow(nodeID ua.NodeID, elements []ua.RelativePathElement) (
 			targets[i] = ua.BrowsePathTarget{TargetID: n, RemainingPathIndex: math.MaxUint32}
 		}
 		return targets, nil
-	} else {
-		e := elements[0]
-		ns2, err3 := srv.target(nodeID, e)
-		if err3 != nil {
-			return nil, err3
-		}
-		var nextID ua.ExpandedNodeID
-		if len(ns2) > 0 {
-			nextID = ns2[0]
-		}
-		nextElements := make([]ua.RelativePathElement, len(elements)-1)
-		copy(nextElements, elements[1:])
-		nextNode, ok := srv.NamespaceManager().FindNode(ua.ToNodeID(nextID, srv.NamespaceUris()))
-		if ok {
-			return srv.follow(nextNode.NodeID(), nextElements)
-		}
-		if len(nextElements) == 0 {
-			return []ua.BrowsePathTarget{
-				{TargetID: nextID, RemainingPathIndex: math.MaxUint32},
-			}, nil
-		}
+	}
+	e := elements[0]
+	ns2, err3 := srv.target(nodeID, e)
+	if err3 != nil {
+		return nil, err3
+	}
+	var nextID ua.ExpandedNodeID
+	if len(ns2) > 0 {
+		nextID = ns2[0]
+	}
+	nextElements := elements[1:]
+	nextNode, ok := srv.NamespaceManager().FindNode(ua.ToNodeID(nextID, srv.NamespaceUris()))
+	if ok {
+		return srv.followDepth(nextNode.NodeID(), nextElements, depth+1)
+	}
+	if len(nextElements) == 0 {
 		return []ua.BrowsePathTarget{
-			{TargetID: nextID, RemainingPathIndex: uint32(len(nextElements))},
+			{TargetID: nextID, RemainingPathIndex: math.MaxUint32},
 		}, nil
 	}
+	return []ua.BrowsePathTarget{
+		{TargetID: nextID, RemainingPathIndex: uint32(len(nextElements))},
+	}, nil
 }
 
 // target returns a slice of target nodeid's that match the given RelativePathElement
@@ -2230,9 +2431,15 @@ func (srv *Server) handleRead(ch *serverSecureChannel, requestid uint32, req *ua
 	for ii := 0; ii < l; ii++ {
 		i := ii
 		wp.Submit(func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("OPC workerpool panic recovered", "service", "Read", "panic", r)
+					results[i] = ua.NewDataValue(nil, ua.BadInternalError, time.Time{}, 0, time.Now(), 0)
+				}
+			}()
 			n := req.NodesToRead[i]
 			results[i] = srv.readValue(session, n)
-			wg.Done()
 		})
 	}
 
@@ -2378,9 +2585,15 @@ func (srv *Server) handleWrite(ch *serverSecureChannel, requestid uint32, req *u
 	for ii := 0; ii < l; ii++ {
 		i := ii
 		wp.Submit(func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("OPC workerpool panic recovered", "service", "Write", "panic", r)
+					results[i] = ua.BadInternalError
+				}
+			}()
 			n := req.NodesToWrite[i]
 			results[i] = srv.writeValue(session, n)
-			wg.Done()
 		})
 	}
 
@@ -2999,7 +3212,11 @@ func writeRange(source ua.DataValue, value ua.DataValue, indexRange string) (ua.
 		if status.IsBad() {
 			return ua.NilDataValue, status
 		}
-		v2 := []rune(value.Value.(string))
+		s2, ok := value.Value.(string)
+		if !ok {
+			return ua.NilDataValue, ua.BadTypeMismatch
+		}
+		v2 := []rune(s2)
 		if j-i != len(v2) {
 			return ua.NilDataValue, ua.BadIndexRangeNoData
 		}
@@ -3015,7 +3232,10 @@ func writeRange(source ua.DataValue, value ua.DataValue, indexRange string) (ua.
 		if status.IsBad() {
 			return ua.NilDataValue, status
 		}
-		v2 := value.Value.(ua.ByteString)
+		v2, ok := value.Value.(ua.ByteString)
+		if !ok {
+			return ua.NilDataValue, ua.BadTypeMismatch
+		}
 		if j-i != len(v2) {
 			return ua.NilDataValue, ua.BadIndexRangeNoData
 		}
@@ -3024,408 +3244,79 @@ func writeRange(source ua.DataValue, value ua.DataValue, indexRange string) (ua.
 		copy(dst[i:j], v2)
 		return ua.NewDataValue(ua.ByteString(dst), value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
 	case []bool:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]bool)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]bool, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []int8:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]int8)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]int8, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []byte:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]byte)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]byte, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []int16:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]int16)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]int16, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []uint16:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]uint16)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]uint16, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []int32:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]int32)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]int32, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []uint32:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]uint32)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]uint32, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []int64:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]int64)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]int64, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []uint64:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]uint64)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]uint64, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []float32:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]float32)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]float32, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []float64:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]float64)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]float64, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []string:
-		if len(ranges) > 2 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]string)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]string, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 2)
 	case []time.Time:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]time.Time)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]time.Time, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []uuid.UUID:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]uuid.UUID)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]uuid.UUID, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.ByteString:
-		if len(ranges) > 2 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.ByteString)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.ByteString, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 2)
 	case []ua.XMLElement:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.XMLElement)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.XMLElement, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.NodeID:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.NodeID)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.NodeID, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.ExpandedNodeID:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.ExpandedNodeID)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.ExpandedNodeID, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.StatusCode:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.StatusCode)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.StatusCode, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.QualifiedName:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.QualifiedName)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.QualifiedName, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.LocalizedText:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.LocalizedText)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.LocalizedText, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.ExtensionObject:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.ExtensionObject)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.ExtensionObject, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.DataValue:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.DataValue)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.DataValue, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.Variant:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.Variant)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.Variant, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	case []ua.DiagnosticInfo:
-		if len(ranges) > 1 {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		i, j, status := parseBounds(ranges[0], len(src))
-		if status.IsBad() {
-			return ua.NilDataValue, status
-		}
-		v2 := value.Value.([]ua.DiagnosticInfo)
-		if j-i != len(v2) {
-			return ua.NilDataValue, ua.BadIndexRangeNoData
-		}
-		dst := make([]ua.DiagnosticInfo, len(src))
-		copy(dst, src)
-		copy(dst[i:j], v2)
-		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
+		return writeSliceRange(src, value, ranges, 1)
 	default:
 		return ua.NilDataValue, ua.BadIndexRangeNoData
 	}
+}
+
+func writeSliceRange[T any](src []T, value ua.DataValue, ranges []string, maxRanges int) (ua.DataValue, ua.StatusCode) {
+	if len(ranges) > maxRanges {
+		return ua.NilDataValue, ua.BadIndexRangeNoData
+	}
+	i, j, status := parseBounds(ranges[0], len(src))
+	if status.IsBad() {
+		return ua.NilDataValue, status
+	}
+	v2, ok := value.Value.([]T)
+	if !ok {
+		return ua.NilDataValue, ua.BadTypeMismatch
+	}
+	if j-i != len(v2) {
+		return ua.NilDataValue, ua.BadIndexRangeNoData
+	}
+	dst := make([]T, len(src))
+	copy(dst, src)
+	copy(dst[i:j], v2)
+	return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
 }
 
 func parseBounds(s string, length int) (int, int, ua.StatusCode) {
@@ -3630,18 +3521,23 @@ func (srv *Server) handleCall(ch *serverSecureChannel, requestid uint32, req *ua
 	for ii := 0; ii < l; ii++ {
 		i := ii
 		wp.Submit(func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("OPC workerpool panic recovered", "service", "Call", "panic", r)
+					results[i] = ua.CallMethodResult{StatusCode: ua.BadInternalError}
+				}
+			}()
 			n := req.MethodsToCall[i]
 			m := srv.NamespaceManager()
 			n1, ok := m.FindNode(n.ObjectID)
 			if !ok {
 				results[i] = ua.CallMethodResult{StatusCode: ua.BadNodeIDUnknown}
-				wg.Done()
 				return
 			}
 			rp := n1.UserRolePermissions(session.UserIdentity())
 			if !IsUserPermitted(rp, ua.PermissionTypeBrowse) {
 				results[i] = ua.CallMethodResult{StatusCode: ua.BadNodeIDUnknown}
-				wg.Done()
 				return
 			}
 			switch n1.(type) {
@@ -3649,19 +3545,16 @@ func (srv *Server) handleCall(ch *serverSecureChannel, requestid uint32, req *ua
 			case *ObjectTypeNode:
 			default:
 				results[i] = ua.CallMethodResult{StatusCode: ua.BadNodeClassInvalid}
-				wg.Done()
 				return
 			}
 			n2, ok := m.FindNode(n.MethodID)
 			if !ok {
 				results[i] = ua.CallMethodResult{StatusCode: ua.BadMethodInvalid}
-				wg.Done()
 				return
 			}
 			rp = n2.UserRolePermissions(session.UserIdentity())
 			if !IsUserPermitted(rp, ua.PermissionTypeBrowse) {
 				results[i] = ua.CallMethodResult{StatusCode: ua.BadMethodInvalid}
-				wg.Done()
 				return
 			}
 			// TODO: check if method is hasComponent of object or objectType
@@ -3670,8 +3563,8 @@ func (srv *Server) handleCall(ch *serverSecureChannel, requestid uint32, req *ua
 				if !n3.UserExecutable(session.UserIdentity()) {
 					results[i] = ua.CallMethodResult{StatusCode: ua.BadUserAccessDenied}
 				} else {
-					if n3.callMethodHandler != nil {
-						results[i] = n3.callMethodHandler(session, n)
+					if handler := n3.CallMethodHandler(); handler != nil {
+						results[i] = handler(session, n)
 					} else {
 						results[i] = ua.CallMethodResult{StatusCode: ua.BadNotImplemented}
 					}
@@ -3679,7 +3572,6 @@ func (srv *Server) handleCall(ch *serverSecureChannel, requestid uint32, req *ua
 			default:
 				results[i] = ua.CallMethodResult{StatusCode: ua.BadAttributeIDInvalid}
 			}
-			wg.Done()
 		})
 	}
 
@@ -3775,7 +3667,7 @@ func (srv *Server) handleCreateMonitoredItems(ch *serverSecureChannel, requestid
 
 	// get subscription
 	sub, ok := srv.SubscriptionManager().Get(req.SubscriptionID)
-	if !ok {
+	if !ok || !sub.belongsToSession(session) {
 		atomic.AddUint32(&session.createMonitoredItemsErrorCount, 1)
 		atomic.AddUint32(&session.errorCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
@@ -3943,9 +3835,13 @@ func (srv *Server) handleCreateMonitoredItems(ch *serverSecureChannel, requestid
 				results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadUserAccessDenied}
 				continue
 			}
-			_, ok = item.RequestedParameters.Filter.(ua.EventFilter)
+			ef, ok := item.RequestedParameters.Filter.(ua.EventFilter)
 			if !ok {
 				results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadFilterNotAllowed}
+				continue
+			}
+			if sc := validateEventFilter(ef); sc != ua.Good {
+				results[i] = ua.MonitoredItemCreateResult{StatusCode: sc}
 				continue
 			}
 			mi := NewEventMonitoredItem(sub, n, item.ItemToMonitor, item.MonitoringMode, item.RequestedParameters)
@@ -4199,9 +4095,13 @@ func (srv *Server) handleModifyMonitoredItems(ch *serverSecureChannel, requestid
 				if modifyReq.RequestedParameters.Filter == nil {
 					modifyReq.RequestedParameters.Filter = ua.EventFilter{} // TODO: get EventBase select clause
 				}
-				_, ok := modifyReq.RequestedParameters.Filter.(ua.EventFilter)
+				ef, ok := modifyReq.RequestedParameters.Filter.(ua.EventFilter)
 				if !ok {
 					results[i] = ua.MonitoredItemModifyResult{StatusCode: ua.BadFilterNotAllowed}
+					continue
+				}
+				if sc := validateEventFilter(ef); sc != ua.Good {
+					results[i] = ua.MonitoredItemModifyResult{StatusCode: sc}
 					continue
 				}
 				results[i] = item.Modify(modifyReq)
@@ -4309,7 +4209,7 @@ func (srv *Server) handleSetMonitoringMode(ch *serverSecureChannel, requestid ui
 
 	// get subscription
 	sub, ok := srv.SubscriptionManager().Get(req.SubscriptionID)
-	if !ok {
+	if !ok || !sub.belongsToSession(session) {
 		atomic.AddUint32(&session.setMonitoringModeErrorCount, 1)
 		atomic.AddUint32(&session.errorCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
@@ -4472,7 +4372,7 @@ func (srv *Server) handleSetTriggering(ch *serverSecureChannel, requestid uint32
 
 	// get subscription
 	sub, ok := srv.SubscriptionManager().Get(req.SubscriptionID)
-	if !ok {
+	if !ok || !sub.belongsToSession(session) {
 		atomic.AddUint32(&session.setTriggeringErrorCount, 1)
 		atomic.AddUint32(&session.errorCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
@@ -4503,6 +4403,27 @@ func (srv *Server) handleSetTriggering(ch *serverSecureChannel, requestid uint32
 					Timestamp:     time.Now(),
 					RequestHandle: req.RequestHandle,
 					ServiceResult: ua.BadNothingToDo,
+				},
+			},
+			requestid,
+		)
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+
+	maxOps := srv.maxMonitoredItemsPerCall()
+	if len(req.LinksToRemove) > maxOps || len(req.LinksToAdd) > maxOps || len(req.LinksToRemove)+len(req.LinksToAdd) > maxOps {
+		atomic.AddUint32(&session.setTriggeringErrorCount, 1)
+		atomic.AddUint32(&session.errorCount, 1)
+		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+		err := ch.Write(
+			&ua.ServiceFault{
+				ResponseHeader: ua.ResponseHeader{
+					Timestamp:     time.Now(),
+					RequestHandle: req.RequestHandle,
+					ServiceResult: ua.BadTooManyOperations,
 				},
 			},
 			requestid,
@@ -4548,14 +4469,24 @@ func (srv *Server) handleSetTriggering(ch *serverSecureChannel, requestid uint32
 		}
 	}
 
+	seenAdd := make(map[uint32]struct{}, len(req.LinksToAdd))
 	addResults := make([]ua.StatusCode, len(req.LinksToAdd))
 	for i, link := range req.LinksToAdd {
+		if link == req.TriggeringItemID {
+			addResults[i] = ua.BadMonitoredItemIDInvalid
+			continue
+		}
+		if _, dup := seenAdd[link]; dup {
+			addResults[i] = ua.Good
+			continue
+		}
 		triggered, ok := sub.FindItem(link)
 		if !ok {
 			addResults[i] = ua.BadMonitoredItemIDInvalid
 			continue
 		}
 		if trigger.AddTriggeredItem(triggered) {
+			seenAdd[link] = struct{}{}
 			addResults[i] = ua.Good
 		} else {
 			addResults[i] = ua.BadMonitoredItemIDInvalid
@@ -4653,7 +4584,7 @@ func (srv *Server) handleDeleteMonitoredItems(ch *serverSecureChannel, requestid
 
 	// get subscription
 	sub, ok := srv.SubscriptionManager().Get(req.SubscriptionID)
-	if !ok {
+	if !ok || !sub.belongsToSession(session) {
 		atomic.AddUint32(&session.deleteMonitoredItemsErrorCount, 1)
 		atomic.AddUint32(&session.errorCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
@@ -4764,7 +4695,7 @@ func (srv *Server) validateIndexRange(s string, dataType ua.NodeID, rank int32) 
 			if hi < 0 {
 				return ua.BadIndexRangeInvalid
 			}
-			if lo >= hi {
+			if lo > hi {
 				return ua.BadIndexRangeInvalid
 			}
 		} else {
@@ -5109,11 +5040,51 @@ func (srv *Server) handleSetPublishingMode(ch *serverSecureChannel, requestid ui
 		return nil
 	}
 
-	results := make([]ua.StatusCode, len(req.SubscriptionIDs))
+	l := len(req.SubscriptionIDs)
+	if l == 0 {
+		atomic.AddUint32(&session.setPublishingModeErrorCount, 1)
+		atomic.AddUint32(&session.errorCount, 1)
+		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+		err := ch.Write(
+			&ua.ServiceFault{
+				ResponseHeader: ua.ResponseHeader{
+					Timestamp:     time.Now(),
+					RequestHandle: req.RequestHandle,
+					ServiceResult: ua.BadNothingToDo,
+				},
+			},
+			requestid,
+		)
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+	if l > srv.maxMonitoredItemsPerCall() {
+		atomic.AddUint32(&session.setPublishingModeErrorCount, 1)
+		atomic.AddUint32(&session.errorCount, 1)
+		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+		err := ch.Write(
+			&ua.ServiceFault{
+				ResponseHeader: ua.ResponseHeader{
+					Timestamp:     time.Now(),
+					RequestHandle: req.RequestHandle,
+					ServiceResult: ua.BadTooManyOperations,
+				},
+			},
+			requestid,
+		)
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+
+	results := make([]ua.StatusCode, l)
 	sm := srv.SubscriptionManager()
 	for i, id := range req.SubscriptionIDs {
 		sub, ok := sm.Get(id)
-		if ok && sub.sessionId == session.sessionId {
+		if ok && sub.belongsToSession(session) {
 			sub.SetPublishingMode(req.PublishingEnabled)
 			results[i] = ua.Good
 		} else {
@@ -5230,12 +5201,31 @@ func (srv *Server) handleDeleteSubscriptions(ch *serverSecureChannel, requestid 
 		}
 		return nil
 	}
+	if l > srv.maxMonitoredItemsPerCall() {
+		atomic.AddUint32(&session.deleteSubscriptionsErrorCount, 1)
+		atomic.AddUint32(&session.errorCount, 1)
+		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+		err := ch.Write(
+			&ua.ServiceFault{
+				ResponseHeader: ua.ResponseHeader{
+					Timestamp:     time.Now(),
+					RequestHandle: req.RequestHandle,
+					ServiceResult: ua.BadTooManyOperations,
+				},
+			},
+			requestid,
+		)
+		if err != nil {
+			return err
+		}
+		return nil
+	}
 
 	results := make([]ua.StatusCode, l)
 	sm := srv.SubscriptionManager()
 	for i, id := range req.SubscriptionIDs {
 		sub, ok := sm.Get(id)
-		if ok && sub.sessionId == session.sessionId {
+		if ok && sub.belongsToSession(session) {
 			sm.Delete(sub)
 			sub.Delete()
 			// log.Printf("Deleted subscription '%d'.\n", id)
@@ -5366,7 +5356,7 @@ func (srv *Server) handlePublish(ch *serverSecureChannel, requestid uint32, req 
 	// process sub ack's
 	results := make([]ua.StatusCode, len(req.SubscriptionAcknowledgements))
 	for i, sa := range req.SubscriptionAcknowledgements {
-		if sub, ok := sm.Get(sa.SubscriptionID); ok {
+		if sub, ok := sm.Get(sa.SubscriptionID); ok && sub.belongsToSession(session) {
 			if sub.acknowledge(sa.SequenceNumber) {
 				results[i] = ua.Good
 			} else {
@@ -5414,7 +5404,8 @@ func (srv *Server) handlePublish(ch *serverSecureChannel, requestid uint32, req 
 	default:
 	}
 
-	if sm.Len() == 0 {
+	subs := sm.GetBySession(session)
+	if len(subs) == 0 {
 		atomic.AddUint32(&session.publishErrorCount, 1)
 		atomic.AddUint32(&session.errorCount, 1)
 		err := ch.Write(
@@ -5433,7 +5424,6 @@ func (srv *Server) handlePublish(ch *serverSecureChannel, requestid uint32, req 
 		return nil
 	}
 
-	subs := sm.GetBySession(session)
 	sort.Slice(subs, func(i, j int) bool {
 		return subs[i].priorityValue() > subs[j].priorityValue()
 	})
@@ -5543,7 +5533,7 @@ func (srv *Server) handleRepublish(ch *serverSecureChannel, requestid uint32, re
 	}
 
 	s, ok := srv.SubscriptionManager().Get(req.SubscriptionID)
-	if !ok {
+	if !ok || !s.belongsToSession(session) {
 		atomic.AddUint32(&session.republishErrorCount, 1)
 		atomic.AddUint32(&session.errorCount, 1)
 		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)

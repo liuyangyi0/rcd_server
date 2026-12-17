@@ -230,7 +230,7 @@ pub(crate) async fn browse_next(
                 .instrument(debug_span!("BrowseNext", node_manager = %node_manager.name()))
                 .await
             {
-                for node in &mut nodes {
+                for node in &mut batch_nodes {
                     if node_manager.owns_node(node.node_id()) {
                         node.set_status(e);
                     }

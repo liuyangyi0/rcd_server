@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::Context;
-use rcd_server::calc_engine::config::{load_calc_config, CalcRule};
+use rcd_server::calc_engine::config::{load_calc_config, normalize_data_type, CalcRule};
 use rcd_server::calc_engine::parser::{extract_variables as parser_extract, parse};
 use rcd_server::calc_engine::tokenizer::tokenize;
 use rcd_server::csv_parser::Config as CsvConfig;
@@ -148,105 +148,173 @@ fn normalize_port_name(com: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+struct PrelimRule {
+    rule: CalcRule,
+    deps: Vec<String>,
+    compile_error: Option<String>,
+    data_type_invalid: bool,
+    limits_inconsistent: bool,
+    is_self_ref: bool,
+}
+
 fn analyze_rules(
     raw: Vec<CalcRule>,
     csv_index: Option<&CsvCrossCheckIndex>,
     source_lines: &[usize],
 ) -> AnalyzeResult {
-    // 1) 用真 tokenizer / parser 抽取直接依赖；记录编译错误。
-    let raw_name_set: HashSet<String> = raw.iter().map(|r| r.kks_calc.clone()).collect();
+    // 1) 与 `rcd_server::calc_engine::CalcEngine::new` 100% 对齐：
+    //    校验 kks_calc 非空、data_type（含别名）、数值字段有限性、上下限关系与表达式语法。
+    let raw_name_set: HashSet<String> = raw
+        .iter()
+        .filter(|r| !r.kks_calc.trim().is_empty())
+        .map(|r| r.kks_calc.clone())
+        .collect();
 
-    // 重复 kks_calc 检测
+    // 重复 kks_calc 检测（忽略空白 kks_calc）
     let mut seen_count: HashMap<String, usize> = HashMap::new();
     for r in &raw {
-        *seen_count.entry(r.kks_calc.clone()).or_default() += 1;
-    }
-
-    let prelim: Vec<(CalcRule, Vec<String>, Option<String>)> = raw
-        .into_iter()
-        .map(|r| {
-            let (deps, err) = extract_variables_via_engine(&r.expression);
-            (r, deps, err)
-        })
-        .collect();
-    let self_ref_by_idx: Vec<bool> = prelim
-        .iter()
-        .map(|(r, deps, _)| deps.iter().any(|v| v == &r.kks_calc))
-        .collect();
-    let topology_skipped = find_topology_skipped(&prelim, &self_ref_by_idx);
-
-    // 主引擎会先丢弃编译失败/自引用规则，再做拓扑排序。后续“基础变量”
-    // 判断必须基于最终仍会输出的规则集合，否则会漏报依赖已跳过规则的表达式。
-    let surviving_names: HashSet<String> = prelim
-        .iter()
-        .enumerate()
-        .filter(|(idx, (_, _, err))| {
-            err.is_none() && !self_ref_by_idx[*idx] && !topology_skipped.contains(idx)
-        })
-        .map(|(_, (r, _, _))| r.kks_calc.clone())
-        .collect();
-    let compilable_names: HashSet<String> = prelim
-        .iter()
-        .enumerate()
-        .filter(|(idx, (_, _, err))| err.is_none() && !self_ref_by_idx[*idx])
-        .map(|(_, (r, _, _))| r.kks_calc.clone())
-        .collect();
-
-    // 2) 反向依赖映射
-    let mut dependents_map: HashMap<String, Vec<String>> = HashMap::new();
-    for (rule, deps, _) in &prelim {
-        for d in deps {
-            if raw_name_set.contains(d) && d != &rule.kks_calc {
-                dependents_map
-                    .entry(d.clone())
-                    .or_default()
-                    .push(rule.kks_calc.clone());
-            }
+        if !r.kks_calc.trim().is_empty() {
+            *seen_count.entry(r.kks_calc.clone()).or_default() += 1;
         }
     }
 
-    // 3) 构建邻接表（仅规则之间），检测循环
-    let adj: HashMap<String, Vec<String>> = prelim
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| {
-            let (_, _, err) = &prelim[*idx];
-            err.is_none() && !self_ref_by_idx[*idx]
-        })
-        .map(|(_, (r, deps, _))| {
-            let rule_deps: Vec<String> = deps
-                .iter()
-                .filter(|d| compilable_names.contains(*d) && *d != &r.kks_calc)
-                .cloned()
-                .collect();
-            (r.kks_calc.clone(), rule_deps)
+    let prelim: Vec<PrelimRule> = raw
+        .into_iter()
+        .map(|r| {
+            let empty_kks = r.kks_calc.trim().is_empty();
+            let data_type_invalid = normalize_data_type(&r.data_type).is_none();
+            let non_finite_numeric = !r.max_limit.is_finite()
+                || !r.min_limit.is_finite()
+                || !r.default_value.is_finite();
+            let limits_inconsistent = r.min_limit > r.max_limit;
+            let (deps, expr_err) = extract_variables_via_engine(&r.expression);
+            let is_self_ref = !empty_kks && deps.iter().any(|v| v == &r.kks_calc);
+
+            let mut compile_errors = Vec::new();
+            if empty_kks {
+                compile_errors.push("输出变量名 kks_calc 不能为空".to_string());
+            }
+            if non_finite_numeric {
+                compile_errors.push(format!(
+                    "上下限或默认值必须为有限数: min={}, max={}, default={}",
+                    r.min_limit, r.max_limit, r.default_value
+                ));
+            }
+            if let Some(err) = expr_err {
+                compile_errors.push(err);
+            }
+            let compile_error = if compile_errors.is_empty() {
+                None
+            } else {
+                Some(compile_errors.join("；"))
+            };
+
+            PrelimRule {
+                rule: r,
+                deps,
+                compile_error,
+                data_type_invalid,
+                limits_inconsistent,
+                is_self_ref,
+            }
         })
         .collect();
+
+    // 主引擎按配置顺序编译，每条通过 compile_rule 的规则才进入 compiled，
+    // 且重复 kks_calc 采用 first-wins（首个有效规则生效，后续同名规则跳过）。
+    let mut active_idx_by_name: HashMap<String, usize> = HashMap::new();
+    let mut active_indices_ordered: Vec<usize> = Vec::new();
+    let mut active_indices: HashSet<usize> = HashSet::new();
+    for (idx, p) in prelim.iter().enumerate() {
+        let valid_for_compile = p.compile_error.is_none()
+            && !p.data_type_invalid
+            && !p.limits_inconsistent
+            && !p.is_self_ref;
+        if !valid_for_compile {
+            continue;
+        }
+        if active_idx_by_name.contains_key(&p.rule.kks_calc) {
+            continue;
+        }
+        active_idx_by_name.insert(p.rule.kks_calc.clone(), idx);
+        active_indices_ordered.push(idx);
+        active_indices.insert(idx);
+    }
+
+    let topology_skipped = find_topology_skipped(&prelim, &active_indices_ordered);
+
+    // 主引擎只会输出通过编译、去重（first-wins）与拓扑排序的规则。
+    // 后续“基础变量”判断必须基于最终仍会输出的规则集合，避免无效/跳过规则污染 surviving_names。
+    let surviving_names: HashSet<String> = active_indices_ordered
+        .iter()
+        .filter(|idx| !topology_skipped.contains(*idx))
+        .map(|&idx| prelim[idx].rule.kks_calc.clone())
+        .collect();
+
+    // 2) 反向依赖映射（按字典序稳定去重）
+    let mut dependents_map: HashMap<String, Vec<String>> = HashMap::new();
+    for p in &prelim {
+        if p.rule.kks_calc.trim().is_empty() {
+            continue;
+        }
+        for d in &p.deps {
+            if raw_name_set.contains(d) && d != &p.rule.kks_calc {
+                dependents_map
+                    .entry(d.clone())
+                    .or_default()
+                    .push(p.rule.kks_calc.clone());
+            }
+        }
+    }
+    for deps in dependents_map.values_mut() {
+        deps.sort();
+        deps.dedup();
+    }
+
+    // 3) 构建有效规则邻接表（first-wins 生效集合），用确定性 Tarjan SCC 检测循环
+    let mut adj: HashMap<String, Vec<String>> =
+        HashMap::with_capacity(active_indices_ordered.len());
+    for &idx in &active_indices_ordered {
+        let p = &prelim[idx];
+        let mut rule_deps: Vec<String> = p
+            .deps
+            .iter()
+            .filter(|d| active_idx_by_name.contains_key(d.as_str()) && *d != &p.rule.kks_calc)
+            .cloned()
+            .collect();
+        rule_deps.sort();
+        rule_deps.dedup();
+        adj.insert(p.rule.kks_calc.clone(), rule_deps);
+    }
     let cyclic: HashSet<String> = find_cyclic_nodes(&adj);
 
-    // 4) 深度备忘
+    // 4) 深度备忘（仅计算最终可运行的有效规则）
     let mut depth_cache: HashMap<String, (usize, Vec<String>)> = HashMap::new();
-    for (idx, (rule, _, err)) in prelim.iter().enumerate() {
-        if err.is_some()
-            || self_ref_by_idx[idx]
-            || cyclic.contains(&rule.kks_calc)
-            || topology_skipped.contains(&idx)
-        {
+    for &idx in &active_indices_ordered {
+        let rule = &prelim[idx].rule;
+        if cyclic.contains(&rule.kks_calc) || topology_skipped.contains(&idx) {
             continue;
         }
         longest_chain(&rule.kks_calc, &adj, &cyclic, &mut depth_cache);
     }
 
     // 5) 组装 RuleReport
-    let valid_data_types: &[&str] = &["uint", "bool", "float"];
     let mut reports: Vec<RuleReport> = prelim
         .into_iter()
         .enumerate()
-        .map(|(idx, (rule, deps, compile_err))| {
-            let is_self_ref = self_ref_by_idx[idx];
-            let in_cycle = cyclic.contains(&rule.kks_calc);
-            let blocked_by_cycle = topology_skipped.contains(&idx) && !in_cycle;
-            let can_run = compile_err.is_none() && !is_self_ref && !topology_skipped.contains(&idx);
+        .map(|(idx, p)| {
+            let PrelimRule {
+                rule,
+                deps,
+                compile_error: compile_err,
+                data_type_invalid,
+                limits_inconsistent,
+                is_self_ref,
+            } = p;
+            let is_active = active_indices.contains(&idx);
+            let in_cycle = is_active && cyclic.contains(&rule.kks_calc);
+            let blocked_by_cycle = is_active && topology_skipped.contains(&idx) && !in_cycle;
+            let can_run = is_active && !topology_skipped.contains(&idx);
             let rule_deps: Vec<String> = deps
                 .iter()
                 .filter(|d| raw_name_set.contains(*d) && *d != &rule.kks_calc)
@@ -267,6 +335,12 @@ fn analyze_rules(
                 (0, vec![rule.kks_calc.clone()])
             } else if is_self_ref {
                 (0, vec![rule.kks_calc.clone(), "…[自引用]".into()])
+            } else if data_type_invalid {
+                (0, vec![rule.kks_calc.clone(), "…[data_type 非法]".into()])
+            } else if limits_inconsistent {
+                (0, vec![rule.kks_calc.clone(), "…[上下限矛盾]".into()])
+            } else if !is_active {
+                (0, vec![rule.kks_calc.clone(), "…[重复被跳过]".into()])
             } else if in_cycle {
                 (0, vec![rule.kks_calc.clone(), "…[循环]".into()])
             } else if blocked_by_cycle {
@@ -282,10 +356,8 @@ fn analyze_rules(
                 .cloned()
                 .unwrap_or_default();
 
-            let dt_lc = rule.data_type.to_ascii_lowercase();
-            let data_type_invalid = !valid_data_types.contains(&dt_lc.as_str());
-            let limits_inconsistent = rule.max_limit < rule.min_limit;
-            let duplicate_kks = seen_count.get(&rule.kks_calc).copied().unwrap_or(0) > 1;
+            let duplicate_kks = !rule.kks_calc.trim().is_empty()
+                && seen_count.get(&rule.kks_calc).copied().unwrap_or(0) > 1;
 
             let (collides_with_csv, missing_in_csv) = if let Some(csv) = csv_index {
                 let collides = csv.real_kks.contains(&rule.kks_calc);
@@ -405,81 +477,123 @@ fn extract_variables_via_engine(expr: &str) -> (Vec<String>, Option<String>) {
 //  图算法
 // ============================================================
 
+/// 使用确定性排序的迭代 Tarjan SCC 算法检测所有循环节点：
+/// 节点名与出边均先字典序排序；任何大小 > 1 的强连通分量或含自环的节点均属于循环。
 fn find_cyclic_nodes(adj: &HashMap<String, Vec<String>>) -> HashSet<String> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Color {
-        White,
-        Gray,
-        Black,
-    }
-    let mut color: HashMap<String, Color> = adj.keys().map(|k| (k.clone(), Color::White)).collect();
-    let mut in_cycle: HashSet<String> = HashSet::new();
-    let keys: Vec<String> = adj.keys().cloned().collect();
-    for start in keys {
-        if color[&start] != Color::White {
-            continue;
-        }
-        let mut stack: Vec<(String, usize)> = vec![(start.clone(), 0)];
-        let mut path: Vec<String> = vec![start.clone()];
-        color.insert(start, Color::Gray);
-
-        while let Some((node, idx)) = stack.last().cloned() {
-            let children = adj.get(&node).cloned().unwrap_or_default();
-            if idx < children.len() {
-                *stack.last_mut().unwrap() = (node.clone(), idx + 1);
-                let child = children[idx].clone();
-                match color.get(&child).copied().unwrap_or(Color::White) {
-                    Color::White => {
-                        color.insert(child.clone(), Color::Gray);
-                        path.push(child.clone());
-                        stack.push((child, 0));
-                    }
-                    Color::Gray => {
-                        if let Some(pos) = path.iter().position(|n| n == &child) {
-                            for n in &path[pos..] {
-                                in_cycle.insert(n.clone());
-                            }
-                        }
-                    }
-                    Color::Black => {}
-                }
-            } else {
-                color.insert(node.clone(), Color::Black);
-                path.pop();
-                stack.pop();
-            }
-        }
-    }
-    in_cycle
-}
-
-/// 复刻 `CalcEngine::topological_sort` 的跳过规则：编译成功且非自引用的规则
-/// 进入 Kahn 排序，最终仍有入度的规则都会被主引擎丢弃。这些规则包括循环
-/// 本身，也包括依赖循环节点的下游规则。
-fn find_topology_skipped(
-    prelim: &[(CalcRule, Vec<String>, Option<String>)],
-    self_ref_by_idx: &[bool],
-) -> HashSet<usize> {
-    let compiled: Vec<(usize, &CalcRule, &[String])> = prelim
-        .iter()
-        .enumerate()
-        .filter(|(idx, (_, _, err))| err.is_none() && !self_ref_by_idx[*idx])
-        .map(|(idx, (rule, deps, _))| (idx, rule, deps.as_slice()))
-        .collect();
-    let n = compiled.len();
+    let mut nodes: Vec<&str> = adj.keys().map(String::as_str).collect();
+    nodes.sort_unstable();
+    let n = nodes.len();
     if n == 0 {
         return HashSet::new();
     }
 
-    let name_to_idx: HashMap<&str, usize> = compiled
+    let id_of: HashMap<&str, usize> = nodes
         .iter()
         .enumerate()
-        .map(|(i, (_, rule, _))| (rule.kks_calc.as_str(), i))
+        .map(|(idx, &name)| (name, idx))
+        .collect();
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, &name) in nodes.iter().enumerate() {
+        if let Some(neighbors) = adj.get(name) {
+            let row = &mut edges[u];
+            for target in neighbors {
+                if let Some(&v) = id_of.get(target.as_str()) {
+                    row.push(v);
+                }
+            }
+            row.sort_unstable();
+            row.dedup();
+        }
+    }
+
+    let mut index_counter: usize = 0;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut in_cycle: HashSet<String> = HashSet::new();
+
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        indices[start] = Some(index_counter);
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+
+        while let Some((v, edge_idx)) = call_stack.last_mut() {
+            let v = *v;
+            if *edge_idx < edges[v].len() {
+                let w = edges[v][*edge_idx];
+                *edge_idx += 1;
+                if indices[w].is_none() {
+                    indices[w] = Some(index_counter);
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    let w_idx = indices[w].expect("visited node must have index");
+                    if w_idx < lowlink[v] {
+                        lowlink[v] = w_idx;
+                    }
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    if lowlink[v] < lowlink[parent] {
+                        lowlink[parent] = lowlink[v];
+                    }
+                }
+                if lowlink[v] == indices[v].expect("visited node must have index") {
+                    let mut component = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        component.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    let has_self_loop = component.len() == 1
+                        && edges[component[0]].binary_search(&component[0]).is_ok();
+                    if component.len() > 1 || has_self_loop {
+                        for member in component {
+                            in_cycle.insert(nodes[member].to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    in_cycle
+}
+
+/// 复刻 `CalcEngine::topological_sort` 的跳过规则：仅已通过编译、去重（first-wins）
+/// 且非自引用的规则进入 Kahn 排序，最终仍有入度的规则都会被主引擎丢弃。
+/// 这些规则包括循环本身，也包括依赖循环节点的下游规则。
+fn find_topology_skipped(
+    prelim: &[PrelimRule],
+    active_indices_ordered: &[usize],
+) -> HashSet<usize> {
+    let n = active_indices_ordered.len();
+    if n == 0 {
+        return HashSet::new();
+    }
+
+    let name_to_idx: HashMap<&str, usize> = active_indices_ordered
+        .iter()
+        .enumerate()
+        .map(|(i, &orig_idx)| (prelim[orig_idx].rule.kks_calc.as_str(), i))
         .collect();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut in_degree = vec![0usize; n];
-    for (i, (_, _, deps)) in compiled.iter().enumerate() {
-        for dep in *deps {
+    for (i, &orig_idx) in active_indices_ordered.iter().enumerate() {
+        for dep in &prelim[orig_idx].deps {
             if let Some(&dep_idx) = name_to_idx.get(dep.as_str()) {
                 adj[dep_idx].push(i);
                 in_degree[i] += 1;
@@ -505,7 +619,7 @@ fn find_topology_skipped(
     in_degree
         .iter()
         .enumerate()
-        .filter_map(|(i, degree)| (*degree > 0).then_some(compiled[i].0))
+        .filter_map(|(i, degree)| (*degree > 0).then_some(active_indices_ordered[i]))
         .collect()
 }
 
@@ -941,5 +1055,204 @@ A,bool,,1,0,0,1,0,1
         assert!(by_name["C"].is_self_ref);
         assert!(by_name["B"].in_cycle);
         assert_eq!(by_name["rate_usv"].dependents, vec!["alarm_rate"]);
+    }
+
+    #[test]
+    fn data_type_aliases_align_with_calc_engine() {
+        let aliases = [
+            "uint", "u32", "uint32", "UINT32", "bool", "boolean", "BOOLEAN", "float", "f32",
+            "double", "f64", "Double",
+        ];
+        let rules: Vec<CalcRule> = aliases
+            .iter()
+            .enumerate()
+            .map(|(i, dt)| {
+                let mut r = rule(&format!("R{}", i), "base + 1");
+                r.data_type = (*dt).into();
+                r
+            })
+            .collect();
+        let engine = rcd_server::calc_engine::engine::CalcEngine::new(rules.clone()).unwrap();
+        let res = analyze(rules, None);
+        assert_eq!(engine.output_names().len(), aliases.len());
+        assert_eq!(res.summary.data_type_invalid, 0);
+        assert!(res
+            .reports
+            .iter()
+            .all(|r| !r.data_type_invalid && r.max_chain_depth == 1));
+    }
+
+    #[test]
+    fn non_finite_numeric_fields_and_empty_kks_are_rejected_and_excluded_from_surviving() {
+        let mut r_nan_default = rule("BAD_DEF", "base + 1");
+        r_nan_default.default_value = f64::NAN;
+        let mut r_inf_max = rule("BAD_MAX", "base + 1");
+        r_inf_max.max_limit = f64::INFINITY;
+        let mut r_inf_min = rule("BAD_MIN", "base + 1");
+        r_inf_min.min_limit = f64::NEG_INFINITY;
+        let r_empty_kks = rule("   ", "base + 1");
+        let r_downstream = rule("DOWN", "BAD_DEF + BAD_MAX + BAD_MIN");
+
+        let rules = vec![
+            r_nan_default,
+            r_inf_max,
+            r_inf_min,
+            r_empty_kks,
+            r_downstream,
+        ];
+        let engine = rcd_server::calc_engine::engine::CalcEngine::new(rules.clone()).unwrap();
+        assert_eq!(engine.output_names(), vec!["DOWN"]);
+        assert_eq!(
+            engine.required_base_variables(),
+            vec!["BAD_DEF", "BAD_MAX", "BAD_MIN"]
+        );
+
+        let csv = CsvCrossCheckIndex::default();
+        let res = analyze(rules, Some(&csv));
+        let by_name: HashMap<&str, &RuleReport> =
+            res.reports.iter().map(|r| (r.name.as_str(), r)).collect();
+        assert!(by_name["BAD_DEF"].compile_error.is_some());
+        assert!(by_name["BAD_MAX"].compile_error.is_some());
+        assert!(by_name["BAD_MIN"].compile_error.is_some());
+        assert!(by_name["   "].compile_error.is_some());
+        assert_eq!(
+            by_name["DOWN"].missing_in_csv,
+            vec!["BAD_DEF", "BAD_MAX", "BAD_MIN"]
+        );
+        assert_eq!(by_name["DOWN"].max_chain_depth, 1);
+    }
+
+    #[test]
+    fn invalid_data_type_and_bad_limits_do_not_pollute_surviving_names() {
+        let mut bad_dt = rule("BAD_DT", "base + 1");
+        bad_dt.data_type = "string".into();
+        let mut bad_lim = rule("BAD_LIM", "base + 2");
+        bad_lim.min_limit = 10.0;
+        bad_lim.max_limit = 5.0;
+        let consumer = rule("CONSUMER", "BAD_DT + BAD_LIM");
+
+        let rules = vec![bad_dt, bad_lim, consumer];
+        let engine = rcd_server::calc_engine::engine::CalcEngine::new(rules.clone()).unwrap();
+        assert_eq!(engine.output_names(), vec!["CONSUMER"]);
+        assert_eq!(engine.required_base_variables(), vec!["BAD_DT", "BAD_LIM"]);
+
+        let csv = CsvCrossCheckIndex::default();
+        let res = analyze(rules, Some(&csv));
+        let by_name: HashMap<&str, &RuleReport> =
+            res.reports.iter().map(|r| (r.name.as_str(), r)).collect();
+        assert!(by_name["BAD_DT"].data_type_invalid);
+        assert_eq!(by_name["BAD_DT"].max_chain_depth, 0);
+        assert!(by_name["BAD_LIM"].limits_inconsistent);
+        assert_eq!(by_name["BAD_LIM"].max_chain_depth, 0);
+        assert_eq!(by_name["CONSUMER"].max_chain_depth, 1);
+        assert_eq!(
+            by_name["CONSUMER"].missing_in_csv,
+            vec!["BAD_DT", "BAD_LIM"]
+        );
+    }
+
+    #[test]
+    fn duplicate_kks_uses_first_valid_rule_wins_matching_calc_engine() {
+        // 场景 1：首条有效 X 与 Y 成环，第二条重复 X 试图打破环 → CalcEngine 按首条生效，X/Y 仍应成环！
+        let rules_cycle = vec![
+            rule("X", "Y + 1"),
+            rule("Y", "X + 1"),
+            rule("X", "base + 1"),
+            rule("Z", "X + 1"),
+        ];
+        let engine = rcd_server::calc_engine::engine::CalcEngine::new(rules_cycle.clone()).unwrap();
+        assert!(engine.output_names().is_empty());
+
+        let res = analyze(rules_cycle, None);
+        let xs: Vec<&RuleReport> = res.reports.iter().filter(|r| r.name == "X").collect();
+        assert_eq!(xs.len(), 2);
+        assert!(xs[0].in_cycle, "首条生效的 X 应被判定在循环中");
+        assert!(xs[0].duplicate_kks);
+        assert!(!xs[1].in_cycle, "被跳过的重复 X 不应污染拓扑图");
+        assert!(xs[1].duplicate_kks);
+        let y = res.reports.iter().find(|r| r.name == "Y").unwrap();
+        let z = res.reports.iter().find(|r| r.name == "Z").unwrap();
+        assert!(y.in_cycle);
+        assert!(z.blocked_by_cycle);
+
+        // 场景 2：首条 X 编译失败，第二条 X 有效 → 第二条 X 成为生效规则，下游 W 正常链接。
+        let mut invalid_x = rule("X", "a + 1");
+        invalid_x.data_type = "invalid_type".into();
+        let valid_x = rule("X", "b + 2");
+        let w = rule("W", "X + 1");
+        let rules_fallback = vec![invalid_x, valid_x, w];
+        let engine2 =
+            rcd_server::calc_engine::engine::CalcEngine::new(rules_fallback.clone()).unwrap();
+        assert_eq!(engine2.output_names(), vec!["X", "W"]);
+        assert_eq!(engine2.required_base_variables(), vec!["b"]);
+
+        let csv = csv_index(&["b"], &[]);
+        let res2 = analyze(rules_fallback, Some(&csv));
+        let xs2: Vec<&RuleReport> = res2.reports.iter().filter(|r| r.name == "X").collect();
+        assert_eq!(xs2.len(), 2);
+        assert!(xs2[0].data_type_invalid);
+        assert_eq!(xs2[0].max_chain_depth, 0);
+        assert!(!xs2[1].data_type_invalid);
+        assert_eq!(xs2[1].max_chain_depth, 1);
+        assert!(xs2[1].missing_in_csv.is_empty());
+        let w_rep = res2.reports.iter().find(|r| r.name == "W").unwrap();
+        assert_eq!(w_rep.max_chain_depth, 2);
+        assert!(w_rep.missing_in_csv.is_empty());
+    }
+
+    #[test]
+    fn tarjan_scc_detects_all_nodes_in_overlapping_multi_cycle_scc() {
+        // 经典 3-color DFS 失效案例：
+        // A -> B, A -> C, B -> A, C -> D, D -> B
+        // 强连通分量 {A, B, C, D} 包含两条重叠环 (A->B->A 与 A->C->D->B->A)。
+        // 另加下游 E -> A（依赖循环但不属于环）以及无关正常节点 F -> base。
+        let res = analyze(
+            vec![
+                rule("A", "B + C"),
+                rule("B", "A + 1"),
+                rule("C", "D + 1"),
+                rule("D", "B + 1"),
+                rule("E", "A + 1"),
+                rule("F", "base + 1"),
+            ],
+            None,
+        );
+        let by_name: HashMap<&str, &RuleReport> =
+            res.reports.iter().map(|r| (r.name.as_str(), r)).collect();
+        for cyclic_name in ["A", "B", "C", "D"] {
+            assert!(
+                by_name[cyclic_name].in_cycle,
+                "重叠多环 SCC 中的节点 {} 必须被标记为 in_cycle",
+                cyclic_name
+            );
+            assert!(!by_name[cyclic_name].blocked_by_cycle);
+        }
+        assert!(!by_name["E"].in_cycle);
+        assert!(by_name["E"].blocked_by_cycle);
+        assert!(!by_name["F"].in_cycle);
+        assert!(!by_name["F"].blocked_by_cycle);
+        assert_eq!(by_name["F"].max_chain_depth, 1);
+        assert_eq!(res.summary.in_cycle, 4);
+        assert_eq!(res.summary.blocked_by_cycle, 1);
+    }
+
+    #[test]
+    fn find_cyclic_nodes_handles_self_loops_and_disjoint_sccs_deterministically() {
+        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+        adj.insert("S".into(), vec!["S".into()]); // 自环
+        adj.insert("T".into(), vec!["S".into()]); // 指向自环但不在环内
+        adj.insert("N1".into(), vec!["N2".into(), "N3".into()]);
+        adj.insert("N2".into(), vec!["N1".into(), "N4".into()]);
+        adj.insert("N3".into(), vec!["N4".into()]);
+        adj.insert("N4".into(), vec!["N2".into()]);
+        adj.insert("LEAF".into(), vec![]);
+        adj.insert("PRE".into(), vec!["N1".into(), "LEAF".into()]);
+
+        let cyclic = find_cyclic_nodes(&adj);
+        let expected: HashSet<String> = ["S", "N1", "N2", "N3", "N4"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(cyclic, expected);
     }
 }

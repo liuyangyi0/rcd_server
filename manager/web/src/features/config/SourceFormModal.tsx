@@ -6,13 +6,13 @@ import { queryKeys } from '../../api/queries';
 import { Modal } from '../../components/Modal';
 import { InlineNotice } from '../../components/InlineNotice';
 
-interface Props { open: boolean; source?: Source; groups: Group[]; onClose: () => void; onSaved: (message: string) => void }
+interface Props { defaultGroupId?: string; open: boolean; source?: Source; groups: Group[]; onClose: () => void; onSaved: (message: string) => void }
 
 export function SourceFormModal(props: Props) {
   return props.open ? <SourceForm key={props.source?.id ?? 'new'} {...props} /> : null;
 }
 
-function SourceForm({ source, groups, onClose, onSaved }: Props) {
+function SourceForm({ source, groups, defaultGroupId, onClose, onSaved }: Props) {
   const client = useQueryClient();
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -55,7 +55,7 @@ function SourceForm({ source, groups, onClose, onSaved }: Props) {
   useEffect(() => {
     setId(source?.id ?? '');
     setName(source?.name ?? '');
-    setGroupId(source?.groupId ?? groups[0]?.id ?? '');
+    setGroupId(source?.groupId ?? defaultGroupId ?? groups[0]?.id ?? '');
     setGroupBindings(source?.groupBindings ?? []);
     setEditRevision(source?.revision);
     setEndpoint(source?.endpoint ?? 'opc.tcp://');

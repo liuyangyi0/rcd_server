@@ -111,6 +111,16 @@ func TestRepositoryCatalogAndAuditRoundTrip(t *testing.T) {
 	if len(loaded.Nodes) != 1 || loaded.Nodes[0].Key.Identifier != "KKS" || loaded.State != domain.CatalogReady {
 		t.Fatalf("loaded catalog = %#v", loaded)
 	}
+	if err := r.UpdateSourceCatalogState(ctx, "s", domain.CatalogCached); err != nil {
+		t.Fatalf("UpdateSourceCatalogState() error = %v", err)
+	}
+	reloaded, err := r.LoadSourceCatalog(ctx, "s")
+	if err != nil || reloaded.State != domain.CatalogCached || len(reloaded.Nodes) != 1 {
+		t.Fatalf("reloaded after state update = %#v err=%v", reloaded, err)
+	}
+	if err := r.UpdateSourceCatalogState(ctx, "s", domain.CatalogReady); err != nil {
+		t.Fatalf("restore CatalogReady error = %v", err)
+	}
 
 	command := domain.PendingCommand{ID: "c", SessionID: "session", GroupID: "g", SourceID: "s", Port: "COM1", Kind: "write", NodeID: "COM1_Send", Request: "440102", State: domain.CommandWaiting, StartedAt: discovered}
 	if err := r.SaveCommand(ctx, command); err != nil {

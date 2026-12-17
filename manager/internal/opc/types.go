@@ -55,19 +55,22 @@ const (
 
 // LowerStatus is an immutable status snapshot for one downstream source.
 type LowerStatus struct {
-	SourceID          string
-	Connection        ConnectionState
-	Session           SessionState
-	Subscription      SubscriptionState
-	Catalog           domain.CatalogState
-	Epoch             uint64
-	ReconnectCount    uint64
-	PointCount        int
-	SubscriptionCount int
-	LastDataAt        time.Time
-	LastProbeAt       time.Time
-	LastError         string
-	UpdatedAt         time.Time
+	SourceID           string
+	Connection         ConnectionState
+	Session            SessionState
+	Subscription       SubscriptionState
+	Catalog            domain.CatalogState
+	Epoch              uint64
+	ReconnectCount     uint64
+	PointCount         int
+	SubscriptionCount  int
+	ConnectedAt        time.Time
+	DisconnectedAt     time.Time
+	LastDataAt         time.Time
+	LastProbeAt        time.Time
+	LastProbeLatencyMs int64
+	LastError          string
+	UpdatedAt          time.Time
 }
 
 type LowerProbeStage struct {
@@ -126,6 +129,7 @@ type LowerConfig struct {
 	MonitorBatchSize     int
 	ConnectTimeout       time.Duration
 	OperationTimeout     time.Duration
+	AckProbeTimeout      time.Duration
 	SessionProbeInterval time.Duration
 	MinReconnectBackoff  time.Duration
 	MaxReconnectBackoff  time.Duration
@@ -151,6 +155,14 @@ type LegacyCommandClient interface {
 type EpochPinnedLowerClient interface {
 	WriteAtEpoch(context.Context, domain.NodeKey, any, uint64) (domain.StatusCode, error)
 	CallAtEpoch(context.Context, domain.NodeKey, string, uint64) (string, domain.StatusCode, error)
+}
+
+// SampleRefresher is implemented by supervisors that can perform a
+// non-disruptive batched Read of currently subscribed variable nodes (for
+// example, to backfill samples dropped while a source was temporarily isolated
+// by a peer catalog conflict).
+type SampleRefresher interface {
+	RefreshSamples(ctx context.Context, emit func(domain.NodeKey, domain.Sample)) error
 }
 
 // UpstreamBackend is implemented by the manager runtime. Command methods must

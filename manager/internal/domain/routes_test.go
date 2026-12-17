@@ -142,7 +142,7 @@ func TestApplyConfigurationInvalidatesRouteThatBecomesUnselectable(t *testing.T)
 	table := testRouteTable(t)
 	session, _ := table.OpenSession("s")
 	before := session.Routes["g"]
-	err := table.ApplyConfiguration(
+	changes, err := table.ApplyConfiguration(
 		[]Group{{ID: "g", DefaultSourceID: "a", Revision: 2}},
 		[]Source{
 			{ID: "a", GroupID: "g", Enabled: true, CatalogState: CatalogConflict},
@@ -151,6 +151,10 @@ func TestApplyConfigurationInvalidatesRouteThatBecomesUnselectable(t *testing.T)
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(changes) != 1 || changes[0].SessionID != "s" || changes[0].Route.GroupID != "g" ||
+		changes[0].Route.SourceID != "" || changes[0].Route.Revision != before.Revision+1 {
+		t.Fatalf("route changes = %#v", changes)
 	}
 	after, _ := table.Session("s")
 	if after.Routes["g"].SourceID != "" || after.Routes["g"].Revision != before.Revision+1 {
@@ -164,7 +168,7 @@ func TestApplyConfigurationKeepsExistingRoutesAndAddsNewGroups(t *testing.T) {
 	if _, err := table.Select("s", "g", "b", session.Routes["g"].Revision); err != nil {
 		t.Fatal(err)
 	}
-	err := table.ApplyConfiguration(
+	changes, err := table.ApplyConfiguration(
 		[]Group{{ID: "g", DefaultSourceID: "a", Revision: 3}, {ID: "new", DefaultSourceID: "c", Revision: 1}},
 		[]Source{
 			{ID: "a", GroupID: "g", Enabled: true, CatalogState: CatalogReady},
@@ -175,6 +179,9 @@ func TestApplyConfigurationKeepsExistingRoutesAndAddsNewGroups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(changes) != 1 || changes[0].SessionID != "s" || changes[0].Route.GroupID != "new" || changes[0].Route.SourceID != "c" {
+		t.Fatalf("route changes = %#v", changes)
+	}
 	updated, _ := table.Session("s")
 	if updated.Routes["g"].SourceID != "b" || updated.Routes["new"].SourceID != "c" {
 		t.Fatalf("routes = %#v", updated.Routes)
@@ -184,7 +191,7 @@ func TestApplyConfigurationKeepsExistingRoutesAndAddsNewGroups(t *testing.T) {
 func TestApplyConfigurationRejectsRemovingSelectedSource(t *testing.T) {
 	table := testRouteTable(t)
 	table.OpenSession("s")
-	err := table.ApplyConfiguration(
+	_, err := table.ApplyConfiguration(
 		[]Group{{ID: "g", DefaultSourceID: "b", Revision: 3}},
 		[]Source{{ID: "b", GroupID: "g", Enabled: true, CatalogState: CatalogReady}},
 	)
@@ -199,7 +206,7 @@ func TestApplyConfigurationCannotBypassPendingDefaultLock(t *testing.T) {
 	if _, err := table.BeginCommand("s", "g", "COM1", "write"); err != nil {
 		t.Fatal(err)
 	}
-	err := table.ApplyConfiguration(
+	_, err := table.ApplyConfiguration(
 		[]Group{{ID: "g", DefaultSourceID: "b", Revision: 3}},
 		[]Source{
 			{ID: "a", GroupID: "g", Enabled: true, CatalogState: CatalogReady},
@@ -221,7 +228,7 @@ func TestApplyConfigurationDoesNotRewriteSelectionWhileCommandPending(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = table.ApplyConfiguration(
+	changes, err := table.ApplyConfiguration(
 		[]Group{{ID: "g", DefaultSourceID: "a", Revision: 2}},
 		[]Source{
 			{ID: "a", GroupID: "g", Enabled: true, CatalogState: CatalogConflict},
@@ -230,6 +237,9 @@ func TestApplyConfigurationDoesNotRewriteSelectionWhileCommandPending(t *testing
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("unexpected route changes while command pending: %#v", changes)
 	}
 	after, err := table.Session("s")
 	if err != nil {
@@ -241,7 +251,7 @@ func TestApplyConfigurationDoesNotRewriteSelectionWhileCommandPending(t *testing
 	if _, err := table.PrepareCommandFinish(command.ID, CommandFailed, StatusBadUnexpectedError, "catalog conflict", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	changes, err := table.CommitCommandFinish(command.ID)
+	changes, err = table.CommitCommandFinish(command.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +272,7 @@ func TestCommitConfigurationPublishesOnlyAfterPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	persistErr := errors.New("database unavailable")
-	err = table.CommitConfiguration(
+	_, err = table.CommitConfiguration(
 		[]Group{{ID: "g", DefaultSourceID: "a", Revision: 2}, {ID: "ghost", Revision: 1}},
 		[]Source{
 			{ID: "a", GroupID: "g", Enabled: true, CatalogState: CatalogReady},
@@ -294,7 +304,7 @@ func TestCommitConfigurationDoesNotBlockHotSessionReads(t *testing.T) {
 	release := make(chan struct{})
 	committed := make(chan error, 1)
 	go func() {
-		committed <- table.CommitConfiguration(
+		_, err := table.CommitConfiguration(
 			[]Group{{ID: "g", DefaultSourceID: "a", Revision: 3}},
 			[]Source{
 				{ID: "a", GroupID: "g", Enabled: true, CatalogState: CatalogReady},
@@ -306,6 +316,7 @@ func TestCommitConfigurationDoesNotBlockHotSessionReads(t *testing.T) {
 				return nil
 			},
 		)
+		committed <- err
 	}()
 	<-persisting
 	readDone := make(chan error, 1)
@@ -336,7 +347,7 @@ func TestCommitConfigurationKeepsValidatedCatalogStateOverStalePersistence(t *te
 			sources[index].CatalogState = CatalogReady
 		}
 	}
-	if err := table.CommitConfiguration(groups, sources, func() error {
+	if _, err := table.CommitConfiguration(groups, sources, func() error {
 		// Simulate a metadata update read back while a prior dirty catalog write
 		// has not yet updated SQLite's catalog_state column.
 		for index := range sources {
@@ -410,5 +421,119 @@ func TestInvalidTerminalStateDoesNotReleasePendingLock(t *testing.T) {
 	}
 	if table.PendingCount("g") != 1 {
 		t.Fatal("invalid finish released the group lock")
+	}
+}
+
+func TestCommitConfigurationAndSelectSessionsBlocksConcurrentCloseSession(t *testing.T) {
+	table := testRouteTable(t)
+	if _, err := table.OpenSession("s1"); err != nil {
+		t.Fatal(err)
+	}
+	groups := table.Groups()
+	groups[0].DefaultSourceID = "b"
+	sources := table.Sources()
+
+	// Missing session rejects BEFORE calling persist.
+	persistCalled := false
+	_, _, err := table.CommitConfigurationAndSelectSessions(groups, sources, SessionSelection{
+		GroupID: "g", SourceID: "b", SessionIDs: []string{"s1", "missing"},
+	}, func() error {
+		persistCalled = true
+		return nil
+	})
+	if !errors.Is(err, ErrSessionClosed) || persistCalled {
+		t.Fatalf("missing session: err=%v persistCalled=%v", err, persistCalled)
+	}
+	if table.Groups()[0].DefaultSourceID != "a" {
+		t.Fatalf("default mutated on rejected switch: %#v", table.Groups())
+	}
+	if s1, _ := table.Session("s1"); s1.Routes["g"].SourceID != "a" {
+		t.Fatalf("s1 mutated on rejected switch: %#v", s1)
+	}
+
+	// Concurrent CloseSession waits while persist holds configurationMu.Lock().
+	enteredPersist := make(chan struct{})
+	releasePersist := make(chan struct{})
+	commitDone := make(chan struct {
+		records []SessionSwitchRecord
+		err     error
+	}, 1)
+	go func() {
+		_, records, commitErr := table.CommitConfigurationAndSelectSessions(groups, sources, SessionSelection{
+			GroupID: "g", SourceID: "b", SessionIDs: []string{"s1"},
+		}, func() error {
+			close(enteredPersist)
+			<-releasePersist
+			groups[0].Revision = 3
+			return nil
+		})
+		commitDone <- struct {
+			records []SessionSwitchRecord
+			err     error
+		}{records: records, err: commitErr}
+	}()
+	<-enteredPersist
+
+	closeDone := make(chan struct{})
+	go func() {
+		table.CloseSession("s1")
+		close(closeDone)
+	}()
+
+	// Hot Route reads still succeed while persist runs, while CloseSession remains blocked.
+	if route, routeErr := table.Route("s1", "g"); routeErr != nil || route.SourceID != "a" {
+		t.Fatalf("hot read during persist: route=%#v err=%v", route, routeErr)
+	}
+	select {
+	case <-closeDone:
+		t.Fatal("CloseSession completed while CommitConfigurationAndSelectSessions was persisting")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releasePersist)
+	res := <-commitDone
+	if res.err != nil || len(res.records) != 1 || res.records[0].SessionID != "s1" || res.records[0].Route.SourceID != "b" {
+		t.Fatalf("commit result = %#v", res)
+	}
+	<-closeDone
+	if table.Groups()[0].DefaultSourceID != "b" || table.Groups()[0].Revision != 3 {
+		t.Fatalf("group after commit = %#v", table.Groups())
+	}
+}
+
+func TestExplicitBatchSwitchAndQueuedClientIdentity(t *testing.T) {
+	table := testRouteTable(t)
+	session, err := table.OpenSession("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = table.SetAutomatic("s", "g", true, session.Routes["g"].Revision); err != nil {
+		t.Fatal(err)
+	}
+	events, err := table.SelectSessions("g", "b", true, nil)
+	if err != nil || len(events) != 1 || events[0].Route.Automatic || events[0].Route.SourceID != "b" {
+		t.Fatalf("manual batch selection: %+v %v", events, err)
+	}
+	first, err := table.EnqueueWrite("s", "g", "COM1", "COM1_Send", "1108")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.SetPendingCommandMeta(first.ID, "1108", "client1", "addr1")
+	if _, err = table.ActivateQueued(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	second, err := table.EnqueueWrite("s", "g", "COM1", "COM1_Send", "1109")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.SetPendingCommandMeta(second.ID, "1109", "client2", "addr2")
+	if _, err = table.SelectSessions("g", "a", true, nil); !errors.Is(err, ErrGroupPending) {
+		t.Fatalf("pending switch: %v", err)
+	}
+	for _, c := range []struct{ id, name, payload string }{{first.ID, "client1", "1108"}, {second.ID, "client2", "1109"}} {
+		cmd, err := table.PrepareCommandFinish(c.id, CommandReceived, StatusGood, "", time.Now())
+		if err != nil || cmd.ClientName != c.name || cmd.PayloadPreview != c.payload {
+			t.Fatalf("wrong command audit: %+v %v", cmd, err)
+		}
 	}
 }

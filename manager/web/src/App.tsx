@@ -4,6 +4,7 @@ import { AppShell } from './components/AppShell';
 import { LoadingState } from './components/PageState';
 import { AuthGate } from './components/AuthGate';
 
+const GatewayWorkbenchPage = lazy(() => import('./pages/GatewayWorkbenchPage'));
 const OverviewPage = lazy(() => import('./pages/OverviewPage'));
 const GroupsPage = lazy(() => import('./pages/GroupsPage'));
 const SourcesPage = lazy(() => import('./pages/SourcesPage'));
@@ -24,6 +25,7 @@ export default function App() {
       <Route path="flow" element={<Suspense fallback={<LoadingState />}><FlowPage /></Suspense>} />
       <Route element={<AuthGate><AppShell /></AuthGate>}>
         <Route index element={<Suspense fallback={<LoadingState />}><OverviewPage /></Suspense>} />
+        <Route path="workbench" element={<Suspense fallback={<LoadingState />}><GatewayWorkbenchPage /></Suspense>} />
         <Route path="groups" element={<Suspense fallback={<LoadingState />}><GroupsPage /></Suspense>} />
         <Route path="sources" element={<Suspense fallback={<LoadingState />}><SourcesPage /></Suspense>} />
         <Route path="communication" element={<Suspense fallback={<LoadingState />}><CommunicationPage /></Suspense>} />

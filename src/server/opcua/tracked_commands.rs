@@ -296,6 +296,7 @@ mod tests {
         assert_eq!(
             handle_send_node_write(
                 DataValue::new_now(Variant::String("11 08".into())),
+                &NumericRange::None,
                 port,
                 &tx,
                 &context,
@@ -361,6 +362,7 @@ mod tests {
         assert_eq!(
             handle_send_node_write(
                 DataValue::new_now(Variant::String("11 08".into())),
+                &NumericRange::None,
                 port,
                 &tx,
                 &context,

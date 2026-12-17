@@ -89,6 +89,29 @@ func (r *Repository) ReplaceSourceCatalog(ctx context.Context, catalog domain.So
 	return nil
 }
 
+// UpdateSourceCatalogState updates only a source's persisted catalog_state
+// without rewriting its catalog_nodes rows.
+func (r *Repository) UpdateSourceCatalogState(ctx context.Context, sourceID string, state domain.CatalogState) error {
+	if sourceID == "" {
+		return &domain.FieldError{Field: "source_id", Message: "must not be empty"}
+	}
+	if state == "" {
+		return &domain.FieldError{Field: "state", Message: "must not be empty"}
+	}
+	result, err := r.db.ExecContext(ctx, `UPDATE sources SET catalog_state = ? WHERE id = ?`, state, sourceID)
+	if err != nil {
+		return fmt.Errorf("update catalog state: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
 func (r *Repository) LoadSourceCatalog(ctx context.Context, sourceID string) (domain.SourceCatalog, error) {
 	source, err := r.GetSource(ctx, sourceID)
 	if err != nil {

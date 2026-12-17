@@ -205,6 +205,25 @@ func (r *Repository) AlarmCounts(ctx context.Context) (open, unacknowledged int,
 	return
 }
 
+// ListOpenAlarmSourceIDs returns distinct non-empty source IDs that currently
+// have at least one Open alarm.
+func (r *Repository) ListOpenAlarmSourceIDs(ctx context.Context) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT DISTINCT source_id FROM alarms WHERE state = 'Open' AND source_id <> '' ORDER BY source_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list open alarm source ids: %w", err)
+	}
+	defer rows.Close()
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (r *Repository) AcknowledgeAlarm(ctx context.Context, id int64, expectedRevision uint64, actor string) (domain.Alarm, error) {
 	now := r.clock().UTC()
 	result, err := r.db.ExecContext(ctx, `UPDATE alarms SET acknowledged_at = ?, acknowledged_by = ?, updated_at = ?,
@@ -216,6 +235,21 @@ func (r *Repository) AcknowledgeAlarm(ctx context.Context, id int64, expectedRev
 		return domain.Alarm{}, err
 	}
 	return scanAlarm(r.db.QueryRowContext(ctx, alarmSelect+` WHERE id = ?`, id))
+}
+
+func (r *Repository) AcknowledgeAllOpenAlarms(ctx context.Context, actor string) (int64, error) {
+	now := encodeTime(r.clock().UTC())
+	result, err := r.db.ExecContext(ctx, `UPDATE alarms
+		SET acknowledged_at = ?, acknowledged_by = ?, updated_at = ?, revision = revision + 1
+		WHERE state = 'Open' AND acknowledged_at IS NULL`, now, actor, now)
+	if err != nil {
+		return 0, fmt.Errorf("acknowledge all open alarms: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
 
 func (r *Repository) SilenceAlarm(ctx context.Context, id int64, expectedRevision uint64, until time.Time) (domain.Alarm, error) {
@@ -253,7 +287,8 @@ func (r *Repository) PruneOperationalHistory(ctx context.Context, cutoff time.Ti
 		{`DELETE FROM management_audit WHERE occurred_at < ? OR id NOT IN (SELECT id FROM management_audit ORDER BY occurred_at DESC, id DESC LIMIT ?)`, []any{cutoffText, maxRows}},
 		{`DELETE FROM command_audit WHERE state NOT IN ('Waiting', 'Queued') AND (COALESCE(finished_at, started_at) < ? OR id NOT IN
 			(SELECT id FROM command_audit ORDER BY started_at DESC, id DESC LIMIT ?))`, []any{cutoffText, maxRows}},
-		{`DELETE FROM alarms WHERE state = 'Resolved' AND resolved_at < ?`, []any{cutoffText}},
+		{`DELETE FROM alarms WHERE state = 'Resolved' AND (COALESCE(resolved_at, updated_at) < ? OR id NOT IN
+			(SELECT id FROM alarms WHERE state = 'Resolved' ORDER BY COALESCE(resolved_at, updated_at) DESC, id DESC LIMIT ?))`, []any{cutoffText, maxRows}},
 	}
 	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {

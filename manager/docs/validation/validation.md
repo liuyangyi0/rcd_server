@@ -9,17 +9,27 @@
 从 `manager/` 执行 Go 检查：
 
 ```powershell
+$env:CGO_ENABLED = '0'
 go test ./...
-go test -race ./...
-go vet ./...
+go vet -stdmethods=false ./...
 ```
+
+在 `manager/third_party/awcullen-opcua/` 执行本地 fork 检查：
+
+```powershell
+$env:CGO_ENABLED = '0'
+go test ./ua ./server
+go vet -stdmethods=false ./...
+```
+
+（Linux/amd64 或具备 64 位 CGO 工具链的环境应额外执行 `go test -race ./...`。）
 
 前端检查：
 
 ```powershell
 Set-Location .\web
 npm ci
-npm run test
+npm test -- --run
 npm run build
 ```
 
@@ -144,11 +154,11 @@ Invoke-RestMethod http://127.0.0.1:8080/api/v1/overview
 
 ### 2026-08-25 Kylin 远端部署与真实 5900 点联调记录
 
-管理程序部署到 Kylin V10 SP1 x86_64 主机 `192.168.10.46` 的 `/home/lenovo/code/rcd_manager_test/`，使用独立 OPC `4842`、HTTP `8081` 和数据目录；原 Rust 下级进程及其 `4840` 监听保持不变。远端运行构建为 `remote-test-3`，文件 SHA-256 为 `5C903F7A7F1EE8BB4BE4D88388EDBD51FB391D925975C4983D70D5EFB8BBD467`。
+管理程序部署到 Kylin V10 SP1 x86_64 测试主机 `<gateway-host>`（示例 `192.0.2.46`）的 `<deploy-dir>/rcd_manager_test/`，使用独立 OPC `4842`、HTTP `8081` 和数据目录；原 Rust 下级进程及其 `4840` 监听保持不变。远端运行构建为 `remote-test-3`，文件 SHA-256 为 `5C903F7A7F1EE8BB4BE4D88388EDBD51FB391D925975C4983D70D5EFB8BBD467`。
 
 本次真实规模联调发现并修复三个问题：
 
-- Rust 下级实际主机为 `192.168.10.46`，但 EndpointDescription 仍广告不可达的旧地址 `192.168.10.40`；下级客户端现使用发现结果选择安全策略和证书，但始终连接人工配置的实际 Endpoint，不再被旧广告地址重定向；
+- Rust 下级实际主机为 `<gateway-host>`，但 EndpointDescription 仍广告不可达的旧地址 `<stale-advertised-host>`（示例 `192.0.2.40`）；下级客户端现使用发现结果选择安全策略和证书，但始终连接人工配置的实际 Endpoint，不再被旧广告地址重定向；
 - 5900 点目录每批读取 500 个节点、即一次返回 1500 个属性时，下级出现 `BadDecodingError`；目录属性读取批次调整为 100 个节点；
 - 每 500 点创建一个 Subscription 会在第 11 个时触发下级 `BadTooManySubscriptions`；现改为每来源一个 Subscription，在其中按 500 个一批创建 MonitoredItem。
 
@@ -165,7 +175,7 @@ Kylin 不提供 Windows DPAPI，带持久密码的 Username 来源创建会明�
 
 ### 2026-08-25 功能复审与远端 review-4 回归
 
-在同一 Kylin 主机新增隔离构建目录和 Go 1.26.0/Node 24.14.0 工具链，源码、前端测试、Go 测试、race、生产构建和运行均在远端执行；原 Rust 下级始终保持 PID/4840 不变。候选版本为 `remote-review-4`，SHA-256 为 `5820BFFC843097DB899CC4F33F22CC22B419463B0893F3C903253DCB8FD44CFF`，当前测试实例 PID 为 `2531195`，OPC/HTTP 仍为 `4842/8081`。
+在同一 Kylin 主机新增隔离构建目录和 Go 1.26.0/Node 24.14.0 工具链，源码、前端测试、Go 测试、race、生产构建和运行均在远端执行；原 Rust 下级始终保持 `4840` 监听不变。候选版本为 `remote-review-4`，SHA-256 为 `5820BFFC843097DB899CC4F33F22CC22B419463B0893F3C903253DCB8FD44CFF`，测试实例 OPC/HTTP 仍为 `4842/8081`。
 
 本轮复审并修复：
 
@@ -259,15 +269,16 @@ Kylin 不提供 Windows DPAPI，带持久密码的 Username 来源创建会明�
 - 缓存目录离线启动可选，输出类型零值 + `BadNoCommunication`；
 - 热加点立即出现；热删点当前进程返回 `BadOutOfService`，重启后消失；
 - 删除来源/组的 Session、默认源和 pending 命令约束均生效；
-- 数据库写失败时 `/healthz` 显示目录持久化异常，并能在恢复后重试。
-- 上级地址空间实际 reconcile 临时失败时 `/healthz` 显示 `upstream_catalog` 异常，并在故障解除后按最新快照自动重试收敛。
+- 数据库写失败时 `/healthz` 显示目录持久化异常，并能在恢复后重试；
+- 上级地址空间实际 reconcile 临时失败时 `/healthz` 显示 `upstream_catalog` 异常，并在故障解除后按最新快照自动重试收敛；
+- 热更新或来源更新/删除过程中若某对端目录与已发布上级节点形状不兼容，仅该违规对端被隔离为 `CatalogConflict`（`UpstreamRejected`），健康来源不受阻断。
 
 ## 命令验收
 
 - 同一 `source_id + port` 并发命令被拒绝，不排队；
 - 任一端口 pending 时整个组的默认源和全部 Session 选源返回 `BadWaitingForResponse`/HTTP 409；
 - `_Send` ACK `2` 保持等待，`1` 成功，`3` 失败；
-- 重连后即使旧 epoch 已有 ACK sequence，当前 epoch 的首个 `_Send` 保留值到达前也不得下发；保留 `3` 建立 baseline 后，本次派发产生的新 `3` 可立即失败；
+- 重连后即使旧 epoch 已有 ACK sequence，当前 epoch 的首个 `_Send` 订阅保留值到达并建立 baseline 前不得下发写命令；建立 baseline 后，同 epoch、post-baseline 的新 `1`（成功）或新 `3`（失败）均可直接完成命令，不强制要求先观测到中间态 `2`，且初始保留值不会误完成新命令；
 - pending timeout 后状态为 `TimedOut` 并释放选源锁；
 - Method 成功、下级错误、网络错误和短超时均正确记录；
 - Session 中途关闭、下级断线或默认源变化不重定向已开始命令；
@@ -371,15 +382,15 @@ node web/scripts/lower-operations-qa.mjs
 
 使用支持的桌面浏览器逐项验证：
 
-- 总览、分组与选源、下级 OPC、点位浏览、命令记录、告警与审计、系统信息与维护；
-- 来源分阶段连接测试、立即重连、重新发现和目录冲突详情；
-- 告警未恢复/已恢复筛选、状态变更历史、操作者与管理审计；
-- 默认源、指定 Session、指定来源点位视图及同组双来源对比；
-- 命令/点位 CSV 导出、配置预检导入、脱敏诊断包和 Prometheus 指标入口；
-- 加载、空态、错误态、409 revision 冲突；
-- 在线 Session 抽屉和手动选源弹窗；
+- 4 个主页面导航与内容展示正常，旧版路由重定向生效（`/groups` → `/`、`/sources` → `/`、`/commands` → `/operations?tab=commands` 且保留原有查询参数）；确认已移除已删除的旧 7 页导航、同组双来源对比、`GroupDetailDrawer` 抽屉、前端 JSON 导入表单及浏览器本地操作者名称覆写（Web 写操作统一记录为 `web@<remote_ip>`）；
+- 新建/编辑来源时的保存前连接测试（`POST /api/v1/sources/probe`，含编辑已有来源且满足护栏时的凭据安全复用与分阶段结果展示）、已保存来源连接测试、目录冲突详情，以及单一的“重连扫描”操作（确认重连会重新读取 NamespaceArray 并扫描目录）；
+- 批量切源弹窗（`PUT /api/v1/groups/{id}/switch`）：默认勾选“全部在线 Session + 同时更新默认源”、定向切换单个 Session、仅更新默认源，以及在来源处于目录冲突时仍可清空组默认源；
+- `点位浏览`（`/points`）的组默认源、指定 Session、指定来源只读视图；`kind=writable` 服务端筛选（准确返回可写变量与方法，且 `total` 与分页计数一致）及按相同筛选条件的点位 CSV 导出；
+- `告警与记录`（`/operations`）的持久告警筛选（含 `source.point_quality` 点位质量异常与 `source.data_stale` 数据更新停滞告警）、单条确认与一键确认全部告警、来源状态变更历史、命令审计筛选与 CSV 导出，以及管理操作审计（确认 `actor` 统一记录为 `web@<remote_ip>`）；
+- `系统维护`（`/settings`）的运行参数、证书有效期、磁盘与进程队列状态、Prometheus 指标入口、不含密码的配置 JSON 备份导出与脱敏诊断包下载（恢复导入仅通过 REST `POST /api/v1/configuration/import` 验证）；
+- 加载、空态、错误态、409 revision 冲突提示与重试；
 - 服务端分页、滚动时 `content-visibility` 和约 10 万点目录下的响应；
-- SSE 高频事件只失效相关 query，不制造全局点数据增长；
+- SSE 命名 `heartbeat` 事件的客户端时钟校准与超时看门狗（断流检测、提示与重连恢复），以及高频事件仅失效相关 query、不制造全局点数据增长；
 - 1536×1024 等目标视口的视觉回归、键盘操作和焦点恢复。
 
 Windows 服务需要验证：

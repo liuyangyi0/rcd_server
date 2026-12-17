@@ -68,8 +68,8 @@ func (r *Repository) CommandDetail(ctx context.Context, id string) (domain.Comma
 	var v domain.CommandDetail
 	var started string
 	var finished sql.NullString
-	err := r.db.QueryRowContext(ctx, `SELECT id,session_id,group_id,source_id,port,kind,node_id,request,response,state,status_code,error,started_at,finished_at FROM command_audit WHERE id=?`, id).
-		Scan(&v.Command.ID, &v.Command.SessionID, &v.Command.GroupID, &v.Command.SourceID, &v.Command.Port, &v.Command.Kind, &v.Command.NodeID, &v.Command.Request, &v.Command.Response, &v.Command.State, &v.Command.StatusCode, &v.Command.Error, &started, &finished)
+	err := r.db.QueryRowContext(ctx, `SELECT id,session_id,group_id,source_id,port,kind,node_id,request,response,state,status_code,error,started_at,finished_at,payload_preview,client_name,remote_address FROM command_audit WHERE id=?`, id).
+		Scan(&v.Command.ID, &v.Command.SessionID, &v.Command.GroupID, &v.Command.SourceID, &v.Command.Port, &v.Command.Kind, &v.Command.NodeID, &v.Command.Request, &v.Command.Response, &v.Command.State, &v.Command.StatusCode, &v.Command.Error, &started, &finished, &v.Command.PayloadPreview, &v.Command.ClientName, &v.Command.RemoteAddress)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, domain.ErrNotFound
 	}

@@ -16,12 +16,12 @@ func (r *Repository) SaveCommand(ctx context.Context, command domain.PendingComm
 		finished = encodeTime(command.FinishedAt)
 	}
 	_, err := r.db.ExecContext(ctx, `INSERT INTO command_audit
-		(id, session_id, group_id, source_id, port, kind, node_id, request, response, state, status_code, error, started_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, session_id, group_id, source_id, port, kind, node_id, request, response, state, status_code, error, started_at, finished_at, payload_preview, client_name, remote_address)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET state = excluded.state, status_code = excluded.status_code,
 		error = excluded.error, response = excluded.response, finished_at = excluded.finished_at`,
 		command.ID, command.SessionID, command.GroupID, command.SourceID, command.Port, command.Kind,
-		command.NodeID, command.Request, command.Response, command.State, uint32(command.StatusCode), command.Error, encodeTime(command.StartedAt), finished)
+		command.NodeID, command.Request, command.Response, command.State, uint32(command.StatusCode), command.Error, encodeTime(command.StartedAt), finished, command.PayloadPreview, command.ClientName, command.RemoteAddress)
 	if err != nil {
 		return fmt.Errorf("save command audit: %w", err)
 	}
@@ -51,19 +51,20 @@ func (r *Repository) ListCommandsFiltered(ctx context.Context, filter CommandFil
 		filter.Offset = 0
 	}
 	where := ` WHERE (? = '' OR group_id = ?) AND (? = '' OR source_id = ?) AND (? = '' OR state = ?)
-		AND (? = '' OR id LIKE '%' || ? || '%' ESCAPE '\' OR session_id LIKE '%' || ? || '%' ESCAPE '\' OR port LIKE '%' || ? || '%' ESCAPE '\' OR kind LIKE '%' || ? || '%' ESCAPE '\' OR node_id LIKE '%' || ? || '%' ESCAPE '\' OR request LIKE '%' || ? || '%' ESCAPE '\' OR response LIKE '%' || ? || '%' ESCAPE '\' OR error LIKE '%' || ? || '%' ESCAPE '\')
+		AND (? = '' OR id LIKE '%' || ? || '%' ESCAPE '\' OR session_id LIKE '%' || ? || '%' ESCAPE '\' OR port LIKE '%' || ? || '%' ESCAPE '\' OR kind LIKE '%' || ? || '%' ESCAPE '\' OR node_id LIKE '%' || ? || '%' ESCAPE '\' OR request LIKE '%' || ? || '%' ESCAPE '\' OR response LIKE '%' || ? || '%' ESCAPE '\' OR error LIKE '%' || ? || '%' ESCAPE '\'
+        OR client_name LIKE '%' || ? || '%' ESCAPE '\' OR remote_address LIKE '%' || ? || '%' ESCAPE '\' OR payload_preview LIKE '%' || ? || '%' ESCAPE '\')
 		AND (? = '' OR started_at >= ?) AND (? = '' OR started_at <= ?)`
 	from, to := encodedTimeBounds(filter.From, filter.To)
 	query := likeLiteral(filter.Query)
 	args := []any{filter.GroupID, filter.GroupID, filter.SourceID, filter.SourceID, filter.Status, filter.Status,
 		query, query, query, query, query, query, query, query,
-		query, from, from, to, to}
+		query, query, query, query, from, from, to, to}
 	var total int
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM command_audit`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	rows, err := r.db.QueryContext(ctx, `SELECT id, session_id, group_id, source_id, port, kind, node_id, request, response, state,
-		status_code, error, started_at, finished_at FROM command_audit`+where+
+		status_code, error, started_at, finished_at, payload_preview, client_name, remote_address FROM command_audit`+where+
 		` ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?`, append(args, filter.Limit, filter.Offset)...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list command audit: %w", err)
@@ -76,7 +77,7 @@ func (r *Repository) ListCommandsFiltered(ctx context.Context, filter CommandFil
 		var started string
 		var finished sql.NullString
 		if err := rows.Scan(&command.ID, &command.SessionID, &command.GroupID, &command.SourceID, &command.Port,
-			&command.Kind, &command.NodeID, &command.Request, &command.Response, &command.State, &code, &command.Error, &started, &finished); err != nil {
+			&command.Kind, &command.NodeID, &command.Request, &command.Response, &command.State, &code, &command.Error, &started, &finished, &command.PayloadPreview, &command.ClientName, &command.RemoteAddress); err != nil {
 			return nil, 0, err
 		}
 		command.StatusCode = domain.StatusCode(code)

@@ -49,6 +49,8 @@ use super::{
     ServerCapabilities,
 };
 
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
+
 struct ConnectionInfo {
     command_send: tokio::sync::mpsc::Sender<ControllerCommand>,
 }
@@ -302,7 +304,16 @@ impl Server {
     ///
     /// This is useful for testing, as you can bind a `TcpListener` to port `0` auto-assign
     /// a port.
-    pub async fn run_with(mut self, listener: TcpListener) -> Result<(), String> {
+    pub async fn run_with(self, listener: TcpListener) -> Result<(), String> {
+        self.run_with_shutdown_grace(listener, SHUTDOWN_GRACE_PERIOD)
+            .await
+    }
+
+    async fn run_with_shutdown_grace(
+        mut self,
+        listener: TcpListener,
+        shutdown_grace: Duration,
+    ) -> Result<(), String> {
         let context = ServerContext {
             node_managers: self.node_managers.as_weak(),
             subscriptions: self.subscriptions.clone(),
@@ -347,9 +358,13 @@ impl Server {
             Self::run_session_expiry(&self.session_manager, &self.session_notify);
         pin!(session_expiry_fut);
 
+        let mut shutting_down = false;
+        let shutdown_deadline = tokio::time::sleep(Duration::ZERO);
+        pin!(shutdown_deadline);
+
         loop {
             let conn_fut = if self.connections.is_empty() {
-                if self.token.is_cancelled() {
+                if shutting_down || self.token.is_cancelled() {
                     break;
                 }
                 Either::Left(futures::future::pending::<Option<Result<u32, JoinError>>>())
@@ -359,18 +374,20 @@ impl Server {
 
             tokio::select! {
                 conn_res = conn_fut => {
-                    match conn_res.unwrap() {
-                        Ok(id) => {
-                            info!("Connection {} terminated", id);
-                            self.connection_map.remove(&id);
-                        },
-                        Err(e) => error!("Connection panic! {e}")
+                    if let Some(res) = conn_res {
+                        match res {
+                            Ok(id) => {
+                                info!("Connection {} terminated", id);
+                                self.connection_map.remove(&id);
+                            }
+                            Err(e) => error!("Connection panic! {e}"),
+                        }
                     }
                 }
-                _ = &mut subscription_fut => {}
-                _ = &mut discovery_fut => {}
-                _ = &mut session_expiry_fut => {}
-                rs = listener.accept() => {
+                _ = &mut subscription_fut, if !shutting_down => {}
+                _ = &mut discovery_fut, if !shutting_down => {}
+                _ = &mut session_expiry_fut, if !shutting_down => {}
+                rs = listener.accept(), if !shutting_down => {
                     match rs {
                         Ok((socket, addr)) => {
                             info!("Accept new connection from {addr} ({connection_counter})");
@@ -411,7 +428,7 @@ impl Server {
                         }
                     }
                 }
-                rev_connect = self.reverse_connect_manager.wait_for_connection() => {
+                rev_connect = self.reverse_connect_manager.wait_for_connection(), if !shutting_down => {
                     debug!("Attempting reverse connection to {:?}", rev_connect.target.address);
                     let conn = SessionStarter::new(
                         ReverseTcpConnector::new(
@@ -456,10 +473,28 @@ impl Server {
                     });
                     connection_counter += 1;
                 }
-                _ = self.token.cancelled() => {
-                    for conn in self.connection_map.values() {
-                        let _ = conn.command_send.send(ControllerCommand::Close).await;
+                _ = self.token.cancelled(), if !shutting_down => {
+                    shutting_down = true;
+                    shutdown_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + shutdown_grace);
+                    for (&id, conn) in &self.connection_map {
+                        if let Err(err) = conn.command_send.try_send(ControllerCommand::Close) {
+                            debug!("Failed to queue close command for connection {id}: {err}");
+                        }
                     }
+                }
+                _ = &mut shutdown_deadline, if shutting_down => {
+                    warn!(
+                        "Shutdown grace period elapsed with {} active connection(s); aborting remaining connections",
+                        self.connections.len()
+                    );
+                    for handle in self.connections.iter() {
+                        handle.abort();
+                    }
+                    self.connections.clear();
+                    self.connection_map.clear();
+                    break;
                 }
             }
         }
@@ -505,10 +540,13 @@ impl Server {
 
     async fn run_session_expiry(sessions: &RwLock<SessionManager>, notify: &Notify) -> Never {
         loop {
-            let ((expiry, expired), notified) = {
+            let notified = notify.notified();
+            pin!(notified);
+            let (expiry, expired) = {
                 let session_lck = trace_read_lock!(sessions);
-                // Make sure to create the notified future while we still hold the lock.
-                (session_lck.check_session_expiry(), notify.notified())
+                // Register this waiter while holding the lock so CreateSession wakeups cannot be lost.
+                notified.as_mut().enable();
+                session_lck.check_session_expiry()
             };
             if !expired.is_empty() {
                 let mut session_lck = trace_write_lock!(sessions);
@@ -550,5 +588,163 @@ impl Server {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use tokio::net::TcpListener;
+
+    use crate::{
+        diagnostics::NamespaceMetadata, node_manager::memory::simple_node_manager,
+        session::controller::ControllerCommand, ServerBuilder,
+    };
+
+    use super::{ConnectionInfo, Server};
+
+    fn test_server() -> (Server, crate::ServerHandle) {
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_server_shutdown_test_{}",
+            std::process::id()
+        ));
+        ServerBuilder::new_anonymous("shutdown-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:shutdown-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build")
+    }
+
+    #[tokio::test]
+    async fn shutdown_gracefully_closes_responsive_connection_without_spinning() {
+        let (mut server, handle) = test_server();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let (send, mut recv) = tokio::sync::mpsc::channel(5);
+        let conn_task = tokio::spawn(async move {
+            let cmd = recv.recv().await;
+            assert!(matches!(cmd, Some(ControllerCommand::Close)));
+            0u32
+        });
+        server.connections.push(conn_task);
+        server
+            .connection_map
+            .insert(0, ConnectionInfo { command_send: send });
+
+        let cancel_handle = handle.clone();
+        let run_task = tokio::spawn(async move {
+            server
+                .run_with_shutdown_grace(listener, Duration::from_secs(5))
+                .await
+        });
+
+        cancel_handle.cancel();
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(2), run_task)
+            .await
+            .expect("server should shut down well before grace deadline")
+            .expect("server task should not panic");
+        assert!(result.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_deadlock_on_full_channel_and_aborts_stalled_connection() {
+        let (mut server, handle) = test_server();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let (send, _recv) = tokio::sync::mpsc::channel(5);
+        // Pre-fill all 5 slots so a blocking `.send().await` would deadlock forever.
+        for _ in 0..5 {
+            send.try_send(ControllerCommand::Close).unwrap();
+        }
+        let stalled_task = tokio::spawn(async move {
+            let _keep_recv_alive = _recv;
+            futures::future::pending::<()>().await;
+            0u32
+        });
+        server.connections.push(stalled_task);
+        server
+            .connection_map
+            .insert(0, ConnectionInfo { command_send: send });
+
+        let cancel_handle = handle.clone();
+        let run_task = tokio::spawn(async move {
+            server
+                .run_with_shutdown_grace(listener, Duration::from_millis(50))
+                .await
+        });
+
+        cancel_handle.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), run_task)
+            .await
+            .expect("server must abort stalled connection after shutdown grace period")
+            .expect("server task should not panic");
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_session_expiry_wakes_on_new_short_lived_session() {
+        let (server, _handle) = test_server();
+        let sessions = server.session_manager.clone();
+        let notify = server.session_notify.clone();
+        let cert_store = server.certificate_store.clone();
+        let info = server.info.clone();
+
+        let expiry_task = tokio::spawn(async move {
+            Server::run_session_expiry(&sessions, &notify).await;
+        });
+
+        // Give run_session_expiry a turn to enter its initial sleep (default 60s max timeout).
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let mut channel = opcua_core::comms::secure_channel::SecureChannel::new(
+            cert_store.clone(),
+            opcua_core::comms::secure_channel::Role::Server,
+            std::sync::Arc::new(opcua_core::sync::RwLock::new(
+                info.initial_encoding_context(),
+            )),
+        );
+        let req = opcua_types::CreateSessionRequest {
+            endpoint_url: info.base_endpoint().into(),
+            requested_session_timeout: 50.0,
+            ..Default::default()
+        };
+        let resp = server
+            .session_manager
+            .write()
+            .create_session(&mut channel, &cert_store, &req)
+            .expect("session creation should succeed");
+        let auth_token = resp.authentication_token;
+
+        // Session must be expired promptly (~50ms), NOT after max_session_timeout_ms (60s).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if server
+                .session_manager
+                .read()
+                .find_by_token(&auth_token)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        expiry_task.abort();
+        assert!(
+            server.session_manager.read().find_by_token(&auth_token).is_none(),
+            "run_session_expiry should wake on CreateSession and expire short-lived session promptly"
+        );
     }
 }

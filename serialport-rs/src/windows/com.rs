@@ -10,7 +10,7 @@ use winapi::um::handleapi::*;
 use winapi::um::processthreadsapi::GetCurrentProcess;
 use winapi::um::winbase::*;
 use winapi::um::winnt::{
-    DUPLICATE_SAME_ACCESS, FILE_ATTRIBUTE_NORMAL, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    DUPLICATE_SAME_ACCESS, FILE_ATTRIBUTE_NORMAL, GENERIC_READ, GENERIC_WRITE, HANDLE, MAXDWORD,
 };
 
 use crate::windows::dcb;
@@ -34,6 +34,49 @@ pub struct COMPort {
 
 unsafe impl Send for COMPort {}
 
+fn encode_port_name(path: &str) -> Vec<u16> {
+    let has_device_prefix = path.starts_with(r"\\.\") || path.starts_with(r"\\?\");
+    let prefix = if has_device_prefix { "" } else { r"\\.\" };
+    let mut name = Vec::<u16>::with_capacity(prefix.len() + path.len() + 1);
+    name.extend(prefix.encode_utf16());
+    name.extend(path.encode_utf16());
+    name.push(0);
+    name
+}
+
+fn comm_timeouts_for_duration(timeout: Duration) -> COMMTIMEOUTS {
+    if timeout.is_zero() {
+        // Immediate non-blocking return with whatever bytes are already buffered.
+        COMMTIMEOUTS {
+            ReadIntervalTimeout: MAXDWORD,
+            ReadTotalTimeoutMultiplier: 0,
+            ReadTotalTimeoutConstant: 0,
+            WriteTotalTimeoutMultiplier: 0,
+            WriteTotalTimeoutConstant: 0,
+        }
+    } else {
+        // Clamp sub-millisecond non-zero timeouts up to 1 ms so Win32 never treats 0 as
+        // infinite blocking, and cap at MAXDWORD - 1 because MAXDWORD has special meaning
+        // in ReadTotalTimeoutConstant.
+        let milliseconds = timeout.as_millis();
+        let ms = if milliseconds == 0 {
+            1
+        } else {
+            milliseconds.min(u128::from(MAXDWORD - 1)) as DWORD
+        };
+
+        // Return immediately as soon as at least one byte is available, or wait up to `ms`
+        // milliseconds for the first byte to arrive.
+        COMMTIMEOUTS {
+            ReadIntervalTimeout: MAXDWORD,
+            ReadTotalTimeoutMultiplier: MAXDWORD,
+            ReadTotalTimeoutConstant: ms,
+            WriteTotalTimeoutMultiplier: 0,
+            WriteTotalTimeoutConstant: ms,
+        }
+    }
+}
+
 impl COMPort {
     /// Opens a COM port as a serial device.
     ///
@@ -46,15 +89,11 @@ impl COMPort {
     /// ## Errors
     ///
     /// * `NoDevice` if the device could not be opened. This could indicate that
-    ///    the device is already in use.
+    ///   the device is already in use.
     /// * `InvalidInput` if `port` is not a valid device name.
     /// * `Io` for any other I/O error while opening or initializing the device.
     pub fn open(builder: &SerialPortBuilder) -> Result<COMPort> {
-        let mut name = Vec::<u16>::with_capacity(4 + builder.path.len() + 1);
-
-        name.extend(r"\\.\".encode_utf16());
-        name.extend(builder.path.encode_utf16());
-        name.push(0);
+        let name = encode_port_name(&builder.path);
 
         let handle = unsafe {
             CreateFileW(
@@ -108,16 +147,17 @@ impl COMPort {
         let process_handle: HANDLE = unsafe { GetCurrentProcess() };
         let mut cloned_handle: HANDLE = INVALID_HANDLE_VALUE;
         unsafe {
-            DuplicateHandle(
+            let duplicated = DuplicateHandle(
                 process_handle,
                 self.handle,
                 process_handle,
                 &mut cloned_handle,
                 0,
-                TRUE,
+                FALSE,
                 DUPLICATE_SAME_ACCESS,
             );
-            if cloned_handle != INVALID_HANDLE_VALUE {
+            if duplicated != 0 && cloned_handle != INVALID_HANDLE_VALUE && !cloned_handle.is_null()
+            {
                 Ok(COMPort {
                     handle: cloned_handle,
                     port_name: self.port_name.clone(),
@@ -178,13 +218,18 @@ impl FromRawHandle for COMPort {
 
 impl io::Read for COMPort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         let mut len: DWORD = 0;
+        let to_read = buf.len().min(DWORD::MAX as usize) as DWORD;
 
         match unsafe {
             ReadFile(
                 self.handle,
                 buf.as_mut_ptr() as LPVOID,
-                buf.len() as DWORD,
+                to_read,
                 &mut len,
                 ptr::null_mut(),
             )
@@ -207,12 +252,13 @@ impl io::Read for COMPort {
 impl io::Write for COMPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut len: DWORD = 0;
+        let to_write = buf.len().min(DWORD::MAX as usize) as DWORD;
 
         match unsafe {
             WriteFile(
                 self.handle,
                 buf.as_ptr() as LPVOID,
-                buf.len() as DWORD,
+                to_write,
                 &mut len,
                 ptr::null_mut(),
             )
@@ -240,15 +286,7 @@ impl SerialPort for COMPort {
     }
 
     fn set_timeout(&mut self, timeout: Duration) -> Result<()> {
-        let milliseconds = timeout.as_millis();
-
-        let mut timeouts = COMMTIMEOUTS {
-            ReadIntervalTimeout: 0,
-            ReadTotalTimeoutMultiplier: 0,
-            ReadTotalTimeoutConstant: milliseconds as DWORD,
-            WriteTotalTimeoutMultiplier: 0,
-            WriteTotalTimeoutConstant: milliseconds as DWORD,
-        };
+        let mut timeouts = comm_timeouts_for_duration(timeout);
 
         if unsafe { SetCommTimeouts(self.handle, &mut timeouts) } == 0 {
             return Err(super::error::last_os_error());
@@ -434,5 +472,137 @@ impl SerialPort for COMPort {
         } else {
             Err(super::error::last_os_error())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::mem::ManuallyDrop;
+
+    fn decode_nul_utf16(buf: &[u16]) -> String {
+        assert_eq!(buf.last().copied(), Some(0));
+        String::from_utf16(&buf[..buf.len() - 1]).expect("valid UTF-16")
+    }
+
+    #[test]
+    fn encode_port_name_adds_prefix_only_when_missing() {
+        assert_eq!(decode_nul_utf16(&encode_port_name("COM1")), r"\\.\COM1");
+        assert_eq!(decode_nul_utf16(&encode_port_name("COM10")), r"\\.\COM10");
+        assert_eq!(
+            decode_nul_utf16(&encode_port_name(r"\\.\COM10")),
+            r"\\.\COM10"
+        );
+        assert_eq!(
+            decode_nul_utf16(&encode_port_name(r"\\?\COM10")),
+            r"\\?\COM10"
+        );
+        assert_eq!(
+            decode_nul_utf16(&encode_port_name(r"\\?\USB#VID_1234&PID_5678")),
+            r"\\?\USB#VID_1234&PID_5678"
+        );
+    }
+
+    #[test]
+    fn comm_timeouts_zero_is_immediate_non_blocking() {
+        let timeouts = comm_timeouts_for_duration(Duration::ZERO);
+        assert_eq!(timeouts.ReadIntervalTimeout, MAXDWORD);
+        assert_eq!(timeouts.ReadTotalTimeoutMultiplier, 0);
+        assert_eq!(timeouts.ReadTotalTimeoutConstant, 0);
+        assert_eq!(timeouts.WriteTotalTimeoutMultiplier, 0);
+        assert_eq!(timeouts.WriteTotalTimeoutConstant, 0);
+    }
+
+    #[test]
+    fn comm_timeouts_sub_millisecond_rounds_up_to_one_ms() {
+        for sub_ms in [
+            Duration::from_nanos(1),
+            Duration::from_nanos(500),
+            Duration::from_micros(999),
+        ] {
+            let timeouts = comm_timeouts_for_duration(sub_ms);
+            assert_eq!(timeouts.ReadIntervalTimeout, MAXDWORD);
+            assert_eq!(timeouts.ReadTotalTimeoutMultiplier, MAXDWORD);
+            assert_eq!(timeouts.ReadTotalTimeoutConstant, 1);
+            assert_eq!(timeouts.WriteTotalTimeoutMultiplier, 0);
+            assert_eq!(timeouts.WriteTotalTimeoutConstant, 1);
+        }
+    }
+
+    #[test]
+    fn comm_timeouts_standard_duration() {
+        let timeouts = comm_timeouts_for_duration(Duration::from_millis(50));
+        assert_eq!(timeouts.ReadIntervalTimeout, MAXDWORD);
+        assert_eq!(timeouts.ReadTotalTimeoutMultiplier, MAXDWORD);
+        assert_eq!(timeouts.ReadTotalTimeoutConstant, 50);
+        assert_eq!(timeouts.WriteTotalTimeoutMultiplier, 0);
+        assert_eq!(timeouts.WriteTotalTimeoutConstant, 50);
+    }
+
+    #[test]
+    fn comm_timeouts_clamps_large_durations_without_truncation() {
+        for huge in [
+            Duration::from_millis(u64::from(MAXDWORD)),
+            Duration::from_millis(1u64 << 32),
+            Duration::MAX,
+        ] {
+            let timeouts = comm_timeouts_for_duration(huge);
+            assert_eq!(timeouts.ReadIntervalTimeout, MAXDWORD);
+            assert_eq!(timeouts.ReadTotalTimeoutMultiplier, MAXDWORD);
+            assert_eq!(timeouts.ReadTotalTimeoutConstant, MAXDWORD - 1);
+            assert_eq!(timeouts.WriteTotalTimeoutMultiplier, 0);
+            assert_eq!(timeouts.WriteTotalTimeoutConstant, MAXDWORD - 1);
+        }
+    }
+
+    #[test]
+    fn read_empty_buffer_returns_ok_zero_immediately() {
+        let mut port = ManuallyDrop::new(COMPort {
+            handle: ptr::null_mut(),
+            timeout: Duration::ZERO,
+            port_name: Some("COM1".to_string()),
+        });
+        assert_eq!(port.read(&mut []).unwrap(), 0);
+    }
+
+    #[test]
+    fn try_clone_native_sets_non_inheritable_and_checks_duplicate_handle_result() {
+        let nul_name: Vec<u16> = r"\\.\NUL".encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                nul_name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+
+        let port = COMPort {
+            handle,
+            timeout: Duration::from_millis(25),
+            port_name: Some("NUL".to_string()),
+        };
+        let cloned = port
+            .try_clone_native()
+            .expect("cloning valid handle should succeed");
+        assert_eq!(cloned.timeout(), Duration::from_millis(25));
+        assert_eq!(cloned.name().as_deref(), Some("NUL"));
+
+        let mut flags: DWORD = 0;
+        let ok = unsafe { GetHandleInformation(cloned.as_raw_handle() as HANDLE, &mut flags) };
+        assert_ne!(ok, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+
+        let invalid = ManuallyDrop::new(COMPort {
+            handle: ptr::null_mut(),
+            timeout: Duration::ZERO,
+            port_name: None,
+        });
+        assert!(invalid.try_clone_native().is_err());
     }
 }

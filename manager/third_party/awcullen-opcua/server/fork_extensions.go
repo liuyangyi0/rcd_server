@@ -68,10 +68,14 @@ func (srv *Server) buildConfiguredEndpointDescriptions() []ua.EndpointDescriptio
 			})
 		}
 		if p.AllowX509 && srv.x509IdentityAuthenticator != nil {
+			tokenPolicy := p.SecurityPolicyURI
+			if tokenPolicy == ua.SecurityPolicyURINone {
+				tokenPolicy = ua.SecurityPolicyURIBasic256Sha256
+			}
 			tokens = append(tokens, ua.UserTokenPolicy{
 				PolicyID:          fmt.Sprintf("%s_%d", ua.UserTokenTypeCertificate, i),
 				TokenType:         ua.UserTokenTypeCertificate,
-				SecurityPolicyURI: p.SecurityPolicyURI,
+				SecurityPolicyURI: tokenPolicy,
 			})
 		}
 		eds = append(eds, ua.EndpointDescription{
@@ -105,6 +109,22 @@ func (srv *Server) matchEndpoint(policyURI string, mode ua.MessageSecurityMode) 
 		return ua.EndpointDescription{}, ua.BadSecurityModeRejected
 	}
 	return ua.EndpointDescription{}, ua.BadSecurityPolicyRejected
+}
+
+// isSecurityPolicyAllowed reports whether the server permits opening a channel
+// with policyURI. SecurityPolicy None is always permitted at the OPN layer so
+// discovery-only channels can call GetEndpoints/FindServers; non-discovery
+// operations are blocked by ch.discoveryOnly if None is not advertised.
+func (srv *Server) isSecurityPolicyAllowed(policyURI string) bool {
+	if policyURI == ua.SecurityPolicyURINone {
+		return true
+	}
+	for _, endpoint := range srv.Endpoints() {
+		if endpoint.TransportProfileURI == ua.TransportProfileURIUaTcpTransport && endpoint.SecurityPolicyURI == policyURI {
+			return true
+		}
+	}
+	return false
 }
 
 type SessionEventKind uint8
@@ -208,7 +228,15 @@ func (srv *Server) activateSessionBinding(s *Session, ch *serverSecureChannel, i
 		s.Unlock()
 		return ua.BadSessionClosed
 	}
+	// A queued activation may finish authentication after the channel's
+	// disconnect callback. Never replace a live binding with a dead one.
+	if ch.IsClosed() || ch.IsExpired() {
+		s.Unlock()
+		return ua.BadSecureChannelClosed
+	}
 	oldChannelID := s.channelId
+	s.activated = true
+	s.lastAccess = time.Now()
 	s.setUserIdentityLocked(identity)
 	s.sessionNonce = nonce
 	s.channelId = channelID
@@ -244,7 +272,13 @@ func (srv *Server) activateSessionBinding(s *Session, ch *serverSecureChannel, i
 func snapshotSession(s *Session) SessionSnapshot {
 	s.RLock()
 	defer s.RUnlock()
-	return snapshotSessionLocked(s)
+	snapshot := snapshotSessionLocked(s)
+	// Lifecycle events need the previous channel ID for correlation.
+	// Live session lists report only currently attached channels.
+	if s.channelDetached {
+		snapshot.SecureChannelID = 0
+	}
+	return snapshot
 }
 
 func snapshotSessionLocked(s *Session) SessionSnapshot {

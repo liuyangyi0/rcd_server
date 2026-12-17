@@ -322,6 +322,12 @@ func TestPublishTimeoutWriteFailureDoesNotLoseReplacementRequest(t *testing.T) {
 	if err := session.addPublishRequest(old, 1, req, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Expire the queued request on the server clock, independent of client skew.
+	session.Lock()
+	queued := <-session.publishRequests
+	queued.receivedAt = time.Now().Add(-time.Minute)
+	session.publishRequests <- queued
+	session.Unlock()
 	type removal struct {
 		ch  *serverSecureChannel
 		id  uint32

@@ -6,21 +6,35 @@ import csv
 import datetime
 import json
 import logging
+import os
 from pathlib import Path
 import time
+
+DEFAULT_OPC_URL = "opc.tcp://127.0.0.1:4840"
+
+
+def _header_value(header, *keys):
+    for key in keys:
+        if key in header:
+            return header[key]
+    raise KeyError(keys[0])
 
 
 def export_manifest(folder, output):
     nodes = []
-    for path in sorted(folder.glob("*.csv")):
+    for path in sorted(folder.glob("rcd*.csv")):
+        if not path.is_file():
+            continue
         with path.open(encoding="utf-8-sig", newline="") as stream:
             rows = list(csv.reader(stream))
         header = {r[0].strip().lower(): r[1].strip() for r in rows[:7] if len(r) >= 2}
+        device_id = int(_header_value(header, "device_id", "deviceid"))
+        kks_prefix = _header_value(header, "kks_prefix", "pre")
         for row in rows[8:11]:
             if len(row) < 2 or not row[0]:
                 continue
-            nodes.append({"port": header["com"], "device_id": int(header["deviceid"]),
-                          "kks": header["pre"] + row[0], "type": row[1]})
+            nodes.append({"port": header["com"], "device_id": device_id,
+                          "kks": kks_prefix + row[0], "type": row[1]})
     with output.open("x", encoding="utf-8") as stream:
         json.dump(nodes, stream, ensure_ascii=False, indent=2)
     print("EXPORTED", len(nodes), "nodes")
@@ -107,7 +121,10 @@ async def observe(args):
                         last_progress = time.monotonic()
                     await asyncio.sleep(1)
             finally:
-                await subscription.delete()
+                try:
+                    await subscription.delete()
+                except Exception as error:
+                    emit("cleanup_error", reason=str(error))
         summary = [{**item, "statuses": dict(statuses[item["kks"]]),
                     "distinct_server_timestamps": len(timestamps[item["kks"]]),
                     "distinct_value_status_pairs": len(signatures[item["kks"]]),
@@ -117,7 +134,7 @@ async def observe(args):
         print("OPC_DONE", "nodes", len(nodes), "read_errors", len(failures), flush=True)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--export-config", type=Path)
     parser.add_argument("--manifest", type=Path, required=True)
@@ -126,6 +143,11 @@ def main():
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--keepalive-count", type=int)
     parser.add_argument("--sampling-ms", type=float, default=0)
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.export_config:
         export_manifest(args.export_config, args.manifest)

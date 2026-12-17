@@ -741,7 +741,7 @@ func TestRuntimePinnedWriteAcceptsTerminalAckAfterCatalogConflict(t *testing.T) 
 			sources[index].CatalogState = domain.CatalogConflict
 		}
 	}
-	if err := runtime.routes.ApplyConfiguration(groups, sources); err != nil {
+	if _, err := runtime.routes.ApplyConfiguration(groups, sources); err != nil {
 		t.Fatal(err)
 	}
 	runtime.mu.Lock()

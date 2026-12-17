@@ -180,6 +180,13 @@ pub(super) fn execute_command_with_ack(
         attempts,
     );
     for attempt in 1..=attempts {
+        if manager.cancel.is_cancelled() {
+            drop(permit.take());
+            audit.result = "failed";
+            audit.failure("cancelled");
+            send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Failed);
+            return false;
+        }
         if attempt == 1
             && !expires_at.is_some_and(|deadline| Instant::now() >= deadline)
             && !manager.prepare_control_transaction(command.device_id)
@@ -276,7 +283,7 @@ pub(super) fn execute_command_with_ack(
         }
 
         send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Waiting);
-        match manager.receive_command_ack_result() {
+        match manager.receive_command_ack_until(expires_at) {
             Ok(()) => {
                 // Physical I/O has ended. Release admission before publishing
                 // terminal evidence so a fast manager can accept its next item.

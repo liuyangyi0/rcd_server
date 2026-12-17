@@ -26,7 +26,7 @@ if not defined PYTHON_EXE (
     if exist "%USERPROFILE%\anaconda3\python.exe" set "PYTHON_EXE=%USERPROFILE%\anaconda3\python.exe"
 )
 if not defined PYTHON_EXE (
-    for /f "delims=" %%I in ('where python.exe 2^>nul') do if not defined PYTHON_EXE set "PYTHON_EXE=%%I"
+    for /f "delims=" %%I in ('where python.exe 2^>nul') do call :pick_python "%%~I"
 )
 
 if not defined PYTHON_EXE (
@@ -86,3 +86,10 @@ echo.
 popd
 endlocal
 pause
+exit /b 0
+
+:pick_python
+if defined PYTHON_EXE exit /b 0
+echo "%~1" | findstr /i "\\WindowsApps\\" >nul
+if errorlevel 1 set "PYTHON_EXE=%~1"
+exit /b 0

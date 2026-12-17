@@ -49,26 +49,38 @@ def gateway_running():
     return result.returncode == 0
 
 
+def _iter_rcd_csv_files(folder):
+    return [path for path in sorted(folder.glob("rcd*.csv")) if path.is_file()]
+
+
 def config_digest(folder):
     digest = hashlib.sha256()
-    for path in sorted(list(folder.glob("*.csv")) + list(folder.glob("*.toml"))):
+    toml_files = [path for path in sorted(folder.glob("*.toml")) if path.is_file()]
+    for path in sorted(_iter_rcd_csv_files(folder) + toml_files):
         digest.update(path.name.encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
 
+def _header_value(header, *keys):
+    for key in keys:
+        if key in header:
+            return header[key]
+    raise KeyError(keys[0])
+
+
 def load_ports(folder):
     ports = collections.defaultdict(list)
-    for path in sorted(folder.glob("*.csv")):
+    for path in _iter_rcd_csv_files(folder):
         with path.open(encoding="utf-8-sig", newline="") as stream:
             rows = list(csv.reader(stream))
         header = {r[0].strip().lower(): r[1].strip() for r in rows[:7] if len(r) >= 2}
         port = header["com"]
         if not port.startswith("/dev/tty"):
             raise ValueError(f"Unexpected port {port}")
-        device = int(header["deviceid"])
-        length = int(header["datalen"])
-        baud = int(header["baudrate"])
+        device = int(_header_value(header, "device_id", "deviceid"))
+        length = int(_header_value(header, "data_len", "datalen"))
+        baud = int(_header_value(header, "baud_rate", "baudrate"))
         if not 0 <= device <= 255 or not 0 < length <= 255 or not 0 < baud <= 4000000:
             raise ValueError(f"Invalid configuration in {path.name}")
         ports[port].append((device, length, baud))
@@ -93,7 +105,7 @@ def proc_snapshot():
 def progress(path):
     counts = collections.Counter()
     marks = 0
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
@@ -143,12 +155,12 @@ def main():
         "ports": ports, "phases": phase_names, "seconds_per_phase": args.seconds,
         "base_options": {"PROBE_GAP_MS": "20"}, "phase_definitions": PHASES,
     }
-    with (args.output / (args.prefix + "-metadata.json")).open("x") as stream:
+    with (args.output / (args.prefix + "-metadata.json")).open("x", encoding="utf-8") as stream:
         json.dump(metadata, stream, indent=2)
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     events_path = args.output / (args.prefix + "-events.jsonl")
-    with events_path.open("x") as events:
+    with events_path.open("x", encoding="utf-8") as events:
         def event(kind, **fields):
             row = {"time": timestamp(), "event": kind, **fields}
             events.write(json.dumps(row) + "\n")
@@ -175,7 +187,10 @@ def main():
                     env.update(overrides)
                     stem = f"{args.prefix}-{name}-{Path(port).name}"
                     log = args.output / (stem + ".jsonl")
-                    with log.open("x") as output, (args.output / (stem + ".err")).open("x") as errors:
+                    with (
+                        log.open("x", encoding="utf-8", errors="replace") as output,
+                        (args.output / (stem + ".err")).open("x", encoding="utf-8", errors="replace") as errors,
+                    ):
                         process = subprocess.Popen(
                             ["timeout", "-k", "3s", f"{args.seconds + 12}s", str(args.probe),
                              port, str(entries[0][2]), str(args.seconds), "0", mode, rx, query],
@@ -201,12 +216,24 @@ def main():
             finally:
                 for process, _ in children:
                     if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGTERM)
+                        try:
+                            if hasattr(os, "killpg"):
+                                os.killpg(process.pid, signal.SIGTERM)
+                            else:
+                                process.terminate()
+                        except ProcessLookupError:
+                            pass
                 for process, log in children:
                     try:
                         process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
+                        try:
+                            if hasattr(os, "killpg"):
+                                os.killpg(process.pid, signal.SIGKILL)
+                            else:
+                                process.kill()
+                        except ProcessLookupError:
+                            pass
                         process.wait(timeout=5)
                     print("EXIT", log.name, process.returncode, flush=True)
                     summarize(log)

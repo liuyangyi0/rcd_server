@@ -10,6 +10,11 @@
 - 记录并审阅配置、命令和系统日志；
 - 在发布前替换默认上级 OPC 密码。
 
+为适配现场隔离内网运维，本程序默认遵循以下直连约定：
+
+- **HTTP 内网直连默认放行**：`--http-allowed-hosts` / `RCD_MANAGER_HTTP_ALLOWED_HOSTS` 默认为空，允许通过任意内网 IP 或主机名直连 HTTP 管理端而不阻断；仅当现场希望限制可接受的 `Host` 头时，才显式配置逗号分隔白名单（未命中返回 HTTP 403）；
+- **OPC UA 内网直连写入按设计支持**：上级 OPC UA 客户端通过内网直连写 `<port>_Send`、调用 `<port>_SendCommand`、修改组 `DefaultSourceId` 及 Session `SelectedSourceId` 属于正常设计功能。
+
 ## 已有保护
 
 - 上级 OPC Secure endpoint 使用 Basic256Sha256/SignAndEncrypt；
@@ -21,7 +26,7 @@
 - 登录与改密有次数和并发限制；健康探针与下级日志接收维持独立通道；
 - REST 修改使用 revision/`If-Match`，避免无意覆盖并发变更；
 - SQLite 使用外键和事务；配置、命令写入管理/命令审计；
-- Web 静态资源内嵌，运行时不从 CDN 加载代码。
+- Web 静态资源内嵌，运行时不从 CDN 加载代码；Web 界面精简为 4 页工业工作台（`/`、`/points`、`/operations`、`/settings`），移除了浏览器端本地操作者名称覆写（Web 写操作默认按 `web@<remote-ip>` 记录审计）、前端 JSON 导入表单及告警静默控件，减少非认证界面带来的安全错觉与误操作面。
 
 ## 明确不提供的保护
 
@@ -32,14 +37,14 @@
 - 除登录/改密外，不提供通用请求级速率限制；
 - None/None OPC endpoint 允许 Anonymous；
 - Basic256Sha256/SignAndEncrypt endpoint 也允许 Anonymous；
-- 匿名 OPC Session 拥有 Browse、Read、Write 和 Call 权限；
+- 匿名 OPC Session 拥有 Browse、Read、Write 和 Call 权限（支持内网直连控制写入 `_Send`、`_SendCommand` 与管理节点 `DefaultSourceId` / `SelectedSourceId`）；
 - 上级服务端当前使用宽松的客户端证书校验设置，没有在本程序中实现受信任客户端证书白名单；
 - 同源检查只约束正常浏览器语义；脚本访问管理接口同样需要有效登录 cookie，仍不能用同源检查代替身份认证；
 - DPAPI machine scope 保护静态数据库密文，但同机高权限主体以及正在运行的服务仍能解密；
 - 默认兼容凭据 `user1`/`pwd` 是公开弱默认值；
 - 程序没有高可用、审计远传、防篡改日志或独立安全监控。
 
-因此，“关闭跨域”和“使用安全 OPC endpoint”都不等于完成身份认证。若网络环境不能满足隔离假设，应先在外部增加反向代理身份认证/HTTPS、网络准入、VPN 或其他正式控制，再部署本程序；不要把 8080/4840 直接映射到互联网。
+因此，“关闭跨域”和“使用安全 OPC endpoint”都不等于完成身份认证。若网络环境不能满足隔离假设，应先在外部增加网络准入、VPN 或经正确配置的反向代理身份认证/HTTPS 等正式控制，再部署本程序；不要把 8080/4840 直接映射到互联网。
 
 ## 端口建议
 
@@ -49,7 +54,17 @@
 | 运维终端 → 管理程序 | TCP 8080 | 仅允许运维网段；不允许互联网/访客网 |
 | 管理程序 → 下级 OPC | 下级 endpoint 端口 | 仅允许已配置的下级 IP/端口 |
 
-若必须经过反向代理访问 Web，代理应完成 HTTPS 和身份认证，并保留/规范化 Host、Origin 与 `Sec-Fetch-Site` 语义；写请求最终必须满足后端同源检查。上线前需要实际验证代理行为。
+## HTTPS 反向代理注意事项
+
+由于后端 HTTP 服务仅监听明文 HTTP（`r.TLS == nil`）且不信任 `X-Forwarded-Proto`，同源检查始终要求写请求的 `Origin`（若无 `Origin` 则检查 `Referer`）为 `http://<r.Host>`。**若 HTTPS 反向代理把浏览器的原始 `Origin: https://...`（或 `Referer: https://...`）原样透传给明文 HTTP 后端，所有浏览器写请求都会因 scheme 不匹配被后端以 `403 cross_origin_write` 拒绝。**
+
+若现场确需通过 HTTPS 反向代理访问 Web，代理必须同时满足：
+
+1. 在代理层完成 HTTPS 终止、身份认证以及对客户端原始 `Origin` / `Referer` / `Sec-Fetch-Site` 的同源与 CSRF 校验；
+2. 转发已通过校验的写请求到明文 HTTP 后端时，将 `Origin`（以及 `Origin` 缺失时的 `Referer`）的 scheme 规范化改写为 `http` 且 host 与转发给后端的 `Host` 头保持完全一致（例如 `Origin: http://<upstream-host>`）；不要在跳过代理校验的情况下直接剥离 `Origin`/`Referer`；
+3. 若后端启用了 `--http-allowed-hosts` / `RCD_MANAGER_HTTP_ALLOWED_HOSTS`，转发给后端的 `Host` 必须包含在白名单中；
+4. 对 `/api/v1/events` SSE 接口关闭响应缓冲并允许长连接；
+5. 上线前必须实际验证代理链路下的读、写（POST/PUT/DELETE）和 SSE 行为。
 
 ## 密钥和凭据运维
 

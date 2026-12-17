@@ -310,10 +310,15 @@ func (c *catalogIndex) sourceHasNode(sourceID, identifier string) bool {
 }
 
 func (c *catalogIndex) filteredPoints(groupID, sourceID, status, query string) []indexedPoint {
+	return c.filteredPointsWithKind(groupID, sourceID, status, "", query)
+}
+
+func (c *catalogIndex) filteredPointsWithKind(groupID, sourceID, status, kind, query string) []indexedPoint {
 	if c == nil {
 		return nil
 	}
-	query = strings.ToLower(strings.TrimSpace(query))
+	writableOnly := strings.EqualFold(strings.TrimSpace(kind), "writable")
+	query = strings.ToLower(query)
 	result := make([]indexedPoint, 0)
 	for _, point := range c.points {
 		if groupID != "" && point.GroupID != groupID {
@@ -322,7 +327,10 @@ func (c *catalogIndex) filteredPoints(groupID, sourceID, status, query string) [
 		if sourceID != "" && !containsString(point.SourceIDs, sourceID) {
 			continue
 		}
-		if query != "" && !strings.Contains(strings.ToLower(point.Node.Key.Identifier+" "+point.Node.BrowseName+" "+domain.PublishedIdentifier(point.Node.Key)), query) {
+		if query != "" && !strings.Contains(strings.ToLower(point.Node.Key.Identifier), query) && !strings.Contains(strings.ToLower(point.Node.BrowseName), query) && !strings.Contains(strings.ToLower(domain.PublishedIdentifier(point.Node.Key)), query) {
+			continue
+		}
+		if writableOnly && !point.Node.Writable && point.Node.Class != domain.NodeClassMethod {
 			continue
 		}
 		// Status filtering is joined against live samples by Runtime.ListPoints.

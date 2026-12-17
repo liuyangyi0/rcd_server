@@ -128,13 +128,13 @@ it('keeps a visible stale-data notice outside the closed mobile menu until SSE r
   expect(screen.getByRole('heading', { name: '测试页面' })).toBeInTheDocument();
 });
 
-it('groups all 13 routes once and keeps the diagnostic tools adjacent', () => {
+it('groups all 14 routes once and keeps the diagnostic tools adjacent', () => {
   mobile = false;
   render(app());
   const nav = within(screen.getByRole('navigation', { name: '主导航' }));
   const routes = nav.getAllByRole('link').map((link) => link.getAttribute('href'));
-  expect(routes).toHaveLength(13);
-  expect(new Set(routes).size).toBe(13);
+  expect(routes).toHaveLength(14);
+  expect(new Set(routes).size).toBe(14);
   const diagnostics = within(nav.getByRole('group', { name: '通信诊断' }));
   expect(diagnostics.getAllByRole('link').map((link) => link.getAttribute('href')))
     .toEqual(['/communication', '/commands', '/lower-logs']);

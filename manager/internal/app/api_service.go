@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,7 +150,7 @@ func (r *Runtime) CreateGroup(ctx context.Context, mutation api.GroupMutation) (
 		return api.GroupView{}, err
 	}
 	var created domain.Group
-	if err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
+	if _, err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
 		var persistErr error
 		created, persistErr = r.repo.CreateGroup(ctx, domain.Group{ID: mutation.ID, Name: strings.TrimSpace(mutation.Name)})
 		if persistErr == nil {
@@ -187,7 +189,7 @@ func (r *Runtime) UpdateGroup(ctx context.Context, id string, revision uint64, m
 		return api.GroupView{}, err
 	}
 	var updated domain.Group
-	if err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
+	if _, err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
 		var persistErr error
 		updated, persistErr = r.repo.UpdateGroup(ctx, current, revision)
 		if persistErr == nil {
@@ -261,7 +263,7 @@ func (r *Runtime) DeleteGroup(ctx context.Context, id string, revision uint64) e
 	}
 	r.stationSync.writerMu.Lock()
 	defer r.stationSync.writerMu.Unlock()
-	if err := r.routes.CommitConfiguration(candidate, candidateSources, func() error {
+	if _, err := r.routes.CommitConfiguration(candidate, candidateSources, func() error {
 		return r.repo.DeleteGroupCascade(ctx, id, revision)
 	}); err != nil {
 		return err
@@ -344,7 +346,7 @@ func (r *Runtime) setDefaultLocked(ctx context.Context, groupID, sourceID string
 	group.DefaultSourceID = sourceID
 	candidate := replaceGroup(oldGroups, group)
 	var persisted domain.Group
-	if err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
+	if _, err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
 		var persistErr error
 		persisted, persistErr = r.repo.UpdateGroup(ctx, group, revision)
 		if persistErr == nil {
@@ -401,6 +403,13 @@ func (r *Runtime) sourceView(source domain.Source) api.SourceView {
 		view.SubscriptionState = string(status.Subscription)
 		view.LastDataAt = status.LastDataAt
 		view.LastProbeAt = status.LastProbeAt
+		if !status.ConnectedAt.IsZero() {
+			view.ConnectedAt = &status.ConnectedAt
+		}
+		if !status.DisconnectedAt.IsZero() {
+			view.DisconnectedAt = &status.DisconnectedAt
+		}
+		view.LastProbeLatencyMs = status.LastProbeLatencyMs
 		view.LastError = status.LastError
 		view.ReconnectCount = status.ReconnectCount
 		view.MonitoredCount = status.PointCount
@@ -408,7 +417,8 @@ func (r *Runtime) sourceView(source domain.Source) api.SourceView {
 	if len(conflicts) > 0 && view.LastError == "" {
 		view.LastError = catalogConflictSummary(conflicts)
 	}
-	stats := r.SourcePointStatistics(source.ID)
+	stats, codes := r.sourcePointDetails(source.ID)
+	view.StatusCodeCounts = codes
 	view.GoodPoints, view.BadPoints, view.TotalPoints = stats.Good, stats.Bad, stats.Total
 	return view
 }
@@ -482,7 +492,7 @@ func (r *Runtime) CreateSource(ctx context.Context, mutation api.SourceMutation)
 		password = *mutation.Password
 	}
 	var created domain.Source
-	if err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
+	if _, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
 		var persistErr error
 		created, persistErr = r.repo.CreateSource(ctx, source, password)
 		if persistErr == nil {
@@ -556,6 +566,9 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 	updatedInput.CreatedAt = current.CreatedAt
 	updatedInput.UpdatedAt = current.UpdatedAt
 	updatedInput.HasPassword = current.HasPassword
+	if current.HasPassword && mutation.Password == nil && (current.Username != updatedInput.Username || endpointTargetChanged(current.Endpoint, updatedInput.Endpoint) || securityDowngraded(current.SecurityPolicy, current.SecurityMode, updatedInput.SecurityPolicy, updatedInput.SecurityMode)) {
+		return api.SourceView{}, &domain.FieldError{Field: "password", Message: "更换连接目标、账号或降低安全等级时请重新输入密码或明确清空"}
+	}
 	updatedInput.CatalogState = current.CatalogState
 	updatedInput.AvailableGroupIDs = append([]string(nil), current.AvailableGroupIDs...)
 	bindingsChanged := !domain.SameGroupBindings(current.GroupBindings, updatedInput.GroupBindings)
@@ -635,7 +648,7 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 		return api.SourceView{}, err
 	}
 	var updated domain.Source
-	if err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
+	if _, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
 		var persistErr error
 		if resetCatalog {
 			updated, persistErr = r.repo.UpdateSourceAndResetCatalog(ctx, updatedInput, mutation.Password, revision)
@@ -743,7 +756,7 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 	}
 	r.stationSync.writerMu.Lock()
 	defer r.stationSync.writerMu.Unlock()
-	if err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
+	if _, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
 		return r.repo.DeleteSource(ctx, id, revision)
 	}); err != nil {
 		return err
@@ -805,9 +818,16 @@ func (r *Runtime) ListSessions(_ context.Context) ([]api.SessionView, error) {
 }
 
 func (r *Runtime) recordSelection(groupID string) {
+	r.recordSelections(groupID, 1)
+}
+
+func (r *Runtime) recordSelections(groupID string, count uint64) {
+	if count == 0 {
+		return
+	}
 	now := time.Now().UTC()
 	r.mu.Lock()
-	r.selectionCount++
+	r.selectionCount += count
 	r.lastSelectionAt = now
 	r.groupLastSelectedAt[groupID] = now
 	r.mu.Unlock()
@@ -838,7 +858,7 @@ func (r *Runtime) ListPoints(_ context.Context, request api.PageRequest) (api.Po
 	if index != nil {
 		// catalogIndex instances are immutable after publication, so filtering a
 		// large directory does not hold the hot sample/status mutex.
-		points = append(points, index.filteredPoints(request.GroupID, request.SourceID, request.Status, request.Query)...)
+		points = append(points, index.filteredPointsWithKind(request.GroupID, request.SourceID, request.Status, request.Kind, request.Query)...)
 	}
 	if request.PortID != "" || request.DeviceID != "" {
 		filtered := make([]indexedPoint, 0, len(points))
@@ -1080,7 +1100,7 @@ func (r *Runtime) rebuildIndexLocked() {
 			sources[i].CatalogState = state
 		}
 	}
-	_ = r.routes.ApplyConfiguration(groups, sources)
+	_, _ = r.routes.ApplyConfiguration(groups, sources)
 }
 
 func validateSourceMutation(mutation api.SourceMutation) error {
@@ -1101,9 +1121,11 @@ func validateSourceMutation(mutation api.SourceMutation) error {
 	if strings.TrimSpace(mutation.Name) == "" {
 		return &domain.FieldError{Field: "name", Message: "must not be empty"}
 	}
-	endpoint, err := url.Parse(mutation.Endpoint)
-	if err != nil || endpoint.Scheme != "opc.tcp" || endpoint.Host == "" {
-		return &domain.FieldError{Field: "endpoint", Message: "must be an opc.tcp URL"}
+	if err := validateOPCEndpointURL(mutation.Endpoint); err != nil {
+		return err
+	}
+	if len(mutation.Username) > maxOPCUsernameLength || (mutation.Password != nil && len(*mutation.Password) > maxOPCPasswordLength) {
+		return &domain.FieldError{Field: "credentials", Message: "OPC credentials too long"}
 	}
 	policy, mode := normalizedSecurity(mutation.SecurityPolicy, mutation.SecurityMode)
 	if !((policy == "None" && mode == "None") || (policy == "Basic256Sha256" && mode == "SignAndEncrypt")) {
@@ -1273,4 +1295,238 @@ func slogSourceError(message, sourceID string, err error) {
 		// Kept in a helper so CRUD paths stay readable and credentials are never logged.
 		slog.Error(message, "source_id", sourceID, "error", err)
 	}
+}
+
+func (r *Runtime) LastLowerDataAt() time.Time {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastLowerDataAt
+}
+
+func (r *Runtime) SwitchGroup(ctx context.Context, groupID string, expectedRevision uint64, req api.GroupSwitchRequest) (api.GroupSwitchResult, error) {
+	sourceID := strings.TrimSpace(req.SourceID)
+	sessionIDs := make([]string, 0, len(req.SessionIDs))
+	seenSessions := make(map[string]struct{}, len(req.SessionIDs))
+	for _, raw := range req.SessionIDs {
+		sid := strings.TrimSpace(raw)
+		if sid == "" {
+			continue
+		}
+		if _, dup := seenSessions[sid]; dup {
+			continue
+		}
+		seenSessions[sid] = struct{}{}
+		sessionIDs = append(sessionIDs, sid)
+	}
+	if !req.UpdateDefault && !req.ApplyAllSessions && len(sessionIDs) == 0 {
+		return api.GroupSwitchResult{}, &domain.FieldError{Field: "target", Message: "at least one switch target must be specified"}
+	}
+	if sourceID == "" && (req.ApplyAllSessions || len(sessionIDs) > 0) {
+		return api.GroupSwitchResult{}, &domain.FieldError{Field: "source_id", Message: "source_id is required when switching sessions"}
+	}
+
+	selectSessions := req.ApplyAllSessions || len(sessionIDs) > 0
+	var sessionMeta map[string]api.SessionView
+	if selectSessions {
+		r.mu.RLock()
+		metadataProvider := r.sessionViews
+		r.mu.RUnlock()
+		if metadataProvider != nil {
+			sessionMeta = metadataProvider()
+		}
+	}
+
+	r.configMu.Lock()
+	if r.closing.Load() {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, domain.ErrShuttingDown
+	}
+	oldGroups, oldSources := r.routes.Groups(), r.routes.Sources()
+	group, ok := groupByID(oldGroups, groupID)
+	if !ok {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, domain.ErrNotFound
+	}
+	if expectedRevision != 0 && group.Revision != expectedRevision {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, &domain.RevisionConflictError{Expected: expectedRevision, Actual: group.Revision}
+	}
+	if r.routes.PendingCount(groupID) > 0 {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, domain.ErrGroupPending
+	}
+	if sourceID != "" {
+		source, exists := sourceByID(oldSources, sourceID)
+		if !exists {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, domain.ErrNotFound
+		}
+		if !source.HasGroup(groupID) {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, domain.ErrSourceNotInGroup
+		}
+		if !source.Enabled || !source.CatalogState.Selectable() || !source.GroupAvailable(groupID) {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, domain.ErrSourceNotSelectable
+		}
+	}
+
+	updatedGroup := group
+	previousDefault := group.DefaultSourceID
+	var configRouteChanges []domain.SessionRouteChange
+	var switchedRecords []domain.SessionSwitchRecord
+	switch {
+	case req.UpdateDefault && selectSessions:
+		nextGroup := group
+		nextGroup.DefaultSourceID = sourceID
+		candidate := replaceGroup(oldGroups, nextGroup)
+		var persisted domain.Group
+		var commitErr error
+		configRouteChanges, switchedRecords, commitErr = r.routes.CommitConfigurationAndSelectSessions(
+			candidate, oldSources,
+			domain.SessionSelection{
+				GroupID:    groupID,
+				SourceID:   sourceID,
+				ApplyAll:   req.ApplyAllSessions,
+				SessionIDs: sessionIDs,
+			},
+			func() error {
+				var persistErr error
+				persisted, persistErr = r.repo.UpdateGroup(ctx, nextGroup, group.Revision)
+				if persistErr == nil {
+					replaceGroupInPlace(candidate, persisted)
+				}
+				return persistErr
+			},
+		)
+		if commitErr != nil {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, commitErr
+		}
+		updatedGroup = persisted
+	case req.UpdateDefault:
+		nextGroup := group
+		nextGroup.DefaultSourceID = sourceID
+		candidate := replaceGroup(oldGroups, nextGroup)
+		var persisted domain.Group
+		var commitErr error
+		configRouteChanges, commitErr = r.routes.CommitConfiguration(candidate, oldSources, func() error {
+			var persistErr error
+			persisted, persistErr = r.repo.UpdateGroup(ctx, nextGroup, group.Revision)
+			if persistErr == nil {
+				replaceGroupInPlace(candidate, persisted)
+			}
+			return persistErr
+		})
+		if commitErr != nil {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, commitErr
+		}
+		updatedGroup = persisted
+	case selectSessions:
+		var selectErr error
+		switchedRecords, selectErr = r.routes.SelectSessions(groupID, sourceID, req.ApplyAllSessions, sessionIDs)
+		if selectErr != nil {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, selectErr
+		}
+	}
+	r.configMu.Unlock()
+
+	r.emitSessionRouteChanges(configRouteChanges)
+	selectionEvents := uint64(len(switchedRecords))
+	if req.UpdateDefault {
+		selectionEvents++
+	}
+	r.recordSelections(groupID, selectionEvents)
+	if req.UpdateDefault {
+		r.calculationRouteChanged()
+	}
+	actor := requestActor(ctx)
+	if req.UpdateDefault {
+		r.audit(ctx, "group.default_source", groupID, updatedGroup.Revision, map[string]any{
+			"previous_source_id": previousDefault,
+			"source_id":          sourceID,
+			"actor":              actor,
+			"batch_switch":       true,
+		})
+		r.broker.Publish(api.Event{Type: "group.changed", GroupID: groupID, Revision: updatedGroup.Revision, Data: updatedGroup})
+	}
+	switchedIDs := make([]string, 0, len(switchedRecords))
+	for _, rec := range switchedRecords {
+		switchedIDs = append(switchedIDs, rec.SessionID)
+		r.queueSessionRefresh(rec.SessionID, groupID)
+		details := map[string]any{
+			"previous_source_id": rec.PreviousSourceID,
+			"source_id":          sourceID,
+			"actor":              actor,
+			"batch_switch":       true,
+		}
+		if meta, exists := sessionMeta[rec.SessionID]; exists && meta.ClientName != "" {
+			details["session_client_name"] = meta.ClientName
+		}
+		r.audit(ctx, "session.selection", rec.SessionID+"/"+groupID, rec.Route.Revision, details)
+		r.broker.Publish(api.Event{
+			Type:      "selection.changed",
+			SessionID: rec.SessionID,
+			GroupID:   groupID,
+			Revision:  rec.Route.Revision,
+			Data:      map[string]any{"session_id": rec.SessionID, "route": rec.Route},
+		})
+	}
+	return api.GroupSwitchResult{
+		Group:            r.groupView(updatedGroup),
+		UpdatedDefault:   req.UpdateDefault,
+		SwitchedSessions: len(switchedIDs),
+		SessionIDs:       switchedIDs,
+	}, nil
+}
+
+func validateOPCEndpointURL(raw string) error {
+	if len(raw) > maxOPCEndpointLength {
+		return &domain.FieldError{Field: "endpoint", Message: fmt.Sprintf("must not exceed %d bytes", maxOPCEndpointLength)}
+	}
+	trimmed := strings.TrimSpace(raw)
+	endpoint, err := url.Parse(trimmed)
+	if err != nil || endpoint.Scheme != "opc.tcp" || endpoint.Host == "" || endpoint.User != nil {
+		return &domain.FieldError{Field: "endpoint", Message: "must be an opc.tcp URL"}
+	}
+	host := endpoint.Hostname()
+	if host == "" {
+		return &domain.FieldError{Field: "endpoint", Message: "must include an endpoint host"}
+	}
+	if portText := endpoint.Port(); portText != "" {
+		port, portErr := strconv.Atoi(portText)
+		if portErr != nil || port < 1 || port > 65535 {
+			return &domain.FieldError{Field: "endpoint", Message: "endpoint port must be between 1 and 65535"}
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		return &domain.FieldError{Field: "endpoint", Message: "endpoint host cannot be an unspecified address (0.0.0.0 or ::)"}
+	}
+	return nil
+}
+
+func endpointTargetChanged(oldEndpoint, newEndpoint string) bool {
+	oldURL, oldErr := url.Parse(strings.TrimSpace(oldEndpoint))
+	newURL, newErr := url.Parse(strings.TrimSpace(newEndpoint))
+	if oldErr != nil || newErr != nil {
+		return strings.TrimSpace(oldEndpoint) != strings.TrimSpace(newEndpoint)
+	}
+	return !strings.EqualFold(oldURL.Hostname(), newURL.Hostname()) || oldURL.Port() != newURL.Port()
+}
+
+func securityDowngraded(oldPolicy, oldMode, newPolicy, newMode string) bool {
+	return securityStrength(newPolicy, newMode) < securityStrength(oldPolicy, oldMode)
+}
+
+func securityStrength(policy, mode string) int {
+	p, m := normalizedSecurity(policy, mode)
+	if p == "None" || m == "None" {
+		return 0
+	}
+	if strings.EqualFold(m, "Sign") {
+		return 1
+	}
+	return 2
 }

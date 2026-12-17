@@ -10,6 +10,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const unactivatedEvictGrace = 5 * time.Second
+
 // SessionManager manages the sessions for a server.
 type SessionManager struct {
 	sync.RWMutex
@@ -49,13 +51,57 @@ func (m *SessionManager) Get(authenticationToken ua.NodeID) (*Session, bool) {
 
 // Add a session to the server.
 func (m *SessionManager) Add(s *Session) error {
+	var evicted *Session
+	var evictedSnapshot SessionSnapshot
 	m.Lock()
 	if m.maxSessionCount > 0 && len(m.sessionsByToken) >= m.maxSessionCount {
-		m.Unlock()
-		return ua.BadTooManySessions
+		var oldestKey ua.NodeID
+		var oldestTime time.Time
+		now := time.Now()
+		for k, existing := range m.sessionsByToken {
+			if existing.Activated() {
+				continue
+			}
+			existing.RLock()
+			created := existing.timeCreated
+			existing.RUnlock()
+			if !existing.IsExpired() && now.Sub(created) < unactivatedEvictGrace {
+				continue
+			}
+			if evicted == nil || created.Before(oldestTime) {
+				evicted = existing
+				oldestKey = k
+				oldestTime = created
+			}
+		}
+		if evicted == nil {
+			m.Unlock()
+			return ua.BadTooManySessions
+		}
+
+		// Authentication can finish after lookup, without holding m.Lock.
+		// Do not evict a session that won the race to activate.
+		evicted.Lock()
+		if evicted.activated {
+			evicted.Unlock()
+			m.Unlock()
+			return ua.BadTooManySessions
+		}
+		delete(m.sessionsByToken, oldestKey)
+		evictedSnapshot = snapshotSessionLocked(evicted)
+		evicted.deleteLocked()
+		evicted.enqueueLifecycleEventLocked(SessionEvent{
+			Kind: SessionClosed, Reason: SessionCloseReasonTimeout,
+			Session: evictedSnapshot, OccurredAt: time.Now(),
+		})
+		evicted.Unlock()
+		if m.server != nil && m.server.serverDiagnostics {
+			m.removeDiagnosticsNode(evicted)
+		}
 	}
-	m.sessionsByToken[s.authenticationToken] = s
-	if m.server.serverDiagnostics {
+	m.sessionsByToken[s.AuthenticationToken()] = s
+
+	if m.server != nil && m.server.serverDiagnostics {
 		m.addDiagnosticsNode(s)
 		m.server.Lock()
 		atomic.AddUint32(&m.server.serverDiagnosticsSummary.CumulatedSessionCount, 1)
@@ -70,6 +116,10 @@ func (m *SessionManager) Add(s *Session) error {
 	})
 	s.Unlock()
 	m.Unlock()
+	if evicted != nil {
+		m.deleteSessionSubscriptions(evicted)
+		evicted.drainLifecycleEvents(m.server)
+	}
 	s.drainLifecycleEvents(m.server)
 	return nil
 }
@@ -105,7 +155,22 @@ func (m *SessionManager) DeleteWithReason(s *Session, reason SessionCloseReason)
 	})
 	s.Unlock()
 	m.Unlock()
+	m.deleteSessionSubscriptions(s)
 	s.drainLifecycleEvents(m.server)
+}
+
+func (m *SessionManager) deleteSessionSubscriptions(s *Session) {
+	if m.server == nil {
+		return
+	}
+	sm := m.server.SubscriptionManager()
+	if sm == nil {
+		return
+	}
+	for _, sub := range sm.GetBySession(s) {
+		sm.Delete(sub)
+		sub.Delete()
+	}
 }
 
 // Len returns the number of sessions.
@@ -141,6 +206,7 @@ func (m *SessionManager) checkForExpiredSessions() {
 	}
 	m.Unlock()
 	for _, s := range closed {
+		m.deleteSessionSubscriptions(s)
 		s.drainLifecycleEvents(m.server)
 	}
 }

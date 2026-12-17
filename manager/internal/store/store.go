@@ -522,7 +522,7 @@ func sqliteDSN(path string) string {
 	if strings.Contains(path, "?") {
 		separator = "&"
 	}
-	return path + separator + "_foreign_keys=on&_busy_timeout=5000&_journal_mode=wal&_synchronous=normal"
+	return path + separator + "_foreign_keys=on&_busy_timeout=5000&_journal_mode=wal&_synchronous=normal&_txlock=immediate"
 }
 
 func nullableBytes(value []byte) any {
@@ -536,7 +536,9 @@ func isConstraint(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "constraint")
 }
 
-func encodeTime(value time.Time) string { return value.UTC().Format(time.RFC3339Nano) }
+const storedTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+func encodeTime(value time.Time) string { return value.UTC().Format(storedTimeLayout) }
 
 func decodeTime(value string) (time.Time, error) {
 	parsed, err := time.Parse(time.RFC3339Nano, value)

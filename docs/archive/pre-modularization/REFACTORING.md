@@ -1,5 +1,7 @@
 # RCD Server 代码重构修改文档
 
+> **文档状态说明**：本文档 §二–§四 记录了 Rust 采集网关的早期架构重构方案（已全部实施完成）。当前代码库已在此基础上进一步演进，最新模块布局、协议位解析语义及 `manager/` / `vendor/async-opcua-server/` 等组件现状请以文末 **§六** 及 [AGENTS.md](AGENTS.md) 为准。
+
 ## 一、项目概述
 
 RCD Server 是一个 **串口采集 → OPC UA 网关** 服务程序，核心功能：
@@ -7,7 +9,7 @@ RCD Server 是一个 **串口采集 → OPC UA 网关** 服务程序，核心功
 2. 为每个串口启动独立通信线程，使用自定义协议（Mark/Space 奇偶校验地址帧）轮询设备。
 3. 将采集数据发布为 OPC UA 变量节点，支持客户端写命令下发。
 
-当前源码共 7 个模块，约 **1500 行** Rust 代码。
+重构前源码共 7 个模块，约 **1500 行** Rust 代码；当前仓库已演进为包含计算引擎、本地补丁依赖与独立 Go 聚合管理端的多组件项目（见 §六）。
 
 ---
 
@@ -336,4 +338,24 @@ pub fn spawn_serial_worker(
 
 ---
 
-> **下一步**：请确认以上修改方案是否符合预期，以及 §3.9 中需要确认的功能问题（TCP 服务器是否保留、预留字段是否需要）。确认后即可按优先级分批实施。
+## 六、当前代码库现状与后续演进
+
+§四 中的全部重构项均已落地，后续演进中部分实现细节与仓库结构相对早期方案有以下更新：
+
+### 6.1 Rust 网关模块与依赖现状
+
+- **库与可执行入口**：在 `src/main.rs` 之外新增 `src/lib.rs` 供测试及姊妹工具 `tools/nesting-check/` 复用，并新增串口诊断二进制 `src/bin/serial_card_test.rs`。
+- **新增核心模块**：除原规划的 `model/`、`serial/`、`server/`、`protocol.rs`、`broadcast.rs`、`config.rs`、`csv_parser.rs`、`file_scanner.rs` 外，现包含 `calc_engine/`（计算公式解析与求值，默认加载配置目录下的 `calc.toml`）、`logging.rs`（采用 `flexi_logger` 文件轮转与分级配置，而非 §3.7 草案中的 `env_logger`）以及 `runtime_cache.rs`（最新状态快照缓存）。
+- **并发与通道实际实现**：`Broadcaster` 基于 `tokio::sync::broadcast` 实现同步非阻塞广播与异步订阅；`spawn_serial_worker` 使用 `tokio::task::spawn_blocking` + `std::sync::mpsc` + `CancellationToken`；`src/server/tcp.rs` 保留为未启用的可选模块（`main.rs` 仅启动 OPC UA 服务）；`config/config.toml`（支持 `RCD_CONFIG` 环境变量覆盖）中的 `primary_ip` / `secondary_ip` 已用于按 `run_on` 推导 OPC UA 广告地址。
+- **本地路径依赖**：除 `serialport-rs/`（Mark/Space 奇偶校验支持）外，新增 `vendor/async-opcua-server/`（在 `Cargo.toml` 中通过 `[patch.crates-io]` 覆盖，补齐 OPC UA 默认 `StatusValue` 变更通知语义）。
+
+### 6.2 `src/protocol.rs` 位解析语义
+
+- **单比特（`BitIndex::Single(bit)`）与单字节位范围（`BitIndex::Range` 且 `start_byte == end_byte`）**：统一使用 **LSB-0** 位编号（`bit 0` 为最低有效位，偏移 `start_bit % 8`）。
+- **跨字节小端（`byte_order == 0`）**：按小端拼接字节，采用 **LSB-0** 位偏移（`start_bit % 8`）。
+- **跨字节大端（`byte_order == 1 && start_byte < end_byte`）**：按大端拼接字节，采用 **MSB-0** 位流偏移（`total_span_bits - (start_bit % 8) - num_bits`）。
+- 所有位范围宽度限制在 `<= 32` 位，非法/越界索引安全跳过，不触发运行时 panic。
+
+### 6.3 独立聚合管理服务（`manager/`）
+
+仓库现已包含与 Rust 采集网关并列的独立 Go 1.26 模块 `manager/`，负责聚合多台下级 `rcd_server` 并提供按 OPC Session 隔离的选源路由、SQLite WAL 持久化、REST/SSE 接口、内嵌 React/TypeScript/Vite Web 控制台（`manager/web/`），以及本地维护的 Go OPC UA 服务端 fork（`manager/third_party/awcullen-opcua/`）。详见 [manager/README.md](manager/README.md)。

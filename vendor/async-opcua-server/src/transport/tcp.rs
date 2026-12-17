@@ -263,6 +263,17 @@ impl TcpTransport {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        stream: TcpStream,
+        send_buffer: SendBuffer,
+        decoding_options: DecodingOptions,
+    ) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        let read = FramedRead::new(read, TcpCodec::new(decoding_options));
+        Self::new(read, write, send_buffer)
+    }
+
     /// Set the transport state to closing, once the final message is sent
     /// the connection will be closed.
     pub(crate) fn set_closing(&mut self) {
@@ -316,14 +327,26 @@ impl TcpTransport {
         // write them to the send buffer before proceeding.
         if self.send_buffer.should_encode_chunks() {
             if let Err(e) = self.send_buffer.encode_next_chunk(channel) {
+                if self.is_closing() {
+                    error!("Failed to encode outgoing chunk while closing: {e}");
+                    return TransportPollResult::Closed;
+                }
                 return TransportPollResult::Error(e);
             }
         }
 
         // If there is something in the send buffer, write to the stream.
         // If not, wait for outgoing messages.
-        // Either way, listen to incoming messages while we do this.
+        // While closing, do not read/decode/dispatch any new incoming client requests —
+        // only flush the remaining send buffer and exit once drained or on write error.
         if self.send_buffer.can_read() {
+            if self.is_closing() {
+                if let Err(e) = self.send_buffer.read_into_async(&mut self.write).await {
+                    error!("write bytes task failed: {}", e);
+                    return TransportPollResult::Closed;
+                }
+                return TransportPollResult::OutgoingMessageSent;
+            }
             tokio::select! {
                 r = self.send_buffer.read_into_async(&mut self.write) => {
                     if let Err(e) = r {
@@ -426,5 +449,75 @@ impl TcpTransport {
                 format!("Received unexpected message: {unexpected:?}"),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use opcua_core::{
+        comms::{
+            buffer::SendBuffer,
+            secure_channel::{Role, SecureChannel},
+            tcp_types::ErrorMessage,
+        },
+        sync::RwLock,
+    };
+    use opcua_crypto::CertificateStore;
+    use opcua_types::{DecodingOptions, StatusCode};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    use super::{TcpTransport, TransportPollResult};
+
+    #[tokio::test]
+    async fn closing_transport_flushes_error_without_reading_incoming_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_fut = TcpStream::connect(addr);
+        let server_fut = listener.accept();
+        let (client_res, server_res) = tokio::join!(client_fut, server_fut);
+        let mut client = client_res.unwrap();
+        let (server_stream, _) = server_res.unwrap();
+
+        // Send garbage/extra client data before server starts closing;
+        // a closing transport must NOT read, decode, or report errors for it.
+        client
+            .write_all(b"GARBAGE_CLIENT_BYTES_1234567890")
+            .await
+            .unwrap();
+
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_tcp_closing_test_{}",
+            std::process::id()
+        ));
+        let mut channel = SecureChannel::new(
+            Arc::new(RwLock::new(CertificateStore::new(&pki_dir))),
+            Role::Server,
+            Default::default(),
+        );
+        let mut transport = TcpTransport::for_test(
+            server_stream,
+            SendBuffer::new(8192, 65536, 16, true),
+            DecodingOptions::default(),
+        );
+        transport.enqueue_error(ErrorMessage::new(StatusCode::BadTimeout, "timeout"));
+        transport.set_closing();
+
+        let first = transport.poll(&mut channel).await;
+        assert!(matches!(first, TransportPollResult::OutgoingMessageSent));
+        let second = transport.poll(&mut channel).await;
+        assert!(matches!(second, TransportPollResult::Closed));
+
+        // Read the flushed ErrorMessage before dropping transport (on Windows, closing a socket
+        // that intentionally left unread incoming bytes in its receive buffer sends TCP RST).
+        let mut header = [0u8; 4];
+        client.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header, b"ERRF");
+        drop(transport);
     }
 }

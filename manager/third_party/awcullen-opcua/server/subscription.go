@@ -132,6 +132,12 @@ func (s *Subscription) Items() []MonitoredItem {
 	return ret
 }
 
+func (s *Subscription) ItemCount() int {
+	s.RLock()
+	defer s.RUnlock()
+	return len(s.items)
+}
+
 func (s *Subscription) belongsToSession(session *Session) bool {
 	s.RLock()
 	defer s.RUnlock()
@@ -343,35 +349,41 @@ func (s *Subscription) acknowledge(seqNum uint32) bool {
 	return false
 }
 
-// republish serializes retransmission queue access with Publish,
-// acknowledgements, and Delete. The write callback intentionally runs while
-// the Subscription is locked: the existing publishing paths already use this
-// ordering, and retaining the entry until a successful write preserves OPC UA
-// retransmission semantics. Republish is not an acknowledgement, so a
-// successfully resent message remains queued until a later PublishRequest ACK
-// or normal queue eviction.
+// republish serializes retransmission queue lookup with Publish,
+// acknowledgements, and Delete, then releases the Subscription lock before
+// invoking write so slow/blocked socket I/O cannot stall Server.Close() or
+// subscription deletion. Retaining the entry until a later PublishRequest ACK
+// or normal queue eviction preserves OPC UA retransmission semantics.
 func (s *Subscription) republish(seqNum uint32, write func(ua.NotificationMessage) error) (bool, error) {
 	s.Lock()
-	defer s.Unlock()
 	atomic.AddUint32(&s.republishRequestCount, 1)
 	atomic.AddUint32(&s.republishMessageRequestCount, 1)
 	if s.deleted || s.retransmissionQueue == nil {
+		s.Unlock()
 		return false, nil
 	}
 	s.lifetimeCount = 0
+	var matched ua.NotificationMessage
+	found := false
 	q := s.retransmissionQueue
 	for e := q.Front(); e != nil; e = e.Next() {
 		nm, ok := e.Value.(ua.NotificationMessage)
 		if !ok || nm.SequenceNumber != seqNum {
 			continue
 		}
-		if err := write(nm); err != nil {
-			return true, err
-		}
-		atomic.AddUint32(&s.republishMessageCount, 1)
-		return true, nil
+		matched = nm
+		found = true
+		break
 	}
-	return false, nil
+	s.Unlock()
+	if !found {
+		return false, nil
+	}
+	if err := write(matched); err != nil {
+		return true, err
+	}
+	atomic.AddUint32(&s.republishMessageCount, 1)
+	return true, nil
 }
 
 func (s *Subscription) startPublishing() {
@@ -419,14 +431,12 @@ func (s *Subscription) stopPublishingLocked() {
 	s.cancelPublishing = nil
 }
 
-// DiagnosticsSnapshot is a read-only copy of subscription activity. Counts mean
-// generated notifications (including retained messages), not peer receipt.
+// diagnosticsSnapshot returns a coherent view without exposing Subscription
+// fields while publishing, modification, or deletion mutates them.
 func (s *Subscription) DiagnosticsSnapshot() ua.SubscriptionDiagnosticsDataType {
 	return s.diagnosticsSnapshot()
 }
 
-// diagnosticsSnapshot returns a coherent view without exposing Subscription
-// fields while publishing, modification, or deletion mutates them.
 func (s *Subscription) diagnosticsSnapshot() ua.SubscriptionDiagnosticsDataType {
 	s.RLock()
 	defer s.RUnlock()
@@ -458,160 +468,227 @@ func (s *Subscription) diagnosticsSnapshot() ua.SubscriptionDiagnosticsDataType 
 	}
 }
 
-// takeNotificationSequenceNumberLocked consumes a sequence number when a
-// NotificationMessage is committed, not when the transport write succeeds.
-// A write can fail after the peer received some/all of the response; retaining
-// the message for Republish must never allow a later message to reuse its ID.
-// OPC UA notification sequence numbers wrap to 1; zero is never issued.
-func (s *Subscription) takeNotificationSequenceNumberLocked() uint32 {
-	seq := s.nextSequenceNumber
-	if seq == 0 {
-		seq = 1
-	}
-	s.nextSequenceNumber = seq + 1
+type resendTarget struct {
+	mi            *DataChangeMonitoredItem
+	srv           *Server
+	session       *Session
+	itemToMonitor ua.ReadValueID
+	gen           uint64
+}
+
+func (s *Subscription) advanceSequenceNumberLocked() {
+	s.nextSequenceNumber++
 	if s.nextSequenceNumber == 0 {
 		s.nextSequenceNumber = 1
 	}
-	return seq
-}
-
-// queueNotificationLocked is shared by scheduled and late Publish paths so
-// retransmission insertion and sequence advancement cannot diverge on errors.
-func (s *Subscription) queueNotificationLocked(tn time.Time, data []ua.ExtensionObject) (ua.NotificationMessage, []uint32) {
-	nm := ua.NotificationMessage{
-		SequenceNumber:   s.takeNotificationSequenceNumberLocked(),
-		PublishTime:      tn,
-		NotificationData: data,
-	}
-	q := s.retransmissionQueue
-	for q.Len() >= maxRetransmissionQueueLength {
-		e := q.Front()
-		q.Remove(e)
-		e.Value = nil
-	}
-	q.PushBack(nm)
-	avail := make([]uint32, 0, q.Len())
-	for e := q.Front(); e != nil; e = e.Next() {
-		if message, ok := e.Value.(ua.NotificationMessage); ok {
-			avail = append(avail, message.SequenceNumber)
-		}
-	}
-	s.unacknowledgedMessageCount = uint32(len(avail))
-	return nm, avail
 }
 
 func (s *Subscription) publish(tn time.Time) error {
 	// log.Printf("onPublish id: %d, keepAlive: %d, lifetime: %d\n", s.id, s.keepAliveCount, s.lifetimeCount)
 	s.Lock()
-	defer s.Unlock()
 	if s.deleted {
+		s.Unlock()
 		return nil
 	}
+	resend := s.resend
+	s.resend = false
 	notificationsAvailable := false
+	var resendTargets []resendTarget
 	for _, item := range s.items {
-		if item.notificationsAvailable(tn, false, s.resend) {
+		if item.notificationsAvailable(tn, false, false) {
 			notificationsAvailable = true
 		}
+		if resend {
+			if dc, ok := item.(*DataChangeMonitoredItem); ok {
+				if srv, sess, readID, gen, need := dc.resendTarget(); need {
+					resendTargets = append(resendTargets, resendTarget{
+						mi:            dc,
+						srv:           srv,
+						session:       sess,
+						itemToMonitor: readID,
+						gen:           gen,
+					})
+				}
+			}
+		}
 	}
-	s.resend = false
+	if len(resendTargets) > 0 {
+		s.Unlock()
+		for _, target := range resendTargets {
+			v := target.srv.readValue(target.session, target.itemToMonitor)
+			if target.mi.applyResendValue(v, target.gen) {
+				notificationsAvailable = true
+			}
+		}
+		s.Lock()
+		if s.deleted {
+			s.Unlock()
+			return nil
+		}
+	}
+
 	switch {
 	case notificationsAvailable && s.publishingEnabled:
 		sess := s.session
 		if sess == nil {
 			log.Printf("Subscription '%d' session in nil.\n", s.id)
+			s.Unlock()
 			return nil
 		}
+		s.Unlock()
+
 		ch, requestid, req, results, ok, err := sess.removePublishRequest()
 		if err != nil {
 			return err
 		}
+
+		s.Lock()
+		if s.deleted {
+			s.Unlock()
+			if ok {
+				_ = sess.addPublishRequest(ch, requestid, req, results)
+			}
+			return nil
+		}
 		if ok {
-			// Receipt of a valid Publish request keeps the subscription alive,
-			// even if its response subsequently loses the transport.
-			s.lifetimeCount = 0
+			if status := sess.publishChannelStatus(ch); status != ua.Good {
+				s.Unlock()
+				return status
+			}
+			keepAliveDue := s.keepAliveCount+1 >= s.maxKeepAliveCount || s.publishRequestCount == 0
 			more := false
-			maxN := int(s.maxNotificationsPerPublish)
-			mins := make([]ua.MonitoredItemNotification, 0, 4)
-			efls := make([]ua.EventFieldList, 0, 4)
-			for _, item := range s.items {
-				if item.MonitoringMode() != ua.MonitoringModeReporting && !item.Triggered() {
-					continue
+			var nd []ua.ExtensionObject
+			if !s.publishingEnabled {
+				if !keepAliveDue {
+					s.keepAliveCount++
+					s.Unlock()
+					_ = sess.addPublishRequest(ch, requestid, req, results)
+					return nil
 				}
-				// if item.triggered {
-				// log.Printf("TriggeredItem %d published.", item.id)
-				// }
-				switch mi := item.(type) {
-				case *EventMonitoredItem:
-					encs, more1 := mi.notifications(maxN)
-					for _, enc := range encs {
-						if efs, ok := enc.([]ua.Variant); ok {
-							efls = append(efls, ua.EventFieldList{ClientHandle: item.ClientHandle(), EventFields: efs})
-							s.eventNotificationsCount++
-							s.notificationsCount++
-						}
+			} else {
+				maxN := int(s.maxNotificationsPerPublish)
+				mins := make([]ua.MonitoredItemNotification, 0, 4)
+				efls := make([]ua.EventFieldList, 0, 4)
+				for _, item := range s.items {
+					if item.MonitoringMode() != ua.MonitoringModeReporting && !item.Triggered() {
+						continue
 					}
-					more = more || more1
-					maxN = maxN - len(encs)
-				case *DataChangeMonitoredItem:
-					encs, more1 := mi.notifications(maxN)
-					for _, enc := range encs {
-						if dv, ok := enc.(ua.DataValue); ok {
-							mins = append(mins, ua.MonitoredItemNotification{ClientHandle: item.ClientHandle(), Value: dv})
-							s.dataChangeNotificationsCount++
-							s.notificationsCount++
+					switch mi := item.(type) {
+					case *EventMonitoredItem:
+						encs, more1 := mi.notifications(maxN)
+						for _, enc := range encs {
+							if efs, ok := enc.([]ua.Variant); ok {
+								efls = append(efls, ua.EventFieldList{ClientHandle: item.ClientHandle(), EventFields: efs})
+								s.eventNotificationsCount++
+								s.notificationsCount++
+							}
 						}
+						more = more || more1
+						maxN = maxN - len(encs)
+					case *DataChangeMonitoredItem:
+						encs, more1 := mi.notifications(maxN)
+						for _, enc := range encs {
+							if dv, ok := enc.(ua.DataValue); ok {
+								mins = append(mins, ua.MonitoredItemNotification{ClientHandle: item.ClientHandle(), Value: dv})
+								s.dataChangeNotificationsCount++
+								s.notificationsCount++
+							}
+						}
+						more = more || more1
+						maxN = maxN - len(encs)
 					}
-					more = more || more1
-					maxN = maxN - len(encs)
+				}
+				nd = make([]ua.ExtensionObject, 0, 2)
+				if len(mins) > 0 {
+					nd = append(nd, ua.DataChangeNotification{MonitoredItems: mins})
+				}
+				if len(efls) > 0 {
+					nd = append(nd, ua.EventNotificationList{Events: efls})
+				}
+				if len(nd) == 0 && !keepAliveDue {
+					s.keepAliveCount++
+					s.Unlock()
+					_ = sess.addPublishRequest(ch, requestid, req, results)
+					return nil
 				}
 			}
-			nd := make([]ua.ExtensionObject, 0, 2)
-			if len(mins) > 0 {
-				nd = append(nd, ua.DataChangeNotification{MonitoredItems: mins})
+			var nm ua.NotificationMessage
+			q := s.retransmissionQueue
+			if len(nd) > 0 {
+				nm = ua.NotificationMessage{
+					SequenceNumber:   s.nextSequenceNumber,
+					PublishTime:      tn,
+					NotificationData: nd,
+				}
+				for e := q.Front(); e != nil && q.Len() >= maxRetransmissionQueueLength; {
+					next := e.Next()
+					q.Remove(e)
+					e.Value = nil
+					e = next
+				}
+				q.PushBack(nm)
+				s.advanceSequenceNumberLocked()
+			} else {
+				nm = ua.NotificationMessage{
+					SequenceNumber:   s.nextSequenceNumber,
+					PublishTime:      time.Now(),
+					NotificationData: nil,
+				}
 			}
-			if len(efls) > 0 {
-				nd = append(nd, ua.EventNotificationList{Events: efls})
+			avail := make([]uint32, 0, 4)
+			for e := q.Front(); e != nil; e = e.Next() {
+				if msg, ok := e.Value.(ua.NotificationMessage); ok {
+					avail = append(avail, msg.SequenceNumber)
+				}
 			}
-			nm, avail := s.queueNotificationLocked(tn, nd)
-			err := ch.Write(
-				&ua.PublishResponse{
-					ResponseHeader: ua.ResponseHeader{
-						Timestamp:     time.Now(),
-						RequestHandle: req.RequestHeader.RequestHandle,
-					},
-					SubscriptionID:           s.id,
-					AvailableSequenceNumbers: avail,
-					MoreNotifications:        more,
-					NotificationMessage:      nm,
-					Results:                  results,
-					DiagnosticInfos:          nil,
+			resp := &ua.PublishResponse{
+				ResponseHeader: ua.ResponseHeader{
+					Timestamp:     time.Now(),
+					RequestHandle: req.RequestHeader.RequestHandle,
 				},
-				requestid,
-			)
-			if err != nil {
-				s.isLate = true
-				return err
+				SubscriptionID:           s.id,
+				AvailableSequenceNumbers: avail,
+				MoreNotifications:        more,
+				NotificationMessage:      nm,
+				Results:                  results,
+				DiagnosticInfos:          nil,
 			}
+			s.unacknowledgedMessageCount = uint32(len(avail))
 			s.publishRequestCount++
 			s.keepAliveCount = 0
 			s.lifetimeCount = 0
 			s.isLate = false
 			s.moreNotifications = more
-			return nil
+			s.Unlock()
+
+			return s.writePublish(ch, resp, requestid)
 		}
 		// only get here if no publishRequests are queued.
+		if !s.publishingEnabled && s.keepAliveCount+1 < s.maxKeepAliveCount && s.publishRequestCount > 0 {
+			s.keepAliveCount++
+			s.Unlock()
+			return nil
+		}
 		s.isLate = true
 		s.lifetimeCount++
-		if s.lifetimeCount >= s.maxLifetimeCount {
+		expired := s.lifetimeCount >= s.maxLifetimeCount
+		if expired {
 			// log.Printf("Subscription '%d' expired.\n", s.id)
 			nm := ua.NotificationMessage{
-				SequenceNumber:   s.takeNotificationSequenceNumberLocked(),
+				SequenceNumber:   s.nextSequenceNumber,
 				PublishTime:      time.Now(),
 				NotificationData: []ua.ExtensionObject{ua.StatusChangeNotification{Status: ua.BadTimeout}},
 			}
-			s.session.stateChanges <- &stateChangeOp{subscriptionId: s.id, message: nm}
-			s.manager.Delete(s)
+			select {
+			case s.session.stateChanges <- &stateChangeOp{subscriptionId: s.id, message: nm}:
+			default:
+			}
+			s.advanceSequenceNumberLocked()
 			s.deleteImpl()
+		}
+		s.Unlock()
+		if expired {
+			s.manager.Delete(s)
 		}
 		return nil
 
@@ -621,14 +698,29 @@ func (s *Subscription) publish(tn time.Time) error {
 			sess := s.session
 			if sess == nil {
 				log.Printf("Subscription '%d' session in nil.\n", s.id)
+				s.Unlock()
 				return nil
 			}
+			s.Unlock()
+
 			ch, requestid, req, results, ok, err := sess.removePublishRequest()
 			if err != nil {
 				return err
 			}
+
+			s.Lock()
+			if s.deleted {
+				s.Unlock()
+				if ok {
+					_ = sess.addPublishRequest(ch, requestid, req, results)
+				}
+				return nil
+			}
 			if ok {
-				s.lifetimeCount = 0
+				if status := sess.publishChannelStatus(ch); status != ua.Good {
+					s.Unlock()
+					return status
+				}
 				avail := make([]uint32, 0, 4)
 				q := s.retransmissionQueue
 				for e := q.Front(); e != nil; e = e.Next() {
@@ -636,73 +728,68 @@ func (s *Subscription) publish(tn time.Time) error {
 						avail = append(avail, nm.SequenceNumber)
 					}
 				}
-				err := ch.Write(
-					&ua.PublishResponse{
-						ResponseHeader: ua.ResponseHeader{
-							Timestamp:     time.Now(),
-							RequestHandle: req.RequestHeader.RequestHandle,
-						},
-						SubscriptionID:           s.id,
-						AvailableSequenceNumbers: avail,
-						MoreNotifications:        false,
-						NotificationMessage: ua.NotificationMessage{
-							SequenceNumber:   s.nextSequenceNumber,
-							PublishTime:      time.Now(),
-							NotificationData: nil,
-						},
-						Results:         results,
-						DiagnosticInfos: nil,
+				resp := &ua.PublishResponse{
+					ResponseHeader: ua.ResponseHeader{
+						Timestamp:     time.Now(),
+						RequestHandle: req.RequestHeader.RequestHandle,
 					},
-					requestid,
-				)
-				if err != nil {
-					s.isLate = true
-					return err
+					SubscriptionID:           s.id,
+					AvailableSequenceNumbers: avail,
+					MoreNotifications:        false,
+					NotificationMessage: ua.NotificationMessage{
+						SequenceNumber:   s.nextSequenceNumber,
+						PublishTime:      time.Now(),
+						NotificationData: nil,
+					},
+					Results:         results,
+					DiagnosticInfos: nil,
 				}
 				s.unacknowledgedMessageCount = uint32(len(avail))
 				s.publishRequestCount++
 				s.keepAliveCount = 0
 				s.lifetimeCount = 0
 				s.isLate = false
-				return nil
+				s.Unlock()
+
+				return s.writePublish(ch, resp, requestid)
 			}
 			// only get here if no publishRequests are queued.
 			s.isLate = true
 			s.lifetimeCount++
-			if s.lifetimeCount == s.maxLifetimeCount {
+			expired := s.lifetimeCount >= s.maxLifetimeCount
+			if expired {
 				// log.Printf("Subscription '%d' expired.\n", s.id)
 				nm := ua.NotificationMessage{
-					SequenceNumber:   s.takeNotificationSequenceNumberLocked(),
+					SequenceNumber:   s.nextSequenceNumber,
 					PublishTime:      time.Now(),
 					NotificationData: []ua.ExtensionObject{ua.StatusChangeNotification{Status: ua.BadTimeout}},
 				}
-				s.session.stateChanges <- &stateChangeOp{subscriptionId: s.id, message: nm}
-				s.manager.Delete(s)
+				select {
+				case s.session.stateChanges <- &stateChangeOp{subscriptionId: s.id, message: nm}:
+				default:
+				}
+				s.advanceSequenceNumberLocked()
 				s.deleteImpl()
+			}
+			s.Unlock()
+			if expired {
+				s.manager.Delete(s)
 			}
 			return nil
 		}
+		s.Unlock()
 		return nil
 	}
 }
 
 func (s *Subscription) handleLatePublishRequest(ch *serverSecureChannel, requestid uint32, req *ua.PublishRequest, results []ua.StatusCode) (bool, error) {
 	s.Lock()
-	defer s.Unlock()
-	if s.deleted {
-		return false, nil
-	}
-	if !s.isLate {
-		return false, nil
-	}
-	// Admission can race Session reactivation on a replacement SecureChannel.
-	// Do not drain monitored items for a request that is already obsolete. A
-	// closure after this check is safe: the committed message remains available
-	// under its unique sequence number for Republish on the replacement channel.
-	if s.session == nil {
+	if s.deleted || !s.isLate {
+		s.Unlock()
 		return false, nil
 	}
 	if status := s.session.publishChannelStatus(ch); status != ua.Good {
+		s.Unlock()
 		return false, status
 	}
 	tn := time.Now()
@@ -715,7 +802,6 @@ func (s *Subscription) handleLatePublishRequest(ch *serverSecureChannel, request
 	switch {
 	case notificationsAvailable && s.publishingEnabled:
 		// log.Printf("handleLatePublishRequest %d, %d\n", s.id, s.priority)
-		s.lifetimeCount = 0
 		more := false
 		maxN := int(s.maxNotificationsPerPublish)
 		mins := make([]ua.MonitoredItemNotification, 0, 4)
@@ -724,9 +810,6 @@ func (s *Subscription) handleLatePublishRequest(ch *serverSecureChannel, request
 			if item.MonitoringMode() != ua.MonitoringModeReporting && !item.Triggered() {
 				continue
 			}
-			// if item.triggered {
-			// 	// log.Printf("TriggeredItem %d published late.", item.id)
-			// }
 			switch mi := item.(type) {
 			case *EventMonitoredItem:
 				encs, more1 := mi.notifications(maxN)
@@ -759,38 +842,65 @@ func (s *Subscription) handleLatePublishRequest(ch *serverSecureChannel, request
 		if len(efls) > 0 {
 			nd = append(nd, ua.EventNotificationList{Events: efls})
 		}
-		nm, avail := s.queueNotificationLocked(tn, nd)
-		err := ch.Write(
-			&ua.PublishResponse{
-				ResponseHeader: ua.ResponseHeader{
-					Timestamp:     time.Now(),
-					RequestHandle: req.RequestHeader.RequestHandle,
-				},
-				SubscriptionID:           s.id,
-				AvailableSequenceNumbers: avail,
-				MoreNotifications:        more,
-				NotificationMessage:      nm,
-				Results:                  results,
-				DiagnosticInfos:          nil,
+		var nm ua.NotificationMessage
+		q := s.retransmissionQueue
+		if len(nd) > 0 {
+			nm = ua.NotificationMessage{
+				SequenceNumber:   s.nextSequenceNumber,
+				PublishTime:      tn,
+				NotificationData: nd,
+			}
+			for e := q.Front(); e != nil && q.Len() >= maxRetransmissionQueueLength; {
+				next := e.Next()
+				q.Remove(e)
+				e.Value = nil
+				e = next
+			}
+			q.PushBack(nm)
+			s.advanceSequenceNumberLocked()
+		} else {
+			nm = ua.NotificationMessage{
+				SequenceNumber:   s.nextSequenceNumber,
+				PublishTime:      time.Now(),
+				NotificationData: nil,
+			}
+		}
+		avail := make([]uint32, 0, 4)
+		for e := q.Front(); e != nil; e = e.Next() {
+			if msg, ok := e.Value.(ua.NotificationMessage); ok {
+				avail = append(avail, msg.SequenceNumber)
+			}
+		}
+		resp := &ua.PublishResponse{
+			ResponseHeader: ua.ResponseHeader{
+				Timestamp:     time.Now(),
+				RequestHandle: req.RequestHeader.RequestHandle,
 			},
-			requestid,
-		)
-		if err != nil {
-			return true, err
+			SubscriptionID:           s.id,
+			AvailableSequenceNumbers: avail,
+			MoreNotifications:        more,
+			NotificationMessage:      nm,
+			Results:                  results,
+			DiagnosticInfos:          nil,
 		}
 		s.publishRequestCount++
 		s.latePublishRequestCount++
+		s.unacknowledgedMessageCount = uint32(len(avail))
 		s.keepAliveCount = 0
 		s.lifetimeCount = 0
 		s.moreNotifications = more
 		if !more {
 			s.isLate = false
 		}
+		s.Unlock()
+
+		if err := s.writePublish(ch, resp, requestid); err != nil {
+			return true, err
+		}
 		return true, nil
 
 	default:
 		if s.keepAliveCount >= s.maxKeepAliveCount || s.publishRequestCount == 0 {
-			s.lifetimeCount = 0
 			avail := make([]uint32, 0, 4)
 			q := s.retransmissionQueue
 			for e := q.Front(); e != nil; e = e.Next() {
@@ -798,27 +908,21 @@ func (s *Subscription) handleLatePublishRequest(ch *serverSecureChannel, request
 					avail = append(avail, nm.SequenceNumber)
 				}
 			}
-			err := ch.Write(
-				&ua.PublishResponse{
-					ResponseHeader: ua.ResponseHeader{
-						Timestamp:     time.Now(),
-						RequestHandle: req.RequestHeader.RequestHandle,
-					},
-					SubscriptionID:           s.id,
-					AvailableSequenceNumbers: avail,
-					MoreNotifications:        false,
-					NotificationMessage: ua.NotificationMessage{
-						SequenceNumber:   s.nextSequenceNumber,
-						PublishTime:      time.Now(),
-						NotificationData: nil,
-					},
-					Results:         results,
-					DiagnosticInfos: nil,
+			resp := &ua.PublishResponse{
+				ResponseHeader: ua.ResponseHeader{
+					Timestamp:     time.Now(),
+					RequestHandle: req.RequestHeader.RequestHandle,
 				},
-				requestid,
-			)
-			if err != nil {
-				return true, err
+				SubscriptionID:           s.id,
+				AvailableSequenceNumbers: avail,
+				MoreNotifications:        false,
+				NotificationMessage: ua.NotificationMessage{
+					SequenceNumber:   s.nextSequenceNumber,
+					PublishTime:      time.Now(),
+					NotificationData: nil,
+				},
+				Results:         results,
+				DiagnosticInfos: nil,
 			}
 			s.publishRequestCount++
 			s.latePublishRequestCount++
@@ -826,8 +930,14 @@ func (s *Subscription) handleLatePublishRequest(ch *serverSecureChannel, request
 			s.keepAliveCount = 0
 			s.lifetimeCount = 0
 			s.isLate = false
+			s.Unlock()
+
+			if err := s.writePublish(ch, resp, requestid); err != nil {
+				return true, err
+			}
 			return true, nil
 		}
+		s.Unlock()
 	}
 	return false, nil
 }
@@ -840,4 +950,18 @@ func (s *Subscription) resendData() {
 		return
 	}
 	s.resend = true
+}
+
+// A failed transport must leave a keepalive due on the replacement channel.
+func (s *Subscription) writePublish(ch *serverSecureChannel, resp *ua.PublishResponse, id uint32) error {
+	err := ch.Write(resp, id)
+	if err != nil {
+		s.Lock()
+		if !s.deleted && s.keepAliveCount == 0 {
+			s.keepAliveCount = s.maxKeepAliveCount
+			s.isLate = true
+		}
+		s.Unlock()
+	}
+	return err
 }

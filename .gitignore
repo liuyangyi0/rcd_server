@@ -1,5 +1,7 @@
 /target
+**/target/
 /.claude/
+/.serena/
 
 # IDE / local agent state
 /.idea/
@@ -7,9 +9,13 @@
 /tmpclaude-*-cwd
 /nul
 
-# Runtime credentials and site-specific deployment data
+# Runtime credentials, logs, locks, and site-specific deployment data
 /pki/
 /rcd/
+/logs/
+/.rcd_server.lock
+*_startup_error.log
+*.reg
 
 # Never publish local credentials, private keys or runtime databases.
 # Public example environment files remain eligible for explicit review.
@@ -49,7 +55,11 @@ id_dsa
 /tools/serial/*.err
 /tools/nesting-check/target-build-check/
 
-# Local vendor driver/tester bundles (large third-party binaries)
+# Local field probe captures and vendor driver/tester bundles
+/tools/probe_*/
+/tools/*.jsonl
+/tools/*.err
+/tools/LDAZ*/
 /docs/Linux_COM_2025-09-30/
 
 # Python bytecode

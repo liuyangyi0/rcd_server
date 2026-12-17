@@ -1,14 +1,16 @@
 //! egui 窗口：加载 calc.toml + CSV 目录，展示规则报告与建议。
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use eframe::{egui, App, CreationContext, Frame};
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{new_debouncer, DebounceEventResult, Debouncer};
-use rcd_server::calc_engine::config::load_calc_config;
+use rcd_server::calc_engine::config::{load_calc_config, normalize_data_type};
 use rcd_server::calc_engine::engine::CalcEngine;
 use rcd_server::calc_engine::evaluator::EvalValue;
 use rcd_server::model::Value;
@@ -51,15 +53,19 @@ pub struct RuleApp {
     /// 元素值与 `RuleReport::flag_labels()` 返回的英文标签一致。
     chip_filters: HashSet<&'static str>,
     load_status: Option<String>,
-    /// Watch 模式：监听 calc.toml + CSV 目录变化自动重新加载。
+    /// Watch 模式：监听 calc.toml 所在父目录 + CSV 目录变化自动重新加载。
     watch_enabled: bool,
     watcher: Option<Debouncer<RecommendedWatcher>>,
     watch_rx: Option<mpsc::Receiver<()>>,
+    watched_calc_file: Option<PathBuf>,
+    watched_csv_dir: Option<PathBuf>,
     /// 试算窗口状态。
     simulator: SimulatorState,
-    /// DAG 视图开关与最大层数。
+    /// DAG 视图开关、最大层数与布局缓存。
     dag_open: bool,
     dag_max_depth: usize,
+    analysis_generation: u64,
+    dag_cache: Option<(DagCacheKey, DagLayout)>,
 }
 
 #[derive(Default)]
@@ -74,10 +80,11 @@ impl RuleApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         install_cjk_font(&cc.egui_ctx);
 
-        let persisted: PersistedState = cc
+        let mut persisted: PersistedState = cc
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        persisted.thresholds.normalize();
 
         let mut app = Self {
             persisted,
@@ -93,9 +100,13 @@ impl RuleApp {
             watch_enabled: false,
             watcher: None,
             watch_rx: None,
+            watched_calc_file: None,
+            watched_csv_dir: None,
             simulator: SimulatorState::default(),
             dag_open: false,
             dag_max_depth: 3,
+            analysis_generation: 0,
+            dag_cache: None,
         };
 
         // 自动加载历史记录。CSV 加载函数会在成功/失败后负责同步 calc 分析，
@@ -117,13 +128,15 @@ impl RuleApp {
         app
     }
 
-    /// 设置 rules 同时刷新 name_to_idx，保持两者同步的唯一入口。
+    /// 设置 rules 同时刷新 name_to_idx 与分析代数，保持缓存同步的唯一入口。
     fn set_rules(&mut self, rules: Vec<RuleReport>) {
         self.name_to_idx.clear();
         for (i, r) in rules.iter().enumerate() {
             self.name_to_idx.entry(r.name.clone()).or_default().push(i);
         }
         self.rules = rules;
+        self.analysis_generation = self.analysis_generation.wrapping_add(1);
+        self.dag_cache = None;
     }
 
     fn first_rule_index(&self, name: &str) -> Option<usize> {
@@ -291,24 +304,39 @@ impl RuleApp {
         out
     }
 
-    /// 启停 watch：监听 last_calc_file 与 last_csv_dir，文件变更时通过 mpsc 通知主循环。
+    /// 启停 watch：监听 last_calc_file 的父目录（按目标文件名过滤，兼容原子保存/重命名）
+    /// 与 last_csv_dir，文件变更时通过 mpsc 通知主循环。
     /// 切换状态调用：开 → 关释放 watcher；关 → 开新建。
     fn toggle_watch(&mut self, ctx: &egui::Context) {
         if self.watch_enabled {
             self.watcher = None;
             self.watch_rx = None;
+            self.watched_calc_file = None;
+            self.watched_csv_dir = None;
             self.watch_enabled = false;
             self.load_status = Some("Watch 已关闭".into());
             return;
         }
+        self.start_watch(ctx);
+    }
+
+    fn start_watch(&mut self, ctx: &egui::Context) {
+        let target_calc = self.persisted.last_calc_file.clone();
+        let target_csv = self.persisted.last_csv_dir.clone();
         let (tx, rx) = mpsc::channel::<()>();
         let ctx_clone = ctx.clone();
+        let filter_calc = target_calc.clone();
+        let filter_csv = target_csv.clone();
         let mut debouncer = match new_debouncer(
             Duration::from_millis(400),
             move |res: DebounceEventResult| {
-                if res.is_ok() {
-                    let _ = tx.send(());
-                    ctx_clone.request_repaint();
+                if let Ok(events) = res {
+                    if events.iter().any(|ev| {
+                        watch_event_matches(&ev.path, filter_calc.as_deref(), filter_csv.as_deref())
+                    }) {
+                        let _ = tx.send(());
+                        ctx_clone.request_repaint();
+                    }
                 }
             },
         ) {
@@ -318,29 +346,54 @@ impl RuleApp {
                 return;
             }
         };
-        let mut watched: Vec<String> = Vec::new();
-        if let Some(p) = &self.persisted.last_calc_file {
-            if let Err(e) = debouncer.watcher().watch(p, RecursiveMode::NonRecursive) {
-                self.load_status = Some(format!("Watch calc.toml 失败：{}", e));
+        let mut watched_dirs: Vec<PathBuf> = Vec::new();
+        let mut watched_labels: Vec<String> = Vec::new();
+        if let Some(p) = &target_calc {
+            let parent = calc_watch_parent(p);
+            if let Err(e) = debouncer
+                .watcher()
+                .watch(parent, RecursiveMode::NonRecursive)
+            {
+                self.load_status = Some(format!("Watch calc.toml 父目录失败：{}", e));
                 return;
             }
-            watched.push(p.display().to_string());
+            watched_dirs.push(parent.to_path_buf());
+            watched_labels.push(p.display().to_string());
         }
-        if let Some(d) = &self.persisted.last_csv_dir {
-            if let Err(e) = debouncer.watcher().watch(d, RecursiveMode::NonRecursive) {
-                self.load_status = Some(format!("Watch CSV 目录失败：{}", e));
-                return;
+        if let Some(d) = &target_csv {
+            if !watched_dirs
+                .iter()
+                .any(|existing| same_directory(existing, d))
+            {
+                if let Err(e) = debouncer.watcher().watch(d, RecursiveMode::NonRecursive) {
+                    self.load_status = Some(format!("Watch CSV 目录失败：{}", e));
+                    return;
+                }
+                watched_dirs.push(d.clone());
             }
-            watched.push(d.display().to_string());
+            watched_labels.push(d.display().to_string());
         }
-        if watched.is_empty() {
+        if watched_labels.is_empty() {
             self.load_status = Some("尚未选择 calc.toml / CSV 目录，无法启动 Watch".into());
             return;
         }
         self.watcher = Some(debouncer);
         self.watch_rx = Some(rx);
+        self.watched_calc_file = target_calc;
+        self.watched_csv_dir = target_csv;
         self.watch_enabled = true;
-        self.load_status = Some(format!("Watch 已启动：{}", watched.join("，")));
+        self.load_status = Some(format!("Watch 已启动：{}", watched_labels.join("，")));
+    }
+
+    fn sync_watch_targets(&mut self, ctx: &egui::Context) {
+        if !self.watch_enabled {
+            return;
+        }
+        if self.watched_calc_file != self.persisted.last_calc_file
+            || self.watched_csv_dir != self.persisted.last_csv_dir
+        {
+            self.start_watch(ctx);
+        }
     }
 
     /// 收集当前 reports 的所有基础变量到 simulator.inputs（保留已有值，新变量初始 0）。
@@ -390,47 +443,14 @@ impl RuleApp {
         self.simulator.last_error = None;
     }
 
-    /// 用 toml_edit 把指定规则的 data_type 字段改为 `new_type`，写回文件并重新加载。
+    /// 用 toml_edit 把指定规则的 data_type 字段改为 `new_type`，通过同目录临时文件原子替换写回并重新加载。
     /// 保留所有注释和格式。
     fn quickfix_data_type(&mut self, rule_name: &str, source_line: usize, new_type: &str) {
         let Some(path) = self.persisted.last_calc_file.clone() else {
             self.load_status = Some("尚未加载 calc.toml".into());
             return;
         };
-        let result = (|| -> anyhow::Result<()> {
-            let content = std::fs::read_to_string(&path)?;
-            let rule_lines = rule_table_lines(&content);
-            let mut doc: toml_edit::DocumentMut = content.parse()?;
-            let arr = doc
-                .get_mut("rules")
-                .and_then(|x| x.as_array_of_tables_mut())
-                .ok_or_else(|| anyhow::anyhow!("calc.toml 中找不到 [[rules]] 数组"))?;
-            let mut found = false;
-            let mut same_name_count = 0usize;
-            for (idx, tbl) in arr.iter_mut().enumerate() {
-                if tbl.get("kks_calc").and_then(|x| x.as_str()) == Some(rule_name) {
-                    same_name_count += 1;
-                    let line_matches =
-                        source_line == 0 || rule_lines.get(idx).copied() == Some(source_line);
-                    if !line_matches {
-                        continue;
-                    }
-                    tbl["data_type"] = toml_edit::value(new_type);
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                if same_name_count > 0 {
-                    anyhow::bail!("找到同名规则 {}，但未匹配到源行 {}", rule_name, source_line);
-                } else {
-                    anyhow::bail!("未找到规则 {}", rule_name);
-                }
-            }
-            std::fs::write(&path, doc.to_string())?;
-            Ok(())
-        })();
-        match result {
+        match apply_quickfix_data_type_file(&path, rule_name, source_line, new_type) {
             Ok(()) => {
                 self.load_status = Some(format!(
                     "已把 {} 的 data_type 改为 \"{}\"",
@@ -494,6 +514,8 @@ impl RuleApp {
 
 impl App for RuleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
+        // 若用户在开启 Watch 期间切换了文件/目录，同步更新 watcher
+        self.sync_watch_targets(ctx);
         // 处理 watcher 触发的事件（若开启）
         self.poll_watch();
 
@@ -582,7 +604,10 @@ impl App for RuleApp {
                 }
                 ui.separator();
                 ui.label("深度阈值:")
-                    .on_hover_text("按最长引用链深度分级：M=MEDIUM，H=HIGH，C=CRITICAL");
+                    .on_hover_text("按最长引用链深度分级：M=MEDIUM，H=HIGH，C=CRITICAL（自动保持 1 <= M <= H <= C）");
+                let prev_m = self.persisted.thresholds.depth_medium;
+                let prev_h = self.persisted.thresholds.depth_high;
+                let prev_c = self.persisted.thresholds.depth_critical;
                 ui.add(
                     egui::DragValue::new(&mut self.persisted.thresholds.depth_medium)
                         .prefix("M:")
@@ -604,6 +629,12 @@ impl App for RuleApp {
                         .range(1..=20),
                 )
                 .on_hover_text("达到该深度后标记为 CRITICAL。默认 5。");
+                enforce_depth_threshold_monotonicity(
+                    &mut self.persisted.thresholds,
+                    prev_m,
+                    prev_h,
+                    prev_c,
+                );
                 ui.separator();
                 ui.checkbox(&mut self.only_issues, "仅显示问题");
                 ui.separator();
@@ -926,16 +957,12 @@ impl RuleApp {
             ui.colored_label(
                 crit_color,
                 format!(
-                    "⚠ data_type 不合法：{}（仅允许 uint/bool/float）",
+                    "⚠ data_type 不合法：{}（仅支持 uint/u32/uint32、bool/boolean、float/f32、double/f64；主引擎会跳过此规则）",
                     r.data_type
                 ),
             );
-            // 大小写常错（如 "Uint"）→ 推荐对应小写；否则给三选一
-            let lc = r.data_type.to_ascii_lowercase();
-            let suggested = ["uint", "bool", "float"]
-                .iter()
-                .find(|t| **t == lc.as_str())
-                .copied();
+            // 若仅多出前后空白（如 " double "），推荐对应的规范类型（不会把 double 降级为 float）
+            let suggested = normalize_data_type(r.data_type.trim()).map(|dt| dt.as_str());
             let mut chosen: Option<&'static str> = None;
             ui.horizontal(|ui| {
                 ui.label("Quick fix:");
@@ -944,7 +971,7 @@ impl RuleApp {
                         chosen = Some(t);
                     }
                 } else {
-                    for t in ["uint", "bool", "float"] {
+                    for t in ["uint", "bool", "float", "double"] {
                         if ui.button(format!("📝 改为 {}", t)).clicked() {
                             chosen = Some(t);
                         }
@@ -957,12 +984,15 @@ impl RuleApp {
             }
         }
         if r.limits_inconsistent {
-            ui.colored_label(crit_color, "⚠ max_limit < min_limit，运行期会被钳制到边界");
+            ui.colored_label(
+                crit_color,
+                "⚠ max_limit < min_limit，主引擎会在编译阶段拒绝并跳过此规则",
+            );
         }
         if r.duplicate_kks {
             ui.colored_label(
                 crit_color,
-                "⚠ kks_calc 在 calc.toml 中重复，引擎将以最后一条为准",
+                "⚠ kks_calc 在 calc.toml 中重复，主引擎按首条有效规则生效并跳过后续重复项",
             );
         }
         if r.blocked_by_cycle {
@@ -1156,6 +1186,7 @@ impl RuleApp {
     }
 
     /// 绘制选中规则的下游依赖图（向下到运行期输入变量），简单层次布局。
+    /// 布局结果按 `(analysis_generation, selected, dag_max_depth)` 缓存，不逐帧重算。
     fn draw_dag(&mut self, ctx: &egui::Context) {
         if !self.dag_open {
             return;
@@ -1170,9 +1201,32 @@ impl RuleApp {
             self.dag_open = open;
             return;
         };
+        if idx >= self.rules.len() {
+            self.selected = None;
+            return;
+        }
         let root_name = self.rules[idx].name.clone();
         let max_depth = self.dag_max_depth;
-        let layers = self.compute_dag_layers(idx, max_depth);
+        let cache_key = DagCacheKey {
+            generation: self.analysis_generation,
+            root_idx: idx,
+            max_depth,
+        };
+        if self
+            .dag_cache
+            .as_ref()
+            .is_none_or(|(cached_key, _)| *cached_key != cache_key)
+        {
+            let layout = compute_dag_layout(
+                &self.rules,
+                &self.name_to_idx,
+                idx,
+                max_depth,
+                MAX_DAG_NODES,
+            );
+            self.dag_cache = Some((cache_key, layout));
+        }
+        let layout = &self.dag_cache.as_ref().expect("dag_cache populated").1;
         let mut clicked: Option<usize> = None;
         let mut new_depth = max_depth;
         egui::Window::new(format!("📊 DAG: {}", root_name))
@@ -1180,15 +1234,23 @@ impl RuleApp {
             .resizable(true)
             .default_size([720.0, 480.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("最大层数:");
                     ui.add(egui::DragValue::new(&mut new_depth).speed(1).range(1..=8));
+                    ui.separator();
+                    ui.label(format!("节点数: {}", layout.total_nodes));
+                    if layout.truncated {
+                        ui.colored_label(
+                            Severity::High.color(),
+                            format!("⚠ 已达上限 ({})，部分分支已截断", MAX_DAG_NODES),
+                        );
+                    }
                 });
                 ui.separator();
                 egui::ScrollArea::both()
                     .id_source("dag_scroll")
                     .show(ui, |ui| {
-                        clicked = paint_dag(ui, &layers);
+                        clicked = paint_dag(ui, &layout.layers);
                     });
             });
         self.dag_open = open;
@@ -1199,65 +1261,209 @@ impl RuleApp {
             self.selected = Some(target);
         }
     }
-
-    /// BFS 展开依赖：每层节点列表（含运行期输入叶子）。
-    /// 重复节点会重复出现（DAG 当 tree 画，简化布局）。
-    /// 每个 child 节点记录所属父节点在上一层的 idx，画线时直接对位。
-    fn compute_dag_layers(&self, root_idx: usize, max_depth: usize) -> Vec<Vec<DagNode>> {
-        let mut layers: Vec<Vec<DagNode>> = vec![vec![DagNode {
-            name: self.rules[root_idx].name.clone(),
-            is_base: false,
-            rule_idx: Some(root_idx),
-            parent_idx: None,
-        }]];
-        for _ in 0..max_depth {
-            let prev = &layers[layers.len() - 1];
-            let mut next: Vec<DagNode> = Vec::new();
-            for (pi, parent) in prev.iter().enumerate() {
-                if parent.is_base {
-                    continue;
-                }
-                if let Some(idx) = parent.rule_idx {
-                    let r = &self.rules[idx];
-                    for d in &r.rule_deps {
-                        if let Some(indices) = self.name_to_idx.get(d.as_str()) {
-                            for dep_idx in indices {
-                                next.push(DagNode {
-                                    name: d.clone(),
-                                    is_base: false,
-                                    rule_idx: Some(*dep_idx),
-                                    parent_idx: Some(pi),
-                                });
-                            }
-                        }
-                    }
-                    for d in &r.base_deps {
-                        next.push(DagNode {
-                            name: d.clone(),
-                            is_base: true,
-                            rule_idx: None,
-                            parent_idx: Some(pi),
-                        });
-                    }
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            layers.push(next);
-        }
-        layers
-    }
 }
 
-#[derive(Clone)]
+/// DAG 渲染硬上限，避免高扇出/深层图在展开时发生指数级内存膨胀。
+const MAX_DAG_NODES: usize = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DagCacheKey {
+    generation: u64,
+    root_idx: usize,
+    max_depth: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DagNode {
     name: String,
     is_base: bool,
+    is_cycle_ref: bool,
     /// 对应 `RuleApp.rules` 的索引；基础变量为 None。
     rule_idx: Option<usize>,
     /// 父节点在上一层的 index；root 节点为 None。
     parent_idx: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DagLayout {
+    layers: Vec<Vec<DagNode>>,
+    total_nodes: usize,
+    truncated: bool,
+}
+
+/// 展开下游依赖图：使用 `path_ancestors` 截断任意路径循环，并强制 `max_nodes` 节点上限。
+fn compute_dag_layout(
+    rules: &[RuleReport],
+    name_to_idx: &HashMap<String, Vec<usize>>,
+    root_idx: usize,
+    max_depth: usize,
+    max_nodes: usize,
+) -> DagLayout {
+    if root_idx >= rules.len() || max_nodes == 0 {
+        return DagLayout::default();
+    }
+    let root_name = rules[root_idx].name.clone();
+    let mut layout = DagLayout {
+        layers: vec![vec![DagNode {
+            name: root_name.clone(),
+            is_base: false,
+            is_cycle_ref: false,
+            rule_idx: Some(root_idx),
+            parent_idx: None,
+        }]],
+        total_nodes: 1,
+        truncated: false,
+    };
+    let mut path_ancestors: HashSet<String> = HashSet::new();
+    path_ancestors.insert(root_name);
+    expand_dag_dfs(
+        rules,
+        name_to_idx,
+        0,
+        0,
+        root_idx,
+        max_depth,
+        max_nodes,
+        &mut path_ancestors,
+        &mut layout,
+    );
+    layout
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_dag_dfs(
+    rules: &[RuleReport],
+    name_to_idx: &HashMap<String, Vec<usize>>,
+    parent_layer: usize,
+    parent_pos: usize,
+    rule_idx: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    path_ancestors: &mut HashSet<String>,
+    layout: &mut DagLayout,
+) {
+    if parent_layer >= max_depth {
+        return;
+    }
+    let next_layer = parent_layer + 1;
+    let rule = &rules[rule_idx];
+
+    if rule.is_self_ref
+        && try_push_dag_node(
+            layout,
+            next_layer,
+            max_nodes,
+            DagNode {
+                name: rule.name.clone(),
+                is_base: false,
+                is_cycle_ref: true,
+                rule_idx: Some(rule_idx),
+                parent_idx: Some(parent_pos),
+            },
+        )
+        .is_none()
+    {
+        return;
+    }
+
+    for dep in &rule.rule_deps {
+        if path_ancestors.contains(dep.as_str()) {
+            let dep_first_idx = name_to_idx
+                .get(dep.as_str())
+                .and_then(|indices| indices.first())
+                .copied();
+            if try_push_dag_node(
+                layout,
+                next_layer,
+                max_nodes,
+                DagNode {
+                    name: dep.clone(),
+                    is_base: false,
+                    is_cycle_ref: true,
+                    rule_idx: dep_first_idx,
+                    parent_idx: Some(parent_pos),
+                },
+            )
+            .is_none()
+            {
+                return;
+            }
+            continue;
+        }
+
+        if let Some(indices) = name_to_idx.get(dep.as_str()) {
+            for &dep_idx in indices {
+                let Some(child_pos) = try_push_dag_node(
+                    layout,
+                    next_layer,
+                    max_nodes,
+                    DagNode {
+                        name: dep.clone(),
+                        is_base: false,
+                        is_cycle_ref: false,
+                        rule_idx: Some(dep_idx),
+                        parent_idx: Some(parent_pos),
+                    },
+                ) else {
+                    return;
+                };
+                path_ancestors.insert(dep.clone());
+                expand_dag_dfs(
+                    rules,
+                    name_to_idx,
+                    next_layer,
+                    child_pos,
+                    dep_idx,
+                    max_depth,
+                    max_nodes,
+                    path_ancestors,
+                    layout,
+                );
+                path_ancestors.remove(dep.as_str());
+                if layout.truncated {
+                    return;
+                }
+            }
+        }
+    }
+
+    for base in &rule.base_deps {
+        if try_push_dag_node(
+            layout,
+            next_layer,
+            max_nodes,
+            DagNode {
+                name: base.clone(),
+                is_base: true,
+                is_cycle_ref: false,
+                rule_idx: None,
+                parent_idx: Some(parent_pos),
+            },
+        )
+        .is_none()
+        {
+            return;
+        }
+    }
+}
+
+fn try_push_dag_node(
+    layout: &mut DagLayout,
+    layer_idx: usize,
+    max_nodes: usize,
+    node: DagNode,
+) -> Option<usize> {
+    if layout.total_nodes >= max_nodes {
+        layout.truncated = true;
+        return None;
+    }
+    while layout.layers.len() <= layer_idx {
+        layout.layers.push(Vec::new());
+    }
+    let pos = layout.layers[layer_idx].len();
+    layout.layers[layer_idx].push(node);
+    layout.total_nodes += 1;
+    Some(pos)
 }
 
 /// 把分层节点画到 ui 中：每层水平等距分布、相邻层之间画连线。
@@ -1288,12 +1494,17 @@ fn paint_dag(ui: &mut egui::Ui, layers: &[Vec<DagNode>]) -> Option<usize> {
             let Some(pi) = node.parent_idx else { continue };
             let p = positions[li - 1][pi];
             let c = positions[li][ci];
+            let stroke_color = if node.is_cycle_ref {
+                egui::Color32::from_rgb(210, 90, 90)
+            } else {
+                egui::Color32::from_gray(120)
+            };
             painter.line_segment(
                 [
                     egui::pos2(p.x, p.y + node_h * 0.5),
                     egui::pos2(c.x, c.y - node_h * 0.5),
                 ],
-                egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+                egui::Stroke::new(1.0, stroke_color),
             );
         }
     }
@@ -1303,10 +1514,17 @@ fn paint_dag(ui: &mut egui::Ui, layers: &[Vec<DagNode>]) -> Option<usize> {
         for (ci, node) in layer.iter().enumerate() {
             let center = positions[li][ci];
             let r = egui::Rect::from_center_size(center, egui::vec2(node_w, node_h));
-            let fill = if node.is_base {
+            let fill = if node.is_cycle_ref {
+                egui::Color32::from_rgb(165, 65, 65)
+            } else if node.is_base {
                 egui::Color32::from_rgb(80, 110, 80)
             } else {
                 egui::Color32::from_rgb(60, 80, 130)
+            };
+            let display_name = if node.is_cycle_ref {
+                format!("{} ↻", truncate_label(&node.name, 20))
+            } else {
+                truncate_label(&node.name, 22)
             };
             painter.rect(
                 r,
@@ -1317,23 +1535,193 @@ fn paint_dag(ui: &mut egui::Ui, layers: &[Vec<DagNode>]) -> Option<usize> {
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
-                truncate_label(&node.name, 22),
+                display_name,
                 egui::FontId::proportional(12.0),
                 egui::Color32::WHITE,
             );
-            // 点击检测
-            let resp = ui.allocate_rect(r, egui::Sense::click());
+            // 使用 ui.interact 避免重复扩展布局区域
+            let hover_text = if node.is_cycle_ref {
+                format!("{}（循环引用，已在此截断）", node.name)
+            } else {
+                node.name.clone()
+            };
+            let resp = ui
+                .interact(r, ui.id().with(("dag_node", li, ci)), egui::Sense::click())
+                .on_hover_text(hover_text);
             if resp.clicked() {
                 if let Some(idx) = node.rule_idx {
                     clicked_idx = Some(idx);
                 }
             }
-            if resp.hovered() {
-                resp.on_hover_text(&node.name);
-            }
         }
     }
     clicked_idx
+}
+
+/// GUI 拖拽深度阈值后保持单调递增：`1 <= depth_medium <= depth_high <= depth_critical`。
+fn enforce_depth_threshold_monotonicity(
+    t: &mut Thresholds,
+    prev_m: usize,
+    prev_h: usize,
+    prev_c: usize,
+) {
+    t.depth_medium = t.depth_medium.max(1);
+    t.depth_high = t.depth_high.max(1);
+    t.depth_critical = t.depth_critical.max(1);
+    if t.depth_medium != prev_m {
+        if t.depth_high < t.depth_medium {
+            t.depth_high = t.depth_medium;
+        }
+        if t.depth_critical < t.depth_high {
+            t.depth_critical = t.depth_high;
+        }
+    } else if t.depth_high != prev_h {
+        if t.depth_medium > t.depth_high {
+            t.depth_medium = t.depth_high;
+        }
+        if t.depth_critical < t.depth_high {
+            t.depth_critical = t.depth_high;
+        }
+    } else if t.depth_critical != prev_c {
+        if t.depth_high > t.depth_critical {
+            t.depth_high = t.depth_critical;
+        }
+        if t.depth_medium > t.depth_high {
+            t.depth_medium = t.depth_high;
+        }
+    } else {
+        t.normalize();
+    }
+}
+
+fn calc_watch_parent(calc_path: &Path) -> &Path {
+    calc_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_rcd_csv_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("rcd") && name.ends_with(".csv"))
+}
+
+/// 过滤父目录 watcher 事件：仅在命中目标 `calc.toml` 或 CSV 目录下的 `rcd*.csv` 时触发重载。
+fn watch_event_matches(
+    event_path: &Path,
+    target_calc: Option<&Path>,
+    target_csv_dir: Option<&Path>,
+) -> bool {
+    if let Some(calc) = target_calc {
+        let calc_parent = calc_watch_parent(calc);
+        let event_parent = calc_watch_parent(event_path);
+        if event_path.file_name() == calc.file_name() && same_directory(event_parent, calc_parent) {
+            return true;
+        }
+    }
+    if let Some(csv_dir) = target_csv_dir {
+        if same_directory(event_path, csv_dir) {
+            return true;
+        }
+        let event_parent = calc_watch_parent(event_path);
+        if same_directory(event_parent, csv_dir) && is_rcd_csv_filename(event_path) {
+            return true;
+        }
+    }
+    false
+}
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 在目标文件同目录写入临时文件并落盘后原子重命名，避免原地截断破坏 `calc.toml`。
+fn atomic_write_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let parent = calc_watch_parent(path);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("calc.toml");
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, pid, seq));
+
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(contents)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn apply_quickfix_data_type_file(
+    path: &Path,
+    rule_name: &str,
+    source_line: usize,
+    new_type: &str,
+) -> anyhow::Result<()> {
+    let content = std::fs::read_to_string(path)?;
+    let rule_lines = rule_table_lines(&content);
+    let mut doc: toml_edit::DocumentMut = content.parse()?;
+    let arr = doc
+        .get_mut("rules")
+        .and_then(|x| x.as_array_of_tables_mut())
+        .ok_or_else(|| anyhow::anyhow!("calc.toml 中找不到 [[rules]] 数组"))?;
+    let mut found = false;
+    let mut same_name_count = 0usize;
+    for (idx, tbl) in arr.iter_mut().enumerate() {
+        if tbl.get("kks_calc").and_then(|x| x.as_str()) == Some(rule_name) {
+            same_name_count += 1;
+            let line_matches =
+                source_line == 0 || rule_lines.get(idx).copied() == Some(source_line);
+            if !line_matches {
+                continue;
+            }
+            tbl["data_type"] = toml_edit::value(new_type);
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        if same_name_count > 0 {
+            anyhow::bail!("找到同名规则 {}，但未匹配到源行 {}", rule_name, source_line);
+        } else {
+            anyhow::bail!("未找到规则 {}", rule_name);
+        }
+    }
+    atomic_write_file(path, doc.to_string().as_bytes())?;
+    Ok(())
 }
 
 fn truncate_label(s: &str, max: usize) -> String {
@@ -1395,18 +1783,33 @@ fn fmt_limit(v: f64) -> String {
 }
 
 // ============================================================
-//  CJK 字体
+//  CJK 字体（Windows + Linux 回退路径）
 // ============================================================
+
+const CJK_FONT_CANDIDATES: &[&str] = &[
+    // Windows
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+    // Linux (Noto Sans CJK / WenQuanYi / Droid Sans Fallback / Source Han Sans)
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+];
 
 fn install_cjk_font(ctx: &egui::Context) {
     use egui::{FontData, FontDefinitions, FontFamily};
 
     let mut fonts = FontDefinitions::default();
-    for candidate in [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-    ] {
+    for candidate in CJK_FONT_CANDIDATES {
         if let Ok(bytes) = std::fs::read(candidate) {
             fonts
                 .font_data
@@ -1424,5 +1827,181 @@ fn install_cjk_font(ctx: &egui::Context) {
             ctx.set_fonts(fonts);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_rule(name: &str, rule_deps: &[&str], base_deps: &[&str]) -> RuleReport {
+        let mut direct_deps: Vec<String> = rule_deps
+            .iter()
+            .chain(base_deps.iter())
+            .map(|s| (*s).to_string())
+            .collect();
+        direct_deps.sort();
+        direct_deps.dedup();
+        RuleReport {
+            name: name.to_string(),
+            expression: String::new(),
+            data_type: "float".to_string(),
+            default_value: 0.0,
+            max_limit: f64::MAX,
+            min_limit: f64::MIN,
+            direct_deps,
+            rule_deps: rule_deps.iter().map(|s| (*s).to_string()).collect(),
+            base_deps: base_deps.iter().map(|s| (*s).to_string()).collect(),
+            max_chain_depth: 1,
+            chain_example: vec![name.to_string()],
+            dependents: Vec::new(),
+            in_cycle: false,
+            blocked_by_cycle: false,
+            is_self_ref: false,
+            compile_error: None,
+            data_type_invalid: false,
+            limits_inconsistent: false,
+            duplicate_kks: false,
+            collides_with_csv: false,
+            missing_in_csv: Vec::new(),
+            source_line: 1,
+        }
+    }
+
+    fn build_name_index(rules: &[RuleReport]) -> HashMap<String, Vec<usize>> {
+        let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, r) in rules.iter().enumerate() {
+            map.entry(r.name.clone()).or_default().push(i);
+        }
+        map
+    }
+
+    #[test]
+    fn dag_layout_breaks_cycles_cleanly_using_path_ancestors() {
+        let rules = vec![
+            mock_rule("A", &["B"], &[]),
+            mock_rule("B", &["C"], &[]),
+            mock_rule("C", &["A"], &[]),
+        ];
+        let idx = build_name_index(&rules);
+        let layout = compute_dag_layout(&rules, &idx, 0, 8, MAX_DAG_NODES);
+        assert!(!layout.truncated);
+        assert_eq!(layout.layers.len(), 4); // A -> B -> C -> A(cycle)
+        assert_eq!(layout.total_nodes, 4);
+        assert_eq!(layout.layers[3].len(), 1);
+        assert_eq!(layout.layers[3][0].name, "A");
+        assert!(layout.layers[3][0].is_cycle_ref);
+    }
+
+    #[test]
+    fn dag_layout_enforces_hard_node_cap_and_marks_truncation() {
+        // 构造 k=6, depth=8 的密集 DAG（如果不截断将产生 6^8 > 1.6M 节点）
+        let mut rules = Vec::new();
+        for layer in 0..8 {
+            let next_names: Vec<String> = (0..6).map(|j| format!("L{}_{}", layer + 1, j)).collect();
+            let next_refs: Vec<&str> = next_names.iter().map(String::as_str).collect();
+            let count = if layer == 0 { 1 } else { 6 };
+            for i in 0..count {
+                rules.push(mock_rule(&format!("L{}_{}", layer, i), &next_refs, &[]));
+            }
+        }
+        for j in 0..6 {
+            rules.push(mock_rule(&format!("L8_{}", j), &[], &["sensor"]));
+        }
+        let idx = build_name_index(&rules);
+        let layout = compute_dag_layout(&rules, &idx, 0, 8, MAX_DAG_NODES);
+        assert!(layout.truncated, "高扇出深图应触发截断标记");
+        assert_eq!(layout.total_nodes, MAX_DAG_NODES);
+        let counted: usize = layout.layers.iter().map(Vec::len).sum();
+        assert_eq!(counted, MAX_DAG_NODES);
+        // 所有 parent_idx 均必须在上一层范围内
+        for li in 1..layout.layers.len() {
+            let prev_len = layout.layers[li - 1].len();
+            for node in &layout.layers[li] {
+                let pi = node.parent_idx.expect("非根节点必须有 parent_idx");
+                assert!(pi < prev_len);
+            }
+        }
+    }
+
+    #[test]
+    fn watch_event_matches_parent_dir_target_and_ignores_unrelated_files() {
+        let dir = std::env::temp_dir().join(format!("nesting-check-watch-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let calc = dir.join("calc.toml");
+        let other = dir.join("unrelated.txt");
+        let tmp = dir.join(".calc.toml.tmp.1.0");
+        let rcd_csv = dir.join("rcd_dev1.csv");
+        let other_csv = dir.join("notes.csv");
+
+        assert!(watch_event_matches(&calc, Some(&calc), None));
+        assert!(!watch_event_matches(&other, Some(&calc), None));
+        assert!(!watch_event_matches(&tmp, Some(&calc), None));
+        assert!(watch_event_matches(&rcd_csv, None, Some(&dir)));
+        assert!(!watch_event_matches(&other_csv, None, Some(&dir)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_quickfix_preserves_comments_leaves_no_tmp_and_supports_double() {
+        let dir =
+            std::env::temp_dir().join(format!("nesting-check-quickfix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let calc_path = dir.join("calc.toml");
+        let original = "\
+# 顶部注释
+[[rules]]
+kks_calc = \"R1\"
+data_type = \"bad_type\"
+expression = \"a + 1\"
+";
+        std::fs::write(&calc_path, original).expect("写入测试 calc.toml");
+
+        apply_quickfix_data_type_file(&calc_path, "R1", 2, "double").expect("quickfix 应成功");
+        let updated = std::fs::read_to_string(&calc_path).expect("读取更新后文件");
+        assert!(updated.contains("# 顶部注释"));
+        assert!(updated.contains("data_type = \"double\""));
+
+        // 目录中不应残留临时文件
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["calc.toml"]);
+
+        // 找不到规则时报错且原文件保持完好
+        assert!(apply_quickfix_data_type_file(&calc_path, "MISSING", 0, "float").is_err());
+        assert_eq!(std::fs::read_to_string(&calc_path).unwrap(), updated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforce_depth_threshold_monotonicity_keeps_order_when_any_bound_moves() {
+        let mut t = Thresholds {
+            depth_medium: 6,
+            ..Default::default()
+        }; // 原始 2, 3, 5 → M 拖到 6
+        enforce_depth_threshold_monotonicity(&mut t, 2, 3, 5);
+        assert_eq!((t.depth_medium, t.depth_high, t.depth_critical), (6, 6, 6));
+
+        t.depth_critical = 2;
+        enforce_depth_threshold_monotonicity(&mut t, 6, 6, 6);
+        assert_eq!((t.depth_medium, t.depth_high, t.depth_critical), (2, 2, 2));
+
+        t.depth_high = 4;
+        enforce_depth_threshold_monotonicity(&mut t, 2, 2, 2);
+        assert_eq!((t.depth_medium, t.depth_high, t.depth_critical), (2, 4, 4));
+    }
+
+    #[test]
+    fn cjk_font_candidates_include_linux_fallbacks() {
+        assert!(CJK_FONT_CANDIDATES
+            .iter()
+            .any(|p| p.contains("NotoSansCJK")));
+        assert!(CJK_FONT_CANDIDATES.iter().any(|p| p.contains("wqy")));
+        assert!(CJK_FONT_CANDIDATES.iter().any(|p| p.contains("DroidSans")));
     }
 }

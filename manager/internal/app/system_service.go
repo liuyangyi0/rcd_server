@@ -133,7 +133,7 @@ func (r *Runtime) ImportConfiguration(ctx context.Context, request api.Configura
 	if err != nil {
 		return api.ConfigurationImportResult{}, err
 	}
-	if err := r.routes.ApplyConfiguration(persistedGroups, persistedSources); err != nil {
+	if _, err := r.routes.ApplyConfiguration(persistedGroups, persistedSources); err != nil {
 		return api.ConfigurationImportResult{}, err
 	}
 	for _, policy := range policies {

@@ -28,7 +28,7 @@ func (DPAPIProtector) Protect(_ context.Context, plaintext []byte) ([]byte, erro
 		&entropy,
 		0,
 		nil,
-		windows.CRYPTPROTECT_LOCAL_MACHINE,
+		windows.CRYPTPROTECT_LOCAL_MACHINE|windows.CRYPTPROTECT_UI_FORBIDDEN,
 		&output,
 	); err != nil {
 		return nil, fmt.Errorf("DPAPI protect: %w", err)
@@ -40,7 +40,7 @@ func (DPAPIProtector) Unprotect(_ context.Context, ciphertext []byte) ([]byte, e
 	input := blobFromBytes(ciphertext)
 	entropy := blobFromBytes(machineEntropy)
 	var output windows.DataBlob
-	if err := windows.CryptUnprotectData(&input, nil, &entropy, 0, nil, 0, &output); err != nil {
+	if err := windows.CryptUnprotectData(&input, nil, &entropy, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &output); err != nil {
 		return nil, fmt.Errorf("DPAPI unprotect: %w", err)
 	}
 	return copyAndFree(&output)
@@ -55,11 +55,16 @@ func blobFromBytes(value []byte) windows.DataBlob {
 }
 
 func copyAndFree(blob *windows.DataBlob) ([]byte, error) {
-	if blob.Data == nil || blob.Size == 0 {
+	if blob.Data == nil {
 		return []byte{}, nil
 	}
 	defer windows.LocalFree(windows.Handle(uintptr(unsafe.Pointer(blob.Data)))) //nolint:errcheck
-	result := make([]byte, int(blob.Size))
-	copy(result, unsafe.Slice(blob.Data, int(blob.Size)))
+	if blob.Size == 0 {
+		return []byte{}, nil
+	}
+	raw := unsafe.Slice(blob.Data, int(blob.Size))
+	result := make([]byte, len(raw))
+	copy(result, raw)
+	clear(raw)
 	return result, nil
 }

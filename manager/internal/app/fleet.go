@@ -350,7 +350,7 @@ func (r *Runtime) applyFleet(ctx context.Context, platform, sourceID string, mac
 	proposed := current
 	proposed.Name, proposed.Endpoint = machine.Name, machine.OPCEndpoint
 	sources := replaceSource(r.routes.Sources(), proposed)
-	err = r.routes.CommitConfiguration(r.routes.Groups(), sources, func() error {
+	_, err = r.routes.CommitConfiguration(r.routes.Groups(), sources, func() error {
 		updated, e := r.repo.ApplyFleetMachine(ctx, platform, current, binding, machine)
 		if e == nil {
 			proposed = updated

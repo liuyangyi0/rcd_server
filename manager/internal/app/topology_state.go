@@ -91,7 +91,7 @@ func (r *Runtime) applyQuarantinedSourceLocked(sourceID string) {
 			sources[i].CatalogState = domain.CatalogConflict
 		}
 	}
-	if err := r.routes.ApplyConfiguration(groups, sources); err != nil {
+	if _, err := r.routes.ApplyConfiguration(groups, sources); err != nil {
 		slog.Error("apply source quarantine to routes", "source_id", sourceID, "error", err)
 	}
 }

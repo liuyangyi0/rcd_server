@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 var migrations = []string{
@@ -291,6 +292,48 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		if err != nil {
 			return fmt.Errorf("apply migration %d: %w", index+1, err)
 		}
+	}
+	return ensureCommandAuditColumns(ctx, db)
+}
+
+func ensureCommandAuditColumns(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin command_audit schema migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(command_audit)`)
+	if err != nil {
+		return fmt.Errorf("inspect command_audit schema: %w", err)
+	}
+	existing := make(map[string]struct{})
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan command_audit column info: %w", err)
+		}
+		existing[strings.ToLower(name)] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate command_audit column info: %w", err)
+	}
+	_ = rows.Close()
+
+	for _, col := range []string{"payload_preview", "response", "client_name", "remote_address"} {
+		if _, ok := existing[col]; ok {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE command_audit ADD COLUMN `+col+` TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add command_audit.%s column: %w", col, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit command_audit schema migration: %w", err)
 	}
 	return nil
 }

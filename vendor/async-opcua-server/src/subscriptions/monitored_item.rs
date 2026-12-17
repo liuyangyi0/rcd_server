@@ -31,6 +31,40 @@ impl From<EventFieldList> for Notification {
     }
 }
 
+fn variants_equal_for_data_change(lhs: Option<&Variant>, rhs: Option<&Variant>) -> bool {
+    match (lhs, rhs) {
+        (Some(a), Some(b)) => variant_equal_for_data_change(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn variant_equal_for_data_change(a: &Variant, b: &Variant) -> bool {
+    match (a, b) {
+        (Variant::Float(x), Variant::Float(y)) => (x.is_nan() && y.is_nan()) || x == y,
+        (Variant::Double(x), Variant::Double(y)) => (x.is_nan() && y.is_nan()) || x == y,
+        (Variant::Variant(x), Variant::Variant(y)) => variant_equal_for_data_change(x, y),
+        (Variant::Array(x), Variant::Array(y)) => {
+            x.value_type == y.value_type
+                && x.dimensions == y.dimensions
+                && x.values.len() == y.values.len()
+                && x.values
+                    .iter()
+                    .zip(y.values.iter())
+                    .all(|(vx, vy)| variant_equal_for_data_change(vx, vy))
+        }
+        (Variant::DataValue(x), Variant::DataValue(y)) => {
+            x.status() == y.status()
+                && variants_equal_for_data_change(x.value.as_ref(), y.value.as_ref())
+                && x.source_timestamp == y.source_timestamp
+                && x.source_picoseconds == y.source_picoseconds
+                && x.server_timestamp == y.server_timestamp
+                && x.server_picoseconds == y.server_picoseconds
+        }
+        _ => a == b,
+    }
+}
+
 fn parse_sampling_interval(int: f64) -> SamplingInterval {
     match int {
         ..0.0 => SamplingInterval::Subscription,
@@ -392,9 +426,9 @@ impl MonitoredItem {
             let discard = self.notification_queue.len() - self.queue_size;
             for _ in 0..discard {
                 if self.discard_oldest {
-                    let _ = self.notification_queue.pop_back();
-                } else {
                     let _ = self.notification_queue.pop_front();
+                } else {
+                    let _ = self.notification_queue.pop_back();
                 }
             }
             // Shrink the queue
@@ -558,7 +592,8 @@ impl MonitoredItem {
                     self.filter_by_sampling_interval(last_dv, &value, from_subscription_tick, now),
                 ),
                 (Some(last_dv), FilterType::None) => (
-                    value.value != last_dv.value || value.status != last_dv.status,
+                    !variants_equal_for_data_change(value.value.as_ref(), last_dv.value.as_ref())
+                        || value.status() != last_dv.status(),
                     self.filter_by_sampling_interval(last_dv, &value, from_subscription_tick, now),
                 ),
                 (None, _) => (true, true),
@@ -1252,6 +1287,76 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn unfiltered_item_treats_nan_to_nan_as_unchanged() {
+        let now = DateTime::now();
+        let mut float_item = new_monitored_item(
+            1,
+            ReadValueId {
+                node_id: NodeId::null(),
+                attribute_id: AttributeId::Value as u32,
+                ..Default::default()
+            },
+            MonitoringMode::Reporting,
+            FilterType::None,
+            SamplingInterval::Zero,
+            true,
+            Some(DataValue::new_now(f32::NAN)),
+        );
+        assert_eq!(float_item.notification_queue.len(), 1);
+        assert!(!float_item.notify_data_value(DataValue::new_now(f32::NAN), &now, false));
+        assert_eq!(float_item.notification_queue.len(), 1);
+        assert!(float_item.notify_data_value(DataValue::new_now(1.5f32), &now, false));
+        assert_eq!(float_item.notification_queue.len(), 2);
+
+        let mut double_item = new_monitored_item(
+            2,
+            ReadValueId {
+                node_id: NodeId::null(),
+                attribute_id: AttributeId::Value as u32,
+                ..Default::default()
+            },
+            MonitoringMode::Reporting,
+            FilterType::None,
+            SamplingInterval::Zero,
+            true,
+            Some(DataValue::new_now(f64::NAN)),
+        );
+        assert!(!double_item.notify_data_value(DataValue::new_now(f64::NAN), &now, false));
+        assert_eq!(double_item.notification_queue.len(), 1);
+        assert!(double_item.notify_data_value(DataValue::new_now(2.5f64), &now, false));
+        assert_eq!(double_item.notification_queue.len(), 2);
+    }
+
+    #[test]
+    fn unfiltered_item_treats_none_and_good_status_as_equal() {
+        let now = DateTime::now();
+        let mut item = new_monitored_item(
+            1,
+            ReadValueId {
+                node_id: NodeId::null(),
+                attribute_id: AttributeId::Value as u32,
+                ..Default::default()
+            },
+            MonitoringMode::Reporting,
+            FilterType::None,
+            SamplingInterval::Zero,
+            true,
+            Some(DataValue::value_only(42u32)),
+        );
+        assert_eq!(item.notification_queue.len(), 1);
+
+        let mut explicit_good = DataValue::value_only(42u32);
+        explicit_good.status = Some(StatusCode::Good);
+        assert!(!item.notify_data_value(explicit_good, &now, false));
+        assert_eq!(item.notification_queue.len(), 1);
+
+        let mut bad = DataValue::value_only(42u32);
+        bad.status = Some(StatusCode::BadNoCommunication);
+        assert!(item.notify_data_value(bad, &now, false));
+        assert_eq!(item.notification_queue.len(), 2);
+    }
+
+    #[test]
     fn monitored_item_delayed_sample() {
         let start = Utc::now();
         let mut item = new_monitored_item(
@@ -1313,5 +1418,114 @@ pub(super) mod tests {
         assert!(item.maybe_enqueue_skipped_value(&t.into()));
         assert_eq!(item.notification_queue.len(), 1);
         assert!(item.sample_skipped_data_value.is_none());
+    }
+
+    #[tokio::test]
+    async fn modify_shrinks_queue_respecting_discard_oldest_order() {
+        use opcua_nodes::DefaultTypeTree;
+        use opcua_types::{
+            ExtensionObject, MonitoredItemModifyRequest, MonitoringParameters, TimestampsToReturn,
+        };
+
+        use crate::{
+            diagnostics::NamespaceMetadata, node_manager::memory::simple_node_manager,
+            ServerBuilder,
+        };
+
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_monitored_item_modify_test_{}",
+            std::process::id()
+        ));
+        let (_server, handle) = ServerBuilder::new_anonymous("mi-modify-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:mi-modify-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build");
+
+        let make_populated_item = || {
+            let mut item = new_monitored_item(
+                1,
+                ReadValueId {
+                    node_id: NodeId::null(),
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                MonitoringMode::Reporting,
+                FilterType::None,
+                SamplingInterval::Zero,
+                true,
+                Some(DataValue::value_only(0i32)),
+            );
+            let now = DateTime::now();
+            for v in 1..5i32 {
+                assert!(item.notify_data_value(DataValue::value_only(v), &now, false));
+            }
+            assert_eq!(item.notification_queue.len(), 5);
+            item
+        };
+
+        let drain_values = |item: &mut MonitoredItem| -> Vec<i32> {
+            item.notification_queue
+                .drain(..)
+                .map(|n| match n {
+                    Notification::MonitoredItemNotification(m) => match m.value.value {
+                        Some(Variant::Int32(v)) => v,
+                        other => panic!("unexpected value: {other:?}"),
+                    },
+                    other => panic!("unexpected notification: {other:?}"),
+                })
+                .collect()
+        };
+
+        let type_tree = DefaultTypeTree::new();
+
+        // discard_oldest == true must pop oldest values from front, keeping [3, 4].
+        let mut item_discard_oldest = make_populated_item();
+        let (_, status) = item_discard_oldest.modify(
+            handle.info(),
+            TimestampsToReturn::Both,
+            &MonitoredItemModifyRequest {
+                monitored_item_id: 1,
+                requested_parameters: MonitoringParameters {
+                    client_handle: 1,
+                    sampling_interval: 0.0,
+                    filter: ExtensionObject::null(),
+                    queue_size: 2,
+                    discard_oldest: true,
+                },
+            },
+            &type_tree,
+        );
+        assert_eq!(status, StatusCode::Good);
+        assert_eq!(drain_values(&mut item_discard_oldest), vec![3, 4]);
+
+        // discard_oldest == false must pop newest values from back, keeping [0, 1].
+        let mut item_discard_newest = make_populated_item();
+        let (_, status) = item_discard_newest.modify(
+            handle.info(),
+            TimestampsToReturn::Both,
+            &MonitoredItemModifyRequest {
+                monitored_item_id: 1,
+                requested_parameters: MonitoringParameters {
+                    client_handle: 1,
+                    sampling_interval: 0.0,
+                    filter: ExtensionObject::null(),
+                    queue_size: 2,
+                    discard_oldest: false,
+                },
+            },
+            &type_tree,
+        );
+        assert_eq!(status, StatusCode::Good);
+        assert_eq!(drain_values(&mut item_discard_newest), vec![0, 1]);
     }
 }

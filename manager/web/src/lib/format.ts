@@ -2,11 +2,11 @@ export function formatNumber(value: number): string {
   return new Intl.NumberFormat('zh-CN').format(value);
 }
 
-export function formatRelativeTime(value?: string): string {
+export function formatRelativeTime(value?: string, nowMs = Date.now()): string {
   if (!value) return '—';
   const parsed = new Date(value).getTime();
   if (!Number.isFinite(parsed)) return value;
-  const seconds = Math.max(0, Math.round((Date.now() - parsed) / 1000));
+  const seconds = Math.max(0, Math.round((nowMs - parsed) / 1000));
   if (seconds < 5) return '刚刚';
   if (seconds < 60) return `${seconds} 秒前`;
   const minutes = Math.round(seconds / 60);
@@ -56,4 +56,26 @@ export function shortClientName(value: string): string {
     const tail = trimmed.split(/[\\/]/).filter(Boolean).pop() ?? trimmed;
     return tail.length > 36 ? `${tail.slice(0, 33)}…` : tail;
   }
+}
+
+export function formatDurationCompact(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '—';
+  const total = Math.floor(seconds);
+  if (total < 60) return `${total} 秒`;
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (hours > 0) return `${hours} 小时 ${minutes} 分`;
+  const secs = total % 60;
+  return secs > 0 ? `${minutes} 分 ${secs} 秒` : `${minutes} 分`;
+}
+
+export function elapsedSecondsSince(value?: string, endValue?: string, nowMs = Date.now()): number | undefined {
+  if (!value) return undefined;
+  const start = new Date(value).getTime();
+  if (!Number.isFinite(start)) return undefined;
+  const end = endValue ? new Date(endValue).getTime() : nowMs;
+  if (!Number.isFinite(end)) return undefined;
+  return Math.max(0, Math.round((end - start) / 1000));
 }

@@ -111,11 +111,11 @@ func TestBindingsChangeRequiresNoSessionButAllowsUnchangedFallbackDefault(t *tes
 	}
 	_, _ = table.OpenSession("s")
 	source.GroupBindings = []GroupBinding{{GroupID: "one", PortID: "p", DeviceID: "1"}}
-	if err := table.ApplyConfiguration(groups, []Source{source}); !errors.Is(err, ErrGroupInUse) {
+	if _, err := table.ApplyConfiguration(groups, []Source{source}); !errors.Is(err, ErrGroupInUse) {
 		t.Fatalf("binding changed with session: %v", err)
 	}
 	table.CloseSession("s")
-	if err := table.ApplyConfiguration(groups, []Source{source}); err != nil {
+	if _, err := table.ApplyConfiguration(groups, []Source{source}); err != nil {
 		t.Fatalf("unused binding change with fallback default: %v", err)
 	}
 }

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use crate::calc_engine::config::{normalize_data_type, CalcDataType};
 use crate::csv_parser::{BitIndex, Record};
 use crate::model::Value;
 
@@ -193,25 +194,33 @@ pub fn parse_status(data: &[u8], records: &[Record]) -> HashMap<String, Value> {
                 ((data[byte_index] >> (*bit as usize)) & 1) as u32
             }
             BitIndex::Range(range) => {
-                let total_bits = (data.len() * 8) as u32;
                 let start_bit = *range.start();
                 let end_bit = *range.end();
 
-                if start_bit > end_bit || end_bit >= total_bits {
+                if start_bit > end_bit {
                     continue;
                 }
 
-                let start_byte = byte_index + (start_bit / 8) as usize;
-                let end_byte = byte_index + (end_bit / 8) as usize;
+                let start_byte = match byte_index.checked_add((start_bit / 8) as usize) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let end_byte = match byte_index.checked_add((end_bit / 8) as usize) {
+                    Some(v) => v,
+                    None => continue,
+                };
 
                 if end_byte >= data.len() {
                     continue;
                 }
 
-                let num_bits = end_bit - start_bit + 1;
-                if num_bits > 32 {
-                    continue;
-                }
+                let num_bits = match end_bit
+                    .checked_sub(start_bit)
+                    .and_then(|diff| diff.checked_add(1))
+                {
+                    Some(v) if v <= 32 => v,
+                    _ => continue,
+                };
 
                 let mut combined = 0u64;
                 for (i, byte) in data.iter().enumerate().take(end_byte + 1).skip(start_byte) {
@@ -223,7 +232,28 @@ pub fn parse_status(data: &[u8], records: &[Record]) -> HashMap<String, Value> {
                     }
                 }
 
-                let bit_offset = start_bit % 8;
+                let bit_offset = if record.byte_order == 1 && start_byte < end_byte {
+                    // 跨字节大端采用 MSB-0 位流偏移；单字节维持与 Single(bit) 一致的 LSB-0 位编号。
+                    let total_span_bits = match end_byte
+                        .checked_sub(start_byte)
+                        .and_then(|diff| diff.checked_add(1))
+                        .and_then(|bytes| u32::try_from(bytes).ok())
+                        .and_then(|bytes| bytes.checked_mul(8))
+                    {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    match total_span_bits
+                        .checked_sub(start_bit % 8)
+                        .and_then(|v| v.checked_sub(num_bits))
+                    {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                } else {
+                    start_bit % 8
+                };
+
                 let mask = if num_bits == 32 {
                     u32::MAX as u64
                 } else {
@@ -233,11 +263,12 @@ pub fn parse_status(data: &[u8], records: &[Record]) -> HashMap<String, Value> {
             }
         };
 
-        let value = match record.type_.as_str() {
-            "uint" => Value::UInt(raw_value),
-            "bool" => Value::Bool(raw_value != 0),
-            "float" => Value::Float(raw_value as f32 / 100.0),
-            _ => continue,
+        let value = match normalize_data_type(record.type_.trim()) {
+            Some(CalcDataType::UInt) => Value::UInt(raw_value),
+            Some(CalcDataType::Bool) => Value::Bool(raw_value != 0),
+            Some(CalcDataType::Float) => Value::Float(raw_value as f32 / 100.0),
+            Some(CalcDataType::Double) => Value::Double(raw_value as f64 / 100.0),
+            None => continue,
         };
 
         results.insert(record.kks.clone(), value);
@@ -253,10 +284,10 @@ pub fn find_double_zero(buffer: &[u8]) -> Option<usize> {
 
 /// 十六进制字符串转字节数组。
 pub fn hex_str_to_bytes(hex_str: &str) -> Result<Vec<u8>, String> {
-    // 后续按两个字节切片；先拒绝非 ASCII，既保证切片一定落在 UTF-8
-    // 字符边界上，也避免把全角数字等看起来相似的字符当成十六进制输入。
-    if !hex_str.is_ascii() {
-        return Err("Hex 字符串只能包含 ASCII 字符".to_string());
+    // 先校验全部字节都是 ASCII 十六进制字符：既保证后续 2 字节切片落在 UTF-8
+    // 字符边界上，也拒绝 "+A" 这类 u8::from_str_radix 会接受的带符号串。
+    if !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Hex 字符串只能包含 ASCII 十六进制字符".to_string());
     }
     if hex_str.len() % 2 != 0 {
         return Err("Hex 字符串长度不是偶数".to_string());
@@ -358,7 +389,9 @@ mod tests {
             for payload in [[0x01, 0x03, 0x00, 0x0A], [0xFF; 4]] {
                 let mut frame = [0x00, 0x00, 0x04, variable_byte, 0, 0, 0, 0, 0];
                 frame[4..8].copy_from_slice(&payload);
-                frame[8] = frame[..8].iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+                frame[8] = frame[..8]
+                    .iter()
+                    .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
                 let expected = if payload == [0xFF; 4] {
                     StationVersionResponse::LegacyRussian { payload }
                 } else {
@@ -579,6 +612,72 @@ mod tests {
         assert_eq!(result.get("K1"), Some(&Value::Float(5.0)));
     }
 
+    #[test]
+    fn parse_status_range_big_endian_multibyte_unaligned_msb0() {
+        // 2 字节非对齐大端: [0xAB, 0xCD] = 0xABCD
+        // 0..=11: total_span_bits=16, offset=16-0-12=4 → 0xABC
+        // 4..=15: total_span_bits=16, offset=16-4-12=0 → 0xBCD
+        let data2 = [0xAB, 0xCD];
+        let records2 = vec![
+            make_record("HIGH12", "uint", 1, BitIndex::Range(0..=11), 1),
+            make_record("LOW12", "uint", 1, BitIndex::Range(4..=15), 1),
+        ];
+        let res2 = parse_status(&data2, &records2);
+        assert_eq!(res2.get("HIGH12"), Some(&Value::UInt(0xABC)));
+        assert_eq!(res2.get("LOW12"), Some(&Value::UInt(0xBCD)));
+
+        // 跨 5 字节 32 位非对齐大端: [0x12, 0x34, 0x56, 0x78, 0x9A]
+        // 4..=35: total_span_bits=40, offset=40-4-32=4 → 0x2345_6789
+        let data5 = [0x12, 0x34, 0x56, 0x78, 0x9A];
+        let records5 = vec![make_record("U32_BE", "uint", 1, BitIndex::Range(4..=35), 1)];
+        let res5 = parse_status(&data5, &records5);
+        assert_eq!(res5.get("U32_BE"), Some(&Value::UInt(0x2345_6789)));
+    }
+
+    #[test]
+    fn parse_status_single_byte_range_with_lh1_stays_lsb0_consistent_with_single_bit() {
+        // 对应生产 CSV 第 1 字节布局: READY=7, CONFIGURATION=4.6 (LH=1), CONTROLLER_KIND=0.3 (LH=1)
+        // 0b1_101_0011 = 0xD3 → READY=true, CONFIGURATION=5, CONTROLLER_KIND=3
+        let data = [0b1101_0011];
+        let records = vec![
+            make_record("READY", "bool", 1, BitIndex::Single(7), 1),
+            make_record("CONFIGURATION", "uint", 1, BitIndex::Range(4..=6), 1),
+            make_record("CONTROLLER_KIND", "uint", 1, BitIndex::Range(0..=3), 1),
+        ];
+        let res = parse_status(&data, &records);
+        assert_eq!(res.get("READY"), Some(&Value::Bool(true)));
+        assert_eq!(res.get("CONFIGURATION"), Some(&Value::UInt(0b101)));
+        assert_eq!(res.get("CONTROLLER_KIND"), Some(&Value::UInt(0b0011)));
+
+        // SL1(0.3, LH=1) 与 SL2(4.7, LH=1) 分别取低半字节与高半字节
+        let sl_data = [0xAB];
+        let sl_records = vec![
+            make_record("SL1", "uint", 1, BitIndex::Range(0..=3), 1),
+            make_record("SL2", "uint", 1, BitIndex::Range(4..=7), 1),
+        ];
+        let sl_res = parse_status(&sl_data, &sl_records);
+        assert_eq!(sl_res.get("SL1"), Some(&Value::UInt(0xB)));
+        assert_eq!(sl_res.get("SL2"), Some(&Value::UInt(0xA)));
+    }
+
+    #[test]
+    fn parse_status_supports_normalized_data_type_aliases() {
+        let data = [0xF4, 0x01]; // 500 (little-endian)
+        let records = vec![
+            make_record("U", "UINT32", 1, BitIndex::Range(0..=15), 0),
+            make_record("B", " boolean ", 1, BitIndex::Single(2), 0),
+            make_record("F", " f32 ", 1, BitIndex::Range(0..=15), 0),
+            make_record("D", "double", 1, BitIndex::Range(0..=15), 0),
+            make_record("BAD", "text", 1, BitIndex::Range(0..=15), 0),
+        ];
+        let res = parse_status(&data, &records);
+        assert_eq!(res.get("U"), Some(&Value::UInt(500)));
+        assert_eq!(res.get("B"), Some(&Value::Bool(true)));
+        assert_eq!(res.get("F"), Some(&Value::Float(5.0)));
+        assert_eq!(res.get("D"), Some(&Value::Double(5.0)));
+        assert!(!res.contains_key("BAD"));
+    }
+
     // ---- find_double_zero ----
 
     #[test]
@@ -644,5 +743,12 @@ mod tests {
     fn hex_str_to_bytes_rejects_fullwidth_hex_characters() {
         assert!(hex_str_to_bytes("ＦＦ").is_err());
         assert!(hex_str_to_bytes("１２").is_err());
+    }
+
+    #[test]
+    fn hex_str_to_bytes_rejects_signed_or_whitespace_prefixed_tokens() {
+        assert!(hex_str_to_bytes("+A+1").is_err());
+        assert!(hex_str_to_bytes("-1").is_err());
+        assert!(hex_str_to_bytes(" 0A").is_err());
     }
 }

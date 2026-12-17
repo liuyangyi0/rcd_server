@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"rcd_manager/internal/api"
@@ -27,6 +28,9 @@ import (
 // RunProgram starts the lower clients, upper OPC UA server and embedded web
 // console, and keeps them alive until ctx is cancelled or a listener fails.
 func RunProgram(ctx context.Context, cfg config.Config) error {
+	return RunProgramWithReady(ctx, cfg, nil)
+}
+func RunProgramWithReady(ctx context.Context, cfg config.Config, onReady func()) error {
 	localBindings, err := localnet.LoadBindings(cfg.LocalBindingsFile)
 	if err != nil {
 		return fmt.Errorf("load local endpoint identities: %w", err)
@@ -111,6 +115,7 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 		_ = upstream.Close()
 		return fmt.Errorf("reconcile initial upstream catalog: %w", err)
 	}
+	runtime.SetSessionClientInfoHandler(upstream.SessionClientInfo)
 	runtime.SetSessionViewHandler(func() map[string]api.SessionView {
 		views := make(map[string]api.SessionView)
 		for _, session := range upstream.Sessions() {
@@ -135,9 +140,23 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 		return views
 	})
 
-	runContext, cancel := context.WithCancel(ctx)
+	httpListener, err := net.Listen("tcp", cfg.HTTPListen)
+	if err != nil {
+		_ = upstream.Close()
+		return fmt.Errorf("listen HTTP %s: %w", cfg.HTTPListen, err)
+	}
+	opcListener, err := upstream.Listen()
+	if err != nil {
+		_ = httpListener.Close()
+		_ = upstream.Close()
+		return err
+	}
+
+	runContext, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := runtime.Start(runContext); err != nil {
+		_ = opcListener.Close()
+		_ = httpListener.Close()
 		_ = upstream.Close()
 		return err
 	}
@@ -159,7 +178,7 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 	mux.Handle("/metrics", apiHandler)
 	mux.Handle("/", webassets.Handler())
 	httpServer := &http.Server{
-		Addr: cfg.HTTPListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+		Addr: cfg.HTTPListen, Handler: withAllowedHosts(cfg.HTTPAllowedHosts, withSecurityHeaders(mux)), ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20,
 	}
 
@@ -168,10 +187,13 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 		err  error
 	}
 	results := make(chan serverResult, 2)
-	go func() { results <- serverResult{name: "http", err: httpServer.ListenAndServe()} }()
-	go func() { results <- serverResult{name: "opc", err: upstream.ListenAndServe()} }()
-	logger.Info("RCD Manager started", "opc_endpoint", endpoint, "http_listen", cfg.HTTPListen,
-		"version", build.Version, "commit", build.Commit)
+	go func() { results <- serverResult{name: "http", err: httpServer.Serve(httpListener)} }()
+	go func() { results <- serverResult{name: "opc", err: upstream.Serve(runContext, opcListener)} }()
+	if onReady != nil {
+		onReady()
+	}
+	logger.Info("RCD Manager started", "opc_endpoint", endpoint, "opc_listen", opcListener.Addr().String(),
+		"http_listen", httpListener.Addr().String(), "version", build.Version, "commit", build.Commit)
 
 	var runErr error
 	select {
@@ -236,4 +258,68 @@ func advertisedEndpoint(listen, advertisedHost string) (string, error) {
 	}
 	host := net.JoinHostPort(advertisedHost, port)
 	return (&url.URL{Scheme: "opc.tcp", Host: host}).String(), nil
+}
+
+func withAllowedHosts(allowedHosts []string, next http.Handler) http.Handler {
+	if len(allowedHosts) == 0 {
+		return next
+	}
+	allowedHostOnly := make(map[string]struct{}, len(allowedHosts))
+	allowedHostPort := make(map[string]struct{}, len(allowedHosts))
+	for _, entry := range allowedHosts {
+		normalized, hasPort := normalizeAllowedHost(entry)
+		if normalized == "" {
+			continue
+		}
+		if hasPort {
+			allowedHostPort[normalized] = struct{}{}
+		} else {
+			allowedHostOnly[normalized] = struct{}{}
+		}
+	}
+	if len(allowedHostOnly) == 0 && len(allowedHostPort) == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqFull, hasPort := normalizeAllowedHost(r.Host)
+		reqHost := reqFull
+		if hasPort {
+			if host, _, err := net.SplitHostPort(strings.TrimSpace(r.Host)); err == nil {
+				reqHost = strings.ToLower(strings.Trim(host, "[]"))
+			}
+		}
+		if _, ok := allowedHostOnly[reqHost]; ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if hasPort {
+			if _, ok := allowedHostPort[reqFull]; ok {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		http.Error(w, "host not allowed", http.StatusForbidden)
+	})
+}
+
+func normalizeAllowedHost(raw string) (normalized string, hasPort bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if host, port, err := net.SplitHostPort(trimmed); err == nil && port != "" {
+		return strings.ToLower(strings.Trim(host, "[]")) + ":" + port, true
+	}
+	return strings.ToLower(strings.Trim(trimmed, "[]")), false
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := w.Header()
+		headers.Set("X-Frame-Options", "DENY")
+		headers.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+		headers.Set("X-Content-Type-Options", "nosniff")
+		headers.Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
 }

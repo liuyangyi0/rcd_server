@@ -475,10 +475,13 @@ impl MessageHandler {
             ack_results: None,
             deadline: now_instant + std::time::Duration::from_millis(timeout),
         };
-        match self
-            .subscriptions
-            .enqueue_publish_request(data.session_id, &now, now_instant, req)
-        {
+        match self.subscriptions.enqueue_publish_request(
+            data.session_id,
+            &now,
+            now_instant,
+            req,
+            &self.info,
+        ) {
             Ok(_) => HandleMessageResult::PublishResponse(PendingPublishRequest {
                 request_id: data.request_id,
                 request_handle: data.request_handle,

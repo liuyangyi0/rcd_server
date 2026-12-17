@@ -9,11 +9,12 @@ import (
 type CatalogConflictKind string
 
 const (
-	ConflictDuplicateNode   CatalogConflictKind = "DuplicateNode"
-	ConflictCrossGroup      CatalogConflictKind = "CrossGroupDuplicate"
-	ConflictTypeMismatch    CatalogConflictKind = "TypeMismatch"
-	ConflictMethodSignature CatalogConflictKind = "MethodSignature"
-	ConflictCommandVariable CatalogConflictKind = "CommandVariable"
+	ConflictDuplicateNode    CatalogConflictKind = "DuplicateNode"
+	ConflictCrossGroup       CatalogConflictKind = "CrossGroupDuplicate"
+	ConflictTypeMismatch     CatalogConflictKind = "TypeMismatch"
+	ConflictMethodSignature  CatalogConflictKind = "MethodSignature"
+	ConflictCommandVariable  CatalogConflictKind = "CommandVariable"
+	ConflictUpstreamRejected CatalogConflictKind = "UpstreamRejected"
 )
 
 type CatalogConflictDetail struct {
