@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,17 +152,20 @@ func TestRuntimeRetriesQueuedStatusEventsAndAlarms(t *testing.T) {
 	disconnected := opc.LowerStatus{SourceID: "source-a", Connection: opc.ConnectionDisconnected,
 		Session: opc.SessionInactive, Subscription: opc.SubscriptionInactive, Catalog: domain.CatalogReady,
 		LastError: "temporary outage", UpdatedAt: now}
+	runtime.mu.Lock()
+	runtime.statuses["source-a"] = disconnected
+	runtime.mu.Unlock()
 	runtime.statusPersistMu.Lock()
 	runtime.dirtySourceEvents = append(runtime.dirtySourceEvents, domain.SourceEvent{SourceID: "source-a", Kind: "connection",
 		Previous: string(opc.ConnectionConnected), Current: string(opc.ConnectionDisconnected), Message: disconnected.LastError, OccurredAt: now})
-	runtime.dirtyAlarmStatuses["source-a"] = disconnected
+	runtime.markDirtyAlarmLocked("source-a")
 	runtime.statusPersistMu.Unlock()
 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	runtime.retryDirtyStatuses(canceled)
 	runtime.statusPersistMu.Lock()
-	queuedEvents, queuedAlarms := len(runtime.dirtySourceEvents), len(runtime.dirtyAlarmStatuses)
+	queuedEvents, queuedAlarms := len(runtime.dirtySourceEvents), len(runtime.dirtyAlarmGen)
 	runtime.statusPersistMu.Unlock()
 	if queuedEvents != 1 || queuedAlarms != 1 {
 		t.Fatalf("canceled retry lost durable work: events=%d alarms=%d", queuedEvents, queuedAlarms)
@@ -170,7 +176,7 @@ func TestRuntimeRetriesQueuedStatusEventsAndAlarms(t *testing.T) {
 
 	runtime.retryDirtyStatuses(context.Background())
 	runtime.statusPersistMu.Lock()
-	queuedEvents, queuedAlarms = len(runtime.dirtySourceEvents), len(runtime.dirtyAlarmStatuses)
+	queuedEvents, queuedAlarms = len(runtime.dirtySourceEvents), len(runtime.dirtyAlarmGen)
 	runtime.statusPersistMu.Unlock()
 	if queuedEvents != 0 || queuedAlarms != 0 {
 		t.Fatalf("successful retry retained durable work: events=%d alarms=%d", queuedEvents, queuedAlarms)
@@ -555,7 +561,7 @@ func TestRuntimePinnedWriteAcceptsTerminalAckAfterCatalogConflict(t *testing.T) 
 			sources[index].CatalogState = domain.CatalogConflict
 		}
 	}
-	if err := runtime.routes.ApplyConfiguration(groups, sources); err != nil {
+	if _, err := runtime.routes.ApplyConfiguration(groups, sources); err != nil {
 		t.Fatal(err)
 	}
 	runtime.mu.Lock()
@@ -747,9 +753,10 @@ func TestRuntimeDeleteGroupResolvesDisconnectedSourceAlarms(t *testing.T) {
 	disconnected := opc.LowerStatus{SourceID: "source-a", Connection: opc.ConnectionDisconnected,
 		Session: opc.SessionInactive, Subscription: opc.SubscriptionInactive, Catalog: domain.CatalogConflict,
 		LastError: "connection lost"}
-	runtime.statusPersistMu.Lock()
-	runtime.dirtyAlarmStatuses["source-a"] = disconnected
-	runtime.statusPersistMu.Unlock()
+	runtime.mu.Lock()
+	runtime.statuses["source-a"] = disconnected
+	runtime.mu.Unlock()
+	runtime.markDirtyAlarm("source-a")
 	runtime.retryDirtyStatuses(context.Background())
 	if err := runtime.DeleteGroup(context.Background(), "line", 2); err != nil {
 		t.Fatal(err)
@@ -1398,6 +1405,1474 @@ func TestRuntimeRetriesFailedUpstreamReconciliation(t *testing.T) {
 	}
 }
 
+func TestRuntimeCatalogConflictSelfHealsAfterRemovingBadNode(t *testing.T) {
+	ctx := context.Background()
+	t.Run("cross-group duplicate recovers automatically", func(t *testing.T) {
+		runtime := seededRuntime(t)
+		if _, err := runtime.CreateGroup(ctx, api.GroupMutation{ID: "line-2", Name: "Line 2"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtime.CreateSource(ctx, api.SourceMutation{
+			ID: "source-c", GroupID: "line-2", Name: "Source C", Endpoint: "opc.tcp://127.0.0.1:4842",
+			SecurityPolicy: "None", SecurityMode: "None", Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Introduce cross-group duplicate KKS001.
+		runtime.OnCatalog(domain.SourceCatalog{
+			SourceID: "source-c", GroupID: "line-2", DiscoveredAt: time.Now().UTC(),
+			Nodes: []domain.CatalogNode{testNode("KKS001"), testNode("KKS999")},
+		})
+		for _, id := range []string{"source-a", "source-b", "source-c"} {
+			src, err := runtime.GetSource(ctx, id)
+			if err != nil || src.CatalogState != domain.CatalogConflict {
+				t.Fatalf("source %s before heal = %#v err=%v", id, src, err)
+			}
+		}
+		// Downstream removes KKS001 and rediscovers only KKS999.
+		runtime.OnCatalog(domain.SourceCatalog{
+			SourceID: "source-c", GroupID: "line-2", DiscoveredAt: time.Now().UTC().Add(time.Second),
+			Nodes: []domain.CatalogNode{testNode("KKS999")},
+		})
+		srcC, err := runtime.GetSource(ctx, "source-c")
+		if err != nil || srcC.CatalogState != domain.CatalogReady || srcC.LastError != "" {
+			t.Fatalf("source-c after heal = %#v err=%v", srcC, err)
+		}
+		srcA, err := runtime.GetSource(ctx, "source-a")
+		if err != nil || !srcA.CatalogState.Selectable() || srcA.LastError != "" {
+			t.Fatalf("source-a after heal = %#v err=%v", srcA, err)
+		}
+	})
+
+	t.Run("type mismatch recovers automatically", func(t *testing.T) {
+		runtime := seededRuntime(t)
+		bad := testNode("KKS001")
+		bad.DataType = domain.DataTypeUInt32
+		runtime.OnCatalog(domain.SourceCatalog{
+			SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC(),
+			Nodes: []domain.CatalogNode{bad, testNode("KKS002")},
+		})
+		if srcB, _ := runtime.GetSource(ctx, "source-b"); srcB.CatalogState != domain.CatalogConflict {
+			t.Fatalf("source-b did not enter conflict: %#v", srcB)
+		}
+		// Downstream removes mismatched node and rediscovers valid nodes.
+		runtime.OnCatalog(domain.SourceCatalog{
+			SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(time.Second),
+			Nodes: []domain.CatalogNode{testNode("KKS002")},
+		})
+		srcB, err := runtime.GetSource(ctx, "source-b")
+		if err != nil || srcB.CatalogState != domain.CatalogReady || srcB.LastError != "" {
+			t.Fatalf("source-b after heal = %#v err=%v", srcB, err)
+		}
+		srcA, err := runtime.GetSource(ctx, "source-a")
+		if err != nil || !srcA.CatalogState.Selectable() || srcA.LastError != "" {
+			t.Fatalf("source-a after heal = %#v err=%v", srcA, err)
+		}
+	})
+}
+
+func TestRuntimeUpdateSourceResetCatalogHealsConflictAndClearsCacheAndAcks(t *testing.T) {
+	ctx := context.Background()
+	runtime := seededRuntime(t)
+	runtime.OnLowerStatus(connectedStatus("source-b", 1))
+	runtime.OnSample("source-b", testKey("KKS001"), domain.Sample{Type: domain.DataTypeDouble, Value: 12.3, StatusCode: domain.StatusGood, Epoch: 1})
+	primeWriteAck(runtime, "source-b", "COM1", 1)
+
+	bad := testNode("KKS001")
+	bad.DataType = domain.DataTypeUInt32
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC(),
+		Nodes: []domain.CatalogNode{bad},
+	})
+	runtime.retryDirtyStatuses(ctx)
+
+	updated, err := runtime.UpdateSource(ctx, "source-b", 1, api.SourceMutation{
+		ID: "source-b", GroupID: "line", Name: "source-b", Endpoint: "opc.tcp://127.0.0.1:5999",
+		SecurityPolicy: "None", SecurityMode: "None", Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.CatalogState != domain.CatalogDiscovering {
+		t.Fatalf("reset source state = %s", updated.CatalogState)
+	}
+	if _, exists := runtime.cache.Get("source-b", testKey("KKS001")); exists {
+		t.Fatal("resetCatalog did not clear source-b sample cache")
+	}
+	runtime.mu.RLock()
+	_, hasAckSeq := runtime.ackSequences["source-b\x00COM1"]
+	_, hasAckEpoch := runtime.ackEpochs["source-b\x00COM1"]
+	runtime.mu.RUnlock()
+	if hasAckSeq || hasAckEpoch {
+		t.Fatalf("resetCatalog did not clear ack state: seq=%v epoch=%v", hasAckSeq, hasAckEpoch)
+	}
+	runtime.retryDirtyStatuses(ctx)
+	srcA, err := runtime.GetSource(ctx, "source-a")
+	if err != nil || !srcA.CatalogState.Selectable() || srcA.LastError != "" {
+		t.Fatalf("peer source-a did not recover after reset: %#v err=%v", srcA, err)
+	}
+	alarms, err := runtime.ListAlarms(ctx, api.PageRequest{SourceID: "source-a", Status: string(domain.AlarmOpen), Limit: 10})
+	if err != nil || alarms.Total != 0 {
+		t.Fatalf("peer source-a catalog alarm stayed open: %#v err=%v", alarms, err)
+	}
+}
+
+func TestValidateCatalogsPreservesCrossGroupNodeWhitespace(t *testing.T) {
+	catalogs := map[string]domain.SourceCatalog{
+		"a": {SourceID: "a", GroupID: "g1", State: domain.CatalogReady, Nodes: []domain.CatalogNode{testNode("KKS")}},
+		"b": {SourceID: "b", GroupID: "g2", State: domain.CatalogReady, Nodes: []domain.CatalogNode{testNode("KKS ")}},
+	}
+	index, states, conflicts, err := validateCatalogs(catalogs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conflicts != 0 || states["a"] != domain.CatalogReady || states["b"] != domain.CatalogReady || len(index.points) != 2 {
+		t.Fatalf("whitespace identifiers falsely conflicted: conflicts=%d states=%#v points=%d", conflicts, states, len(index.points))
+	}
+}
+
+func TestIsolateRejectedCatalogDoesNotPolluteHealthyPeerSources(t *testing.T) {
+	runtime := seededRuntime(t)
+	rejectNext := false
+	if err := runtime.SetCatalogHandlers(
+		func(domain.CatalogUnion, []domain.Group, []domain.Source) error {
+			if rejectNext {
+				return errors.New("upstream preflight rejected candidate")
+			}
+			return nil
+		},
+		nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	rejectNext = true
+	// Candidate mismatches source-b's KKS002 (so candidate states mark source-b
+	// CatalogConflict) AND is rejected by upstream preflight.
+	badKKS2 := testNode("KKS002")
+	badKKS2.DataType = domain.DataTypeUInt32
+	base := []domain.CatalogNode{testNode("KKS001"), testStringNode("COM1_Send"), testMethodNode("COM1_SendCommand")}
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-a", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(time.Second),
+		Nodes: append(append([]domain.CatalogNode(nil), base...), badKKS2),
+	})
+	srcA, _ := sourceByID(runtime.routes.Sources(), "source-a")
+	srcB, _ := sourceByID(runtime.routes.Sources(), "source-b")
+	if srcA.CatalogState != domain.CatalogConflict {
+		t.Fatalf("rejected source-a state = %s, want CatalogConflict", srcA.CatalogState)
+	}
+	if !srcB.CatalogState.Selectable() {
+		t.Fatalf("healthy peer source-b polluted by rejected candidate: %#v", srcB)
+	}
+}
+
+func TestUnexpectedLowerRunExitPreservesEpochAndMarksDisconnected(t *testing.T) {
+	runtime := seededRuntime(t)
+	exited := make(chan struct{})
+	runtime.options.LowerFactory = func(cfg opc.LowerConfig, sink opc.LowerSink) (opc.LowerClient, error) {
+		if cfg.Source.ID == "source-a" {
+			return &failingAfterEpochLowerClient{sink: sink, epoch: 5, exited: exited}, nil
+		}
+		return &contextLowerClient{}, nil
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.Close)
+	<-exited
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		status, ok := runtime.LowerStatus("source-a")
+		if ok && status.Connection == opc.ConnectionDisconnected && strings.Contains(status.LastError, "unexpected lower crash") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	status, _ := runtime.LowerStatus("source-a")
+	t.Fatalf("unexpected lower exit dropped disconnect event: %#v", status)
+}
+
+func TestLastDataOnlyStatusTickEmitsSourceSampleEvent(t *testing.T) {
+	runtime := seededRuntime(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := runtime.broker.Subscribe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	stable := connectedStatus("source-a", 1)
+	runtime.OnLowerStatus(stable)
+	first := <-sub.Events
+	if first.Type != "source.status" {
+		t.Fatalf("initial event type = %q, want source.status", first.Type)
+	}
+	runtime.mu.Lock()
+	runtime.lastSampleEventAt = time.Now().UTC().Add(-2 * time.Second)
+	runtime.mu.Unlock()
+	tick := stable
+	tick.LastDataAt = time.Now().UTC()
+	tick.UpdatedAt = tick.LastDataAt
+	runtime.OnLowerStatus(tick)
+	select {
+	case event := <-sub.Events:
+		if event.Type != "source.sample" {
+			t.Fatalf("LastDataAt-only tick event type = %q, want source.sample", event.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing source.sample event for LastDataAt-only tick")
+	}
+}
+
+func TestListPointsSourceIDDoesNotHijackRouteAndStatusFilterSkipsMethods(t *testing.T) {
+	runtime := seededRuntime(t)
+	now := time.Now().UTC()
+	runtime.OnLowerStatus(connectedStatus("source-a", 1))
+	runtime.OnLowerStatus(connectedStatus("source-b", 1))
+	runtime.OnSample("source-a", testKey("KKS001"), domain.Sample{Type: domain.DataTypeDouble, Value: 11.0, StatusCode: domain.StatusGood, SourceTimestamp: now, Epoch: 1})
+	runtime.OnSample("source-a", testKey("COM1_Send"), domain.Sample{Type: domain.DataTypeString, Value: "1", StatusCode: domain.StatusGood, SourceTimestamp: now, Epoch: 1})
+	runtime.OnSample("source-b", testKey("KKS001"), domain.Sample{Type: domain.DataTypeDouble, Value: 99.0, StatusCode: domain.StatusGood, SourceTimestamp: now, Epoch: 1})
+
+	// SourceID filters membership only; route still comes from group's DefaultSourceID (source-a).
+	page, err := runtime.ListPoints(context.Background(), api.PageRequest{GroupID: "line", SourceID: "source-b", Query: "KKS001", Limit: 10})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("page=%#v err=%v", page, err)
+	}
+	if page.Items[0].SelectedSourceID != "source-a" || page.Items[0].Sample.Value != 11.0 {
+		t.Fatalf("source_id hijacked sample routing: %#v", page.Items[0])
+	}
+
+	// Filtering by Status=Bad must skip Method nodes (COM1_SendCommand).
+	badPage, err := runtime.ListPoints(context.Background(), api.PageRequest{GroupID: "line", SourceID: "source-a", Status: "Bad", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range badPage.Items {
+		if item.Node.Class == domain.NodeClassMethod {
+			t.Fatalf("Method node reported as Bad point: %#v", item)
+		}
+	}
+}
+
+func TestPassiveSendValueRejectedWhileCommandPending(t *testing.T) {
+	runtime := seededRuntime(t)
+	if err := runtime.openSession("session"); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeLowerClient{writeStatus: domain.StatusGood}
+	runtime.mu.Lock()
+	runtime.lowers["source-a"] = lowerHandle{client: client, generation: 1, cancel: func() {}}
+	runtime.statuses["source-a"] = connectedStatus("source-a", 1)
+	runtime.mu.Unlock()
+	primeWriteAck(runtime, "source-a", "COM1", 1)
+
+	if status, err := runtime.WriteCommand(context.Background(), "session", testKey("COM1_Send"), "AABB"); err != nil || status != domain.StatusGood {
+		t.Fatalf("active write status=%#x err=%v", status, err)
+	}
+	status, err := runtime.WriteCommand(context.Background(), "session", testKey("COM1_Send"), "1")
+	if status != domain.StatusBadWaitingForResponse || !errors.Is(err, domain.ErrCommandPending) {
+		t.Fatalf("passive write during pending command status=%#x err=%v", status, err)
+	}
+	if runtime.routes.PendingCount("line") != 1 {
+		t.Fatalf("pending command was unexpectedly cleared")
+	}
+}
+
+func TestProbeSourceCoalescesConcurrentRequests(t *testing.T) {
+	runtime := seededRuntime(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	joined := make(chan struct{}, 2)
+	runtime.onProbeJoin = func() {
+		joined <- struct{}{}
+	}
+	var calls atomic.Int32
+	runtime.probeLower = func(_ context.Context, _ opc.LowerConfig) (opc.LowerProbeResult, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		<-release
+		return opc.LowerProbeResult{EndpointCount: 2, NamespaceCount: 3, VariableCount: 4}, nil
+	}
+
+	results := make(chan api.SourceProbeResult, 3)
+	errs := make(chan error, 3)
+	launch := func() {
+		res, err := runtime.ProbeSource(context.Background(), "source-a")
+		if err != nil {
+			errs <- err
+			return
+		}
+		results <- res
+	}
+	go launch()
+	<-entered
+	for range 2 {
+		go launch()
+	}
+	for range 2 {
+		select {
+		case <-joined:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for concurrent probe callers to join flight")
+		}
+	}
+	close(release)
+	for range 3 {
+		select {
+		case err := <-errs:
+			t.Fatalf("ProbeSource error = %v", err)
+		case res := <-results:
+			if !res.OK || res.VariableCount != 4 {
+				t.Fatalf("unexpected probe result = %#v", res)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ProbeSource timed out")
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("probeLower calls = %d, want 1", got)
+	}
+}
+
+func TestProbeSourceCallerACancelDoesNotCancelCallerBAndShutdownCancelsProbe(t *testing.T) {
+	t.Run("caller A cancel does not cancel caller B", func(t *testing.T) {
+		runtime := seededRuntime(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		joined := make(chan struct{}, 1)
+		runtime.onProbeJoin = func() { joined <- struct{}{} }
+		var observedCtxErr atomic.Value
+		runtime.probeLower = func(ctx context.Context, _ opc.LowerConfig) (opc.LowerProbeResult, error) {
+			close(entered)
+			<-release
+			if err := ctx.Err(); err != nil {
+				observedCtxErr.Store(err)
+				return opc.LowerProbeResult{}, err
+			}
+			return opc.LowerProbeResult{EndpointCount: 1, VariableCount: 5}, nil
+		}
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		errA := make(chan error, 1)
+		go func() {
+			_, err := runtime.ProbeSource(ctxA, "source-a")
+			errA <- err
+		}()
+		<-entered
+
+		resB := make(chan api.SourceProbeResult, 1)
+		errB := make(chan error, 1)
+		go func() {
+			res, err := runtime.ProbeSource(context.Background(), "source-a")
+			if err != nil {
+				errB <- err
+				return
+			}
+			resB <- res
+		}()
+		<-joined
+
+		cancelA()
+		select {
+		case err := <-errA:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller A error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("caller A did not return on cancel")
+		}
+
+		close(release)
+		select {
+		case err := <-errB:
+			t.Fatalf("caller B failed after caller A canceled: %v", err)
+		case res := <-resB:
+			if !res.OK || res.VariableCount != 5 {
+				t.Fatalf("caller B result = %#v", res)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("caller B timed out")
+		}
+		if v := observedCtxErr.Load(); v != nil {
+			t.Fatalf("probe context was canceled by caller A: %v", v)
+		}
+	})
+
+	t.Run("BeginShutdown cancels active probe and CloseContext waits for exit", func(t *testing.T) {
+		runtime := seededRuntime(t)
+		runtime.options.LowerFactory = func(opc.LowerConfig, opc.LowerSink) (opc.LowerClient, error) {
+			return &contextLowerClient{}, nil
+		}
+		if err := runtime.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		entered := make(chan struct{})
+		probeCanceled := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		runtime.probeLower = func(ctx context.Context, _ opc.LowerConfig) (opc.LowerProbeResult, error) {
+			close(entered)
+			<-ctx.Done()
+			close(probeCanceled)
+			<-releaseProbe
+			return opc.LowerProbeResult{}, ctx.Err()
+		}
+
+		probeDone := make(chan error, 1)
+		go func() {
+			_, err := runtime.ProbeSource(context.Background(), "source-a")
+			probeDone <- err
+		}()
+		<-entered
+
+		runtime.BeginShutdown()
+		select {
+		case <-probeCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("BeginShutdown did not cancel active ProbeSource")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- runtime.CloseContext(context.Background()) }()
+		select {
+		case err := <-closeDone:
+			t.Fatalf("CloseContext returned before active probe exited: %v", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(releaseProbe)
+		<-probeDone
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("CloseContext() error = %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("CloseContext did not complete after probe exited")
+		}
+	})
+}
+
+func TestRuntimeConflictSelfHealingRestoresCatalogReadyPersistsAndBackfillsLivePeer(t *testing.T) {
+	ctx := context.Background()
+	runtime := seededRuntime(t)
+	refreshed := make(chan struct{}, 4)
+	runtime.options.LowerFactory = func(cfg opc.LowerConfig, _ opc.LowerSink) (opc.LowerClient, error) {
+		if cfg.Source.ID == "source-a" {
+			return &refreshingFakeLowerClient{
+				samples: map[string]domain.Sample{
+					"KKS001": {Type: domain.DataTypeDouble, Value: 88.5, StatusCode: domain.StatusGood, Epoch: 1},
+				},
+				onRefresh: func() {
+					select {
+					case refreshed <- struct{}{}:
+					default:
+					}
+				},
+			}, nil
+		}
+		return &contextLowerClient{}, nil
+	}
+	if err := runtime.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.Close)
+
+	// Mark source-a live on generation 1, local epoch 1 (global epoch = 1<<32|1).
+	runtime.mu.RLock()
+	genA := runtime.generations["source-a"]
+	runtime.mu.RUnlock()
+	globalEpochA := genA<<32 | 1
+	runtime.OnLowerStatus(connectedStatus("source-a", globalEpochA))
+	runtime.OnSample("source-a", testKey("KKS001"), domain.Sample{
+		Type: domain.DataTypeDouble, Value: 10.0, StatusCode: domain.StatusGood, Epoch: globalEpochA,
+	})
+
+	// Trigger type conflict from source-b.
+	bad := testNode("KKS001")
+	bad.DataType = domain.DataTypeUInt32
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC(),
+		Nodes: []domain.CatalogNode{bad, testNode("KKS002")},
+	})
+	srcA, err := runtime.GetSource(ctx, "source-a")
+	if err != nil || srcA.CatalogState != domain.CatalogConflict {
+		t.Fatalf("source-a during conflict = %#v err=%v", srcA, err)
+	}
+
+	// Heal conflict by fixing source-b's catalog.
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(time.Second),
+		Nodes: []domain.CatalogNode{testNode("KKS002")},
+	})
+
+	srcA, err = runtime.GetSource(ctx, "source-a")
+	if err != nil || srcA.CatalogState != domain.CatalogReady || srcA.LastError != "" {
+		t.Fatalf("live peer source-a after heal = %#v err=%v, want CatalogReady", srcA, err)
+	}
+	persisted, err := runtime.repo.LoadSourceCatalog(ctx, "source-a")
+	if err != nil || persisted.State != domain.CatalogReady {
+		t.Fatalf("persisted source-a catalog after heal = %#v err=%v, want CatalogReady", persisted, err)
+	}
+	select {
+	case <-refreshed:
+	case <-time.After(time.Second):
+		t.Fatal("backfill RefreshSamples was not triggered for recovered live peer")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if sample, ok := runtime.cache.Get("source-a", testKey("KKS001")); ok && sample.Value == 88.5 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sample, _ := runtime.cache.Get("source-a", testKey("KKS001"))
+	t.Fatalf("backfilled sample for source-a = %#v, want 88.5", sample)
+}
+
+func TestQuarantinedSourcesExposeUpstreamRejectedDetailsAndRetainRetiredNodes(t *testing.T) {
+	ctx := context.Background()
+	runtime := seededRuntime(t)
+	rejectHot := true
+	if err := runtime.SetCatalogHandlers(
+		func(union domain.CatalogUnion, _ []domain.Group, _ []domain.Source) error {
+			if !rejectHot {
+				return nil
+			}
+			for _, id := range []string{"HOT_A", "HOT_B"} {
+				if node, ok := union.Groups["line"][id]; ok && node.DataType == domain.DataTypeString {
+					return fmt.Errorf("cannot hot-change %s", id)
+				}
+			}
+			return nil
+		},
+		nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Publish valid initial HOT_A on source-a and HOT_B on source-b.
+	rejectHot = false
+	base := []domain.CatalogNode{testNode("KKS001"), testStringNode("COM1_Send"), testMethodNode("COM1_SendCommand")}
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-a", GroupID: "line", DiscoveredAt: time.Now().UTC(),
+		Nodes: append(append([]domain.CatalogNode(nil), base...), testNode("HOT_A")),
+	})
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC(),
+		Nodes: append(append([]domain.CatalogNode(nil), base...), testNode("KKS002"), testNode("HOT_B")),
+	})
+
+	// Reject source-a, then reject source-b.
+	rejectHot = true
+	badA := testNode("HOT_A")
+	badA.DataType = domain.DataTypeString
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-a", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(time.Second),
+		Nodes: append(append([]domain.CatalogNode(nil), base...), badA),
+	})
+	srcA, err := runtime.GetSource(ctx, "source-a")
+	if err != nil || srcA.CatalogState != domain.CatalogConflict || len(srcA.CatalogConflicts) != 1 ||
+		srcA.CatalogConflicts[0].Kind != domain.ConflictUpstreamRejected || !strings.Contains(srcA.CatalogConflicts[0].Message, "HOT_A") {
+		t.Fatalf("quarantined source-a view = %#v err=%v", srcA, err)
+	}
+
+	badB := testNode("HOT_B")
+	badB.DataType = domain.DataTypeString
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(2 * time.Second),
+		Nodes: append(append([]domain.CatalogNode(nil), base...), testNode("KKS002"), badB),
+	})
+
+	// Both quarantined sources must expose non-empty UpstreamRejected conflict details,
+	// and source-a's retired HOT_A node must remain visible in the union!
+	srcA, _ = runtime.GetSource(ctx, "source-a")
+	srcB, _ := runtime.GetSource(ctx, "source-b")
+	if len(srcA.CatalogConflicts) != 1 || srcA.CatalogConflicts[0].Kind != domain.ConflictUpstreamRejected {
+		t.Fatalf("source-a conflicts after second quarantine = %#v", srcA.CatalogConflicts)
+	}
+	if len(srcB.CatalogConflicts) != 1 || srcB.CatalogConflicts[0].Kind != domain.ConflictUpstreamRejected {
+		t.Fatalf("source-b conflicts after second quarantine = %#v", srcB.CatalogConflicts)
+	}
+	pointA, okA := runtime.pointForIdentifier("HOT_A")
+	pointB, okB := runtime.pointForIdentifier("HOT_B")
+	if !okA || !pointA.Node.Retired || !okB || !pointB.Node.Retired {
+		t.Fatalf("retired quarantined nodes missing: HOT_A=(%v,%v) HOT_B=(%v,%v)", okA, pointA.Node.Retired, okB, pointB.Node.Retired)
+	}
+}
+
+func TestUpdateSourceClearsPasswordOnEndpointChangeOrSecurityDowngrade(t *testing.T) {
+	ctx := context.Background()
+	runtime := seededRuntime(t)
+	pwd := "top-secret"
+	created, err := runtime.CreateSource(ctx, api.SourceMutation{
+		ID: "source-sec", GroupID: "line", Name: "Secure Source",
+		Endpoint:       "opc.tcp://192.168.10.20:4840",
+		SecurityPolicy: "Basic256Sha256", SecurityMode: "SignAndEncrypt",
+		Username: "operator", Password: &pwd, Enabled: true,
+	})
+	if err != nil || !created.HasPassword {
+		t.Fatalf("CreateSource() = %#v err=%v", created, err)
+	}
+
+	// Metadata-only update with nil password preserves existing password.
+	updated, err := runtime.UpdateSource(ctx, "source-sec", created.Revision, api.SourceMutation{
+		ID: "source-sec", GroupID: "line", Name: "Renamed Secure Source",
+		Endpoint:       "opc.tcp://192.168.10.20:4840",
+		SecurityPolicy: "Basic256Sha256", SecurityMode: "SignAndEncrypt",
+		Username: "operator", Enabled: true,
+	})
+	if err != nil || !updated.HasPassword {
+		t.Fatalf("metadata update cleared password unexpectedly: %#v err=%v", updated, err)
+	}
+	_, storedPwd, err := runtime.repo.SourceCredential(ctx, "source-sec")
+	if err != nil || storedPwd != "top-secret" {
+		t.Fatalf("stored password after metadata update = %q err=%v", storedPwd, err)
+	}
+
+	// Changing endpoint host/port with nil password MUST clear stored password.
+	updated, err = runtime.UpdateSource(ctx, "source-sec", updated.Revision, api.SourceMutation{
+		ID: "source-sec", GroupID: "line", Name: "Moved Secure Source",
+		Endpoint:       "opc.tcp://192.168.10.99:4840",
+		SecurityPolicy: "Basic256Sha256", SecurityMode: "SignAndEncrypt",
+		Username: "operator", Enabled: true,
+	})
+	if err != nil || updated.HasPassword {
+		t.Fatalf("endpoint change retained old password: %#v err=%v", updated, err)
+	}
+	_, storedPwd, err = runtime.repo.SourceCredential(ctx, "source-sec")
+	if err != nil || storedPwd != "" {
+		t.Fatalf("stored password after endpoint change = %q err=%v, want empty", storedPwd, err)
+	}
+
+	// Restore password, then downgrade security to None/None with nil password -> MUST clear password.
+	pwd2 := "second-secret"
+	updated, err = runtime.UpdateSource(ctx, "source-sec", updated.Revision, api.SourceMutation{
+		ID: "source-sec", GroupID: "line", Name: "Moved Secure Source",
+		Endpoint:       "opc.tcp://192.168.10.99:4840",
+		SecurityPolicy: "Basic256Sha256", SecurityMode: "SignAndEncrypt",
+		Username: "operator", Password: &pwd2, Enabled: true,
+	})
+	if err != nil || !updated.HasPassword {
+		t.Fatalf("restore password failed: %#v err=%v", updated, err)
+	}
+	updated, err = runtime.UpdateSource(ctx, "source-sec", updated.Revision, api.SourceMutation{
+		ID: "source-sec", GroupID: "line", Name: "Downgraded Source",
+		Endpoint:       "opc.tcp://192.168.10.99:4840",
+		SecurityPolicy: "None", SecurityMode: "None",
+		Username: "operator", Enabled: true,
+	})
+	if err != nil || updated.HasPassword {
+		t.Fatalf("security downgrade retained old password: %#v err=%v", updated, err)
+	}
+	_, storedPwd, err = runtime.repo.SourceCredential(ctx, "source-sec")
+	if err != nil || storedPwd != "" {
+		t.Fatalf("stored password after security downgrade = %q err=%v, want empty", storedPwd, err)
+	}
+
+	// Restore password, then change username with nil password -> MUST clear stored password.
+	pwd3 := "third-secret"
+	updated, err = runtime.UpdateSource(ctx, "source-sec", updated.Revision, api.SourceMutation{
+		ID: "source-sec", GroupID: "line", Name: "Downgraded Source",
+		Endpoint:       "opc.tcp://192.168.10.99:4840",
+		SecurityPolicy: "Basic256Sha256", SecurityMode: "SignAndEncrypt",
+		Username: "operator", Password: &pwd3, Enabled: true,
+	})
+	if err != nil || !updated.HasPassword {
+		t.Fatalf("restore password before username change failed: %#v err=%v", updated, err)
+	}
+	updated, err = runtime.UpdateSource(ctx, "source-sec", updated.Revision, api.SourceMutation{
+		ID: "source-sec", GroupID: "line", Name: "Downgraded Source",
+		Endpoint:       "opc.tcp://192.168.10.99:4840",
+		SecurityPolicy: "Basic256Sha256", SecurityMode: "SignAndEncrypt",
+		Username: "other-operator", Enabled: true,
+	})
+	if err != nil || updated.HasPassword {
+		t.Fatalf("username change retained old password: %#v err=%v", updated, err)
+	}
+	_, storedPwd, err = runtime.repo.SourceCredential(ctx, "source-sec")
+	if err != nil || storedPwd != "" {
+		t.Fatalf("stored password after username change = %q err=%v, want empty", storedPwd, err)
+	}
+
+	// Validate endpoint rules: intranet/loopback/hostname allowed; 0.0.0.0 and :: rejected.
+	for _, allowed := range []string{"opc.tcp://127.0.0.1:4840", "opc.tcp://192.168.1.5:4840", "opc.tcp://10.0.0.5:4840", "opc.tcp://rcd-plc.lan:4840"} {
+		if err := validateOPCEndpointURL(allowed); err != nil {
+			t.Fatalf("validateOPCEndpointURL(%q) unexpectedly rejected: %v", allowed, err)
+		}
+	}
+	for _, rejected := range []string{"opc.tcp://0.0.0.0:4840", "opc.tcp://[::]:4840", "http://127.0.0.1:4840", "opc.tcp://:4840"} {
+		if err := validateOPCEndpointURL(rejected); err == nil {
+			t.Fatalf("validateOPCEndpointURL(%q) unexpectedly accepted", rejected)
+		}
+	}
+}
+
+func TestPrometheusMetricsGroupsPerSourceFamiliesAndUsesCounterTypes(t *testing.T) {
+	runtime := seededRuntime(t)
+	text, err := runtime.PrometheusMetrics(context.Background())
+	if err != nil {
+		t.Fatalf("PrometheusMetrics() error = %v", err)
+	}
+	if !strings.Contains(text, "# TYPE rcd_manager_event_notifications_dropped_total counter\n") {
+		t.Fatalf("missing counter TYPE for dropped notifications:\n%s", text)
+	}
+	if !strings.Contains(text, "# TYPE rcd_manager_source_reconnects_total counter\n") {
+		t.Fatalf("missing counter TYPE for source reconnects:\n%s", text)
+	}
+	// Verify all three per-source metric families are emitted in contiguous blocks.
+	families := []string{
+		"rcd_manager_source_connected",
+		"rcd_manager_source_bad_points",
+		"rcd_manager_source_reconnects_total",
+	}
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	for _, family := range families {
+		seenStart := -1
+		seenEnd := -1
+		count := 0
+		for idx, line := range lines {
+			if strings.HasPrefix(line, family+"{") {
+				if seenStart == -1 {
+					seenStart = idx
+				}
+				seenEnd = idx
+				count++
+			}
+		}
+		if count != 2 || seenEnd-seenStart != 1 {
+			t.Fatalf("metric family %s not contiguous across 2 sources (count=%d start=%d end=%d):\n%s", family, count, seenStart, seenEnd, text)
+		}
+	}
+}
+
+func TestPassiveIdleNormalizedAndCallCommandCapturesNonGoodMessage(t *testing.T) {
+	ctx := context.Background()
+	runtime := seededRuntime(t)
+	if err := runtime.openSession("session"); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeLowerClient{
+		writeStatus: domain.StatusGood,
+		callResult:  "invalid frame checksum",
+		callStatus:  domain.StatusBadUnexpectedError,
+	}
+	runtime.mu.Lock()
+	runtime.lowers["source-a"] = lowerHandle{client: client, generation: 1, cancel: func() {}}
+	runtime.statuses["source-a"] = connectedStatus("source-a", 1)
+	runtime.mu.Unlock()
+
+	status, err := runtime.WriteCommand(ctx, "session", testKey("COM1_Send"), "idle")
+	if err != nil || status != domain.StatusGood {
+		t.Fatalf("passive idle write status=%#x err=%v", status, err)
+	}
+	if client.lastWrite != "IDLE" {
+		t.Fatalf("passive idle forwarded as %#v, want \"IDLE\"", client.lastWrite)
+	}
+
+	_, callStatus, callErr := runtime.CallCommand(ctx, "session", testKey("COM1_SendCommand"), "AABB")
+	if callErr != nil || callStatus != domain.StatusBadUnexpectedError {
+		t.Fatalf("CallCommand status=%#x err=%v", callStatus, callErr)
+	}
+	commands, total, err := runtime.repo.ListCommands(ctx, 10, 0)
+	if err != nil || total != 1 || commands[0].State != domain.CommandFailed || !strings.Contains(commands[0].Error, "invalid frame checksum") {
+		t.Fatalf("CallCommand audit = %#v total=%d err=%v", commands, total, err)
+	}
+}
+
+func TestCloseContextFlushesDirtyStateEvenWhenWorkersExceedDeadline(t *testing.T) {
+	runtime := seededRuntime(t)
+	release := make(chan struct{})
+	runtime.options.LowerFactory = func(opc.LowerConfig, opc.LowerSink) (opc.LowerClient, error) {
+		return &blockingLowerClient{release: release}, nil
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Add(time.Second)
+	runtime.mu.Lock()
+	runtime.dirtyAudits["deadline-flush"] = domain.AuditEntry{Kind: "deadline.flush", Actor: "test", Target: "runtime", Revision: 1, OccurredAt: now}
+	runtime.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if err := runtime.CloseContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CloseContext() error = %v, want context.DeadlineExceeded", err)
+	}
+	audits, total, err := runtime.repo.ListAudit(context.Background(), 10, 0)
+	if err != nil || total != 1 || audits[0].Kind != "deadline.flush" {
+		t.Fatalf("dirty audit was not flushed before deadline return: audits=%#v total=%d err=%v", audits, total, err)
+	}
+	close(release)
+	finishCtx, finishCancel := context.WithTimeout(context.Background(), time.Second)
+	defer finishCancel()
+	if err := runtime.CloseContext(finishCtx); err != nil {
+		t.Fatalf("final CloseContext() error = %v", err)
+	}
+}
+
+func TestImportConfigurationValidatesUpstreamBeforeWritingSQLite(t *testing.T) {
+	ctx := context.Background()
+	repository, err := store.Open(ctx, "file:"+t.Name()+"?mode=memory&cache=shared", store.PassthroughProtector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	runtime, err := NewRuntime(ctx, repository, RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := false
+	if err := runtime.SetCatalogHandlers(func(domain.CatalogUnion, []domain.Group, []domain.Source) error {
+		if reject {
+			return errors.New("upstream rejected import")
+		}
+		return nil
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	reject = true
+	doc := api.ConfigurationDocument{
+		SchemaVersion: 1,
+		Groups:        []api.GroupMutation{{ID: "line", Name: "Line"}},
+		Sources:       []api.ExportSource{{ID: "source-a", GroupID: "line", Name: "A", Endpoint: "opc.tcp://127.0.0.1:4840", SecurityPolicy: "None", SecurityMode: "None", Enabled: true}},
+	}
+	if _, err := runtime.ImportConfiguration(ctx, api.ConfigurationImportRequest{Document: doc}); err == nil {
+		t.Fatal("ImportConfiguration unexpectedly succeeded despite upstream validator failure")
+	}
+	groups, err := repository.ListGroups(ctx)
+	if err != nil || len(groups) != 0 {
+		t.Fatalf("SQLite groups leaked after failed import: %#v err=%v", groups, err)
+	}
+	sources, err := repository.ListSources(ctx)
+	if err != nil || len(sources) != 0 {
+		t.Fatalf("SQLite sources leaked after failed import: %#v err=%v", sources, err)
+	}
+}
+
+func TestWithAllowedHostsAllowsAllIntranetHostsByDefaultAndFiltersWhenSet(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	defaultHandler := withAllowedHosts(nil, okHandler)
+	for _, host := range []string{"192.168.10.20:8080", "10.0.0.5:8080", "rcd-gateway.internal:8080", "[::1]:8080"} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		defaultHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("default allow-all rejected host %q with status %d", host, rec.Code)
+		}
+	}
+
+	restricted := withAllowedHosts([]string{"192.168.10.20", "manager.local:8080", "::1"}, okHandler)
+	for _, allowed := range []string{"192.168.10.20:8080", "192.168.10.20", "MANAGER.LOCAL:8080", "[::1]:8080"} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Host = allowed
+		rec := httptest.NewRecorder()
+		restricted.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("restricted allowlist rejected allowed host %q with status %d", allowed, rec.Code)
+		}
+	}
+	for _, denied := range []string{"evil.example:8080", "manager.local:9090", "10.0.0.1:8080"} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Host = denied
+		rec := httptest.NewRecorder()
+		restricted.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("restricted allowlist allowed host %q with status %d", denied, rec.Code)
+		}
+	}
+}
+
+func TestDirtySourceEventsCappedAndNonBlockingCoalescingRefreshQueue(t *testing.T) {
+	runtime := seededRuntime(t)
+	now := time.Now().UTC()
+	prev := opc.LowerStatus{SourceID: "source-a", Connection: opc.ConnectionDisconnected}
+	curr := opc.LowerStatus{SourceID: "source-a", Connection: opc.ConnectionConnected, UpdatedAt: now}
+	for range maxDirtyQueueItems + 50 {
+		runtime.persistLowerStatusTransition(prev, curr, true)
+	}
+	runtime.statusPersistMu.Lock()
+	eventLen := len(runtime.dirtySourceEvents)
+	dropped := runtime.droppedSourceEvents
+	runtime.statusPersistMu.Unlock()
+	if eventLen != maxDirtyQueueItems || dropped != 50 {
+		t.Fatalf("dirtySourceEvents len=%d dropped=%d, want %d and 50", eventLen, dropped, maxDirtyQueueItems)
+	}
+
+	// Non-blocking coalescing refresh queue never blocks even without worker running.
+	runtime.running.Store(true)
+	runtime.mu.Lock()
+	runtime.runContext = context.Background()
+	runtime.refreshSession = func(string, string) {}
+	runtime.mu.Unlock()
+	for range 500 {
+		runtime.queueSessionRefresh("s1", "line")
+		runtime.queueSessionRefresh("s2", "line")
+	}
+	runtime.refreshMu.Lock()
+	depth := len(runtime.pendingRefreshes)
+	runtime.refreshMu.Unlock()
+	if depth != 2 {
+		t.Fatalf("coalesced refresh queue depth = %d, want 2", depth)
+	}
+
+	// Dirty audits eviction removes oldest entries to enforce the 2048 cap.
+	audits := make(map[string]domain.AuditEntry, maxDirtyQueueItems+5)
+	for i := range maxDirtyQueueItems + 5 {
+		audits[fmt.Sprintf("k-%04d", i)] = domain.AuditEntry{OccurredAt: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	evictOldestDirtyAuditsLocked(audits, 5)
+	if len(audits) != maxDirtyQueueItems {
+		t.Fatalf("evicted dirty audits len = %d, want %d", len(audits), maxDirtyQueueItems)
+	}
+	if _, stillExists := audits["k-0000"]; stillExists {
+		t.Fatal("oldest dirty audit was not evicted")
+	}
+
+	// catalogNodesEqual treats identical/reordered sets as equal and catches diffs.
+	nodesA := []domain.CatalogNode{testNode("KKS001"), testStringNode("COM1_Send"), testMethodNode("COM1_SendCommand")}
+	nodesReordered := []domain.CatalogNode{testMethodNode("COM1_SendCommand"), testNode("KKS001"), testStringNode("COM1_Send")}
+	if !catalogNodesEqual(nodesA, nodesReordered) {
+		t.Fatal("catalogNodesEqual returned false for identical reordered slices")
+	}
+	nodesDiff := []domain.CatalogNode{testNode("KKS001"), testStringNode("COM1_Send"), testMethodNode("COM1_SendCommand")}
+	nodesDiff[0].DataType = domain.DataTypeFloat
+	if catalogNodesEqual(nodesA, nodesDiff) {
+		t.Fatal("catalogNodesEqual returned true despite DataType change")
+	}
+}
+
+func TestValidateStableIDRejectsLeadingOrTrailingWhitespace(t *testing.T) {
+	for _, bad := range []string{" line", "line ", " line ", ""} {
+		if err := validateStableID("id", bad); err == nil {
+			t.Fatalf("validateStableID(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestCloseContextDropsSSEImmediatelyAndWaitsForInFlightCommand(t *testing.T) {
+	runtime := seededRuntime(t)
+	runtime.options.LowerFactory = func(opc.LowerConfig, opc.LowerSink) (opc.LowerClient, error) {
+		return &contextLowerClient{}, nil
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.openSession("session"); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	client := &fakeLowerClient{
+		writeStatus: domain.StatusGood,
+		writeHook: func() {
+			close(entered)
+			<-release
+		},
+	}
+	runtime.mu.Lock()
+	runtime.lowers["source-a"] = lowerHandle{client: client, generation: 1, cancel: func() {}}
+	runtime.statuses["source-a"] = connectedStatus("source-a", 1)
+	runtime.mu.Unlock()
+	primeWriteAck(runtime, "source-a", "COM1", 1)
+
+	sub, err := runtime.Subscribe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	cmdDone := make(chan struct{})
+	go func() {
+		defer close(cmdDone)
+		_, _ = runtime.WriteCommand(context.Background(), "session", testKey("COM1_Send"), "AABB")
+	}()
+	<-entered
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- runtime.CloseContext(context.Background()) }()
+
+	// SSE broker must close immediately even while the in-flight command is still blocked.
+	// Drain any buffered events queued before CloseContext (e.g. command.updated).
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case _, open := <-sub.Events:
+			if !open {
+				goto sseClosed
+			}
+		case <-deadline:
+			t.Fatal("SSE subscription was not closed immediately")
+		}
+	}
+sseClosed:
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("CloseContext returned before in-flight command finished: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(release)
+	<-cmdDone
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("CloseContext() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CloseContext did not complete after in-flight command finished")
+	}
+}
+
+func TestOnRefreshedSampleDoesNotUnlockWriteCommandBeforeSubscriptionAck(t *testing.T) {
+	runtime := seededRuntime(t)
+	if err := runtime.openSession("session"); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeLowerClient{writeStatus: domain.StatusGood}
+	const gen = uint64(1)
+	epoch := gen<<32 | 5
+	runtime.running.Store(true)
+	runtime.mu.Lock()
+	runtime.generations["source-a"] = gen
+	runtime.lowers["source-a"] = lowerHandle{client: client, generation: gen, cancel: func() {}}
+	runtime.statuses["source-a"] = connectedStatus("source-a", epoch)
+	runtime.mu.Unlock()
+
+	// Backfill via explicit Read (onRefreshedSample) populates cache, but MUST
+	// NOT record ackEpochs or unlock WriteCommand before the subscription's
+	// initial retained notification arrives on onSample.
+	runtime.onRefreshedSample("source-a", testKey("COM1_Send"), domain.Sample{
+		Type: domain.DataTypeString, Value: "3", StatusCode: domain.StatusGood, Epoch: epoch,
+	}, gen)
+	if cached, ok := runtime.cache.Get("source-a", testKey("COM1_Send")); !ok || cached.Value != "3" {
+		t.Fatalf("onRefreshedSample did not backfill cache: sample=%#v ok=%v", cached, ok)
+	}
+	status, err := runtime.WriteCommand(context.Background(), "session", testKey("COM1_Send"), "AABB")
+	if status != domain.StatusBadNoCommunication || !errors.Is(err, opc.ErrLowerUnavailable) {
+		t.Fatalf("WriteCommand unlocked prematurely by onRefreshedSample: status=%#x err=%v", status, err)
+	}
+	if client.lastWrite != nil || runtime.routes.PendingCount("line") != 0 {
+		t.Fatalf("WriteCommand dispatched before subscription retained ACK: lastWrite=%#v pending=%d", client.lastWrite, runtime.routes.PendingCount("line"))
+	}
+
+	// Once the subscription's initial retained notification passes through
+	// onSample for the current epoch, WriteCommand succeeds.
+	runtime.onSample("source-a", testKey("COM1_Send"), domain.Sample{
+		Type: domain.DataTypeString, Value: "3", StatusCode: domain.StatusGood, Epoch: epoch,
+	}, gen)
+	status, err = runtime.WriteCommand(context.Background(), "session", testKey("COM1_Send"), "AABB")
+	if err != nil || status != domain.StatusGood || client.lastWrite != "AABB" || runtime.routes.PendingCount("line") != 1 {
+		t.Fatalf("WriteCommand after subscription retained ACK: status=%#x err=%v lastWrite=%#v pending=%d",
+			status, err, client.lastWrite, runtime.routes.PendingCount("line"))
+	}
+}
+
+func attachHotShapeUpstreamMock(t *testing.T, runtime *Runtime, withInspector bool) (locked map[string]domain.DataType, reconcileCalls *int) {
+	t.Helper()
+	locked = make(map[string]domain.DataType)
+	calls := 0
+	inspector := func(union domain.CatalogUnion) map[string]string {
+		bad := make(map[string]string)
+		for _, nodes := range union.Groups {
+			for id, node := range nodes {
+				if lockedType, exists := locked[id]; exists && lockedType != node.DataType {
+					bad[id] = fmt.Sprintf("cannot hot-change shape of node %q", id)
+				}
+			}
+		}
+		return bad
+	}
+	validator := func(union domain.CatalogUnion, _ []domain.Group, _ []domain.Source) error {
+		for _, reason := range inspector(union) {
+			return errors.New(reason)
+		}
+		return nil
+	}
+	reconciler := func(union domain.CatalogUnion, _ []domain.Group, _ []domain.Source) error {
+		calls++
+		if err := validator(union, nil, nil); err != nil {
+			return err
+		}
+		for _, nodes := range union.Groups {
+			for id, node := range nodes {
+				if _, exists := locked[id]; !exists {
+					locked[id] = node.DataType
+				}
+			}
+		}
+		return nil
+	}
+	if withInspector {
+		runtime.SetCatalogIncompatibleInspector(inspector)
+	}
+	if err := runtime.SetCatalogHandlers(validator, reconciler); err != nil {
+		t.Fatal(err)
+	}
+	return locked, &calls
+}
+
+func floatNode(identifier string) domain.CatalogNode {
+	return domain.CatalogNode{
+		Key: testKey(identifier), BrowseName: identifier, ParentPath: "Objects/Devices",
+		Class: domain.NodeClassVariable, DataType: domain.DataTypeFloat, ValueRank: -1,
+	}
+}
+
+func TestHotIncompatiblePeerQuarantinedInsteadOfFailingOrBlamingInnocentSource(t *testing.T) {
+	ctx := context.Background()
+
+	setupConflict := func(t *testing.T, withInspector bool) *Runtime {
+		t.Helper()
+		repo, err := store.Open(ctx, ":memory:", store.PassthroughProtector{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = repo.Close() })
+		runtime, err := NewRuntime(ctx, repo, RuntimeOptions{CommandPendingTTL: time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attachHotShapeUpstreamMock(t, runtime, withInspector)
+		if _, err := runtime.CreateGroup(ctx, api.GroupMutation{ID: "line", Name: "Line"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"source-a", "source-b"} {
+			if _, err := runtime.CreateSource(ctx, api.SourceMutation{
+				ID: id, GroupID: "line", Name: id, Endpoint: "opc.tcp://127.0.0.1:4840",
+				SecurityPolicy: "None", SecurityMode: "None", Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Step 1: source-a publishes P1: Float -> locks P1 as Float in upstream.
+		runtime.OnCatalog(domain.SourceCatalog{
+			SourceID: "source-a", GroupID: "line", DiscoveredAt: time.Now().UTC(),
+			Nodes: []domain.CatalogNode{floatNode("P1")},
+		})
+		// Step 2: source-b discovers P1: String -> intra-group TypeMismatch conflicts both A and B.
+		runtime.OnCatalog(domain.SourceCatalog{
+			SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(time.Second),
+			Nodes: []domain.CatalogNode{testStringNode("P1")},
+		})
+		return runtime
+	}
+
+	for _, withInspector := range []bool{true, false} {
+		label := "with_inspector"
+		if !withInspector {
+			label = "validator_fallback"
+		}
+		t.Run("DeleteSource_A_quarantines_peer_B_"+label, func(t *testing.T) {
+			runtime := setupConflict(t, withInspector)
+			srcA, err := runtime.GetSource(ctx, "source-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.DeleteSource(ctx, "source-a", srcA.Revision); err != nil {
+				t.Fatalf("DeleteSource(source-a) failed instead of quarantining incompatible peer B: %v", err)
+			}
+			srcB, err := runtime.GetSource(ctx, "source-b")
+			if err != nil || srcB.CatalogState != domain.CatalogConflict || len(srcB.CatalogConflicts) != 1 ||
+				srcB.CatalogConflicts[0].Kind != domain.ConflictUpstreamRejected || !strings.Contains(srcB.CatalogConflicts[0].Message, "P1") {
+				t.Fatalf("peer source-b after DeleteSource(source-a) = %#v err=%v", srcB, err)
+			}
+			persistedB, err := runtime.repo.LoadSourceCatalog(ctx, "source-b")
+			if err != nil || persistedB.State != domain.CatalogConflict || len(persistedB.Nodes) != 0 {
+				t.Fatalf("persisted source-b catalog = %#v err=%v", persistedB, err)
+			}
+		})
+
+		t.Run("OnCatalog_A_keeps_A_healthy_and_quarantines_peer_B_"+label, func(t *testing.T) {
+			runtime := setupConflict(t, withInspector)
+			// source-a drops P1 and publishes P2: Float. A is innocent and must become
+			// CatalogReady while peer B (holding hot-incompatible P1: String) is quarantined.
+			runtime.OnCatalog(domain.SourceCatalog{
+				SourceID: "source-a", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(2 * time.Second),
+				Nodes: []domain.CatalogNode{floatNode("P2")},
+			})
+			srcA, err := runtime.GetSource(ctx, "source-a")
+			if err != nil || srcA.CatalogState != domain.CatalogReady || srcA.LastError != "" {
+				t.Fatalf("innocent source-a after OnCatalog([P2]) = %#v err=%v, want CatalogReady", srcA, err)
+			}
+			if p2, ok := runtime.pointForIdentifier("P2"); !ok || p2.Node.Retired || p2.Node.DataType != domain.DataTypeFloat {
+				t.Fatalf("source-a point P2 = %#v ok=%v", p2, ok)
+			}
+			srcB, err := runtime.GetSource(ctx, "source-b")
+			if err != nil || srcB.CatalogState != domain.CatalogConflict || len(srcB.CatalogConflicts) != 1 ||
+				srcB.CatalogConflicts[0].Kind != domain.ConflictUpstreamRejected || !strings.Contains(srcB.CatalogConflicts[0].Message, "P1") {
+				t.Fatalf("peer source-b = %#v err=%v, want UpstreamRejected", srcB, err)
+			}
+		})
+
+		t.Run("UpdateSource_A_reset_quarantines_peer_B_"+label, func(t *testing.T) {
+			runtime := setupConflict(t, withInspector)
+			srcA, err := runtime.GetSource(ctx, "source-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated, err := runtime.UpdateSource(ctx, "source-a", srcA.Revision, api.SourceMutation{
+				ID: "source-a", GroupID: "line", Name: "source-a", Endpoint: "opc.tcp://127.0.0.1:4999",
+				SecurityPolicy: "None", SecurityMode: "None", Enabled: true,
+			})
+			if err != nil {
+				t.Fatalf("UpdateSource(source-a) failed instead of quarantining incompatible peer B: %v", err)
+			}
+			if updated.CatalogState != domain.CatalogDiscovering {
+				t.Fatalf("reset source-a state = %s, want Discovering", updated.CatalogState)
+			}
+			srcB, err := runtime.GetSource(ctx, "source-b")
+			if err != nil || srcB.CatalogState != domain.CatalogConflict || len(srcB.CatalogConflicts) != 1 ||
+				srcB.CatalogConflicts[0].Kind != domain.ConflictUpstreamRejected {
+				t.Fatalf("peer source-b after UpdateSource(source-a) = %#v err=%v", srcB, err)
+			}
+		})
+	}
+
+	t.Run("DeleteGroup_resolves_cross_group_conflict_and_quarantines_hot_incompatible_peer", func(t *testing.T) {
+		repo, err := store.Open(ctx, ":memory:", store.PassthroughProtector{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = repo.Close() })
+		runtime, err := NewRuntime(ctx, repo, RuntimeOptions{CommandPendingTTL: time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attachHotShapeUpstreamMock(t, runtime, true)
+		grpA, err := runtime.CreateGroup(ctx, api.GroupMutation{ID: "group-a", Name: "Group A"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtime.CreateGroup(ctx, api.GroupMutation{ID: "group-b", Name: "Group B"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtime.CreateSource(ctx, api.SourceMutation{
+			ID: "src-a", GroupID: "group-a", Name: "A", Endpoint: "opc.tcp://127.0.0.1:4840",
+			SecurityPolicy: "None", SecurityMode: "None", Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtime.CreateSource(ctx, api.SourceMutation{
+			ID: "src-b", GroupID: "group-b", Name: "B", Endpoint: "opc.tcp://127.0.0.1:4841",
+			SecurityPolicy: "None", SecurityMode: "None", Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		runtime.OnCatalog(domain.SourceCatalog{
+			SourceID: "src-a", GroupID: "group-a", DiscoveredAt: time.Now().UTC(),
+			Nodes: []domain.CatalogNode{floatNode("P1")},
+		})
+		runtime.OnCatalog(domain.SourceCatalog{
+			SourceID: "src-b", GroupID: "group-b", DiscoveredAt: time.Now().UTC().Add(time.Second),
+			Nodes: []domain.CatalogNode{testStringNode("P1")},
+		})
+		if err := runtime.DeleteGroup(ctx, "group-a", grpA.Revision); err != nil {
+			t.Fatalf("DeleteGroup(group-a) failed instead of quarantining incompatible peer src-b: %v", err)
+		}
+		srcB, err := runtime.GetSource(ctx, "src-b")
+		if err != nil || srcB.CatalogState != domain.CatalogConflict || len(srcB.CatalogConflicts) != 1 ||
+			srcB.CatalogConflicts[0].Kind != domain.ConflictUpstreamRejected {
+			t.Fatalf("peer src-b after DeleteGroup = %#v err=%v", srcB, err)
+		}
+	})
+}
+
+func TestIsolateRejectedCatalogDropsUnpublishedConflictNodesWithoutPoisoningReconcile(t *testing.T) {
+	ctx := context.Background()
+	repo, err := store.Open(ctx, ":memory:", store.PassthroughProtector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	runtime, err := NewRuntime(ctx, repo, RuntimeOptions{CommandPendingTTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked := map[string]domain.DataType{}
+	var reconcileErrs []error
+	inspector := func(union domain.CatalogUnion) map[string]string {
+		bad := make(map[string]string)
+		for _, nodes := range union.Groups {
+			for id, node := range nodes {
+				if lockedType, exists := locked[id]; exists && lockedType != node.DataType {
+					bad[id] = fmt.Sprintf("cannot hot-change shape of node %q", id)
+				}
+			}
+		}
+		return bad
+	}
+	validator := func(union domain.CatalogUnion, _ []domain.Group, _ []domain.Source) error {
+		for _, reason := range inspector(union) {
+			return errors.New(reason)
+		}
+		return nil
+	}
+	reconciler := func(union domain.CatalogUnion, _ []domain.Group, _ []domain.Source) error {
+		if err := validator(union, nil, nil); err != nil {
+			reconcileErrs = append(reconcileErrs, err)
+			return err
+		}
+		for _, nodes := range union.Groups {
+			for id, node := range nodes {
+				if _, exists := locked[id]; !exists {
+					locked[id] = node.DataType
+				}
+			}
+		}
+		return nil
+	}
+	runtime.SetCatalogIncompatibleInspector(inspector)
+	if err := runtime.SetCatalogHandlers(validator, reconciler); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runtime.CreateGroup(ctx, api.GroupMutation{ID: "line", Name: "Line"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"source-a", "source-b", "source-c"} {
+		if _, err := runtime.CreateSource(ctx, api.SourceMutation{
+			ID: id, GroupID: "line", Name: id, Endpoint: "opc.tcp://127.0.0.1:4840",
+			SecurityPolicy: "None", SecurityMode: "None", Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Lock P2 as Float via source-c, then delete source-c so P2 stays locked in
+	// upstream without remaining in any active catalog.
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-c", GroupID: "line", DiscoveredAt: time.Now().UTC(),
+		Nodes: []domain.CatalogNode{floatNode("P2")},
+	})
+	srcC, err := runtime.GetSource(ctx, "source-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.DeleteSource(ctx, "source-c", srcC.Revision); err != nil {
+		t.Fatal(err)
+	}
+	// Lock P1 as Float via source-a.
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-a", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(time.Second),
+		Nodes: []domain.CatalogNode{floatNode("P1")},
+	})
+	// source-b introduces unpublished conflict node P1: String -> both A and B enter CatalogConflict.
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(2 * time.Second),
+		Nodes: []domain.CatalogNode{testStringNode("P1")},
+	})
+	// Now source-b rediscovers [P2: String] (no peer conflict with source-a's [P1: Float],
+	// but hot-incompatible with locked P2: Float -> triggers isolateRejectedCatalog on source-b
+	// while before["source-b"] was in CatalogConflict holding unpublished P1: String).
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(3 * time.Second),
+		Nodes: []domain.CatalogNode{testStringNode("P2")},
+	})
+
+	if len(reconcileErrs) != 0 {
+		t.Fatalf("isolateRejectedCatalog poisoned ReconcileCatalog with unpublished conflict nodes: %v", reconcileErrs)
+	}
+	srcB, err := runtime.GetSource(ctx, "source-b")
+	if err != nil || srcB.CatalogState != domain.CatalogConflict {
+		t.Fatalf("isolated source-b view = %#v err=%v", srcB, err)
+	}
+	foundRejected := false
+	for _, conflict := range srcB.CatalogConflicts {
+		if conflict.Kind == domain.ConflictUpstreamRejected && strings.Contains(conflict.Message, "P2") {
+			foundRejected = true
+			break
+		}
+	}
+	if !foundRejected {
+		t.Fatalf("isolated source-b missing UpstreamRejected P2 detail: %#v", srcB.CatalogConflicts)
+	}
+	runtime.mu.RLock()
+	catB := runtime.catalogs["source-b"]
+	runtime.mu.RUnlock()
+	if catB.State != domain.CatalogConflict || len(catB.Nodes) != 0 {
+		t.Fatalf("isolated source-b catalog = %#v, want CatalogConflict with nil/empty Nodes", catB)
+	}
+	persistedB, err := runtime.repo.LoadSourceCatalog(ctx, "source-b")
+	if err != nil || persistedB.State != domain.CatalogConflict || len(persistedB.Nodes) != 0 {
+		t.Fatalf("persisted isolated source-b catalog = %#v err=%v", persistedB, err)
+	}
+}
+
+func TestOnLowerStatusPromotesCatalogCachedToReadyAfterSubscriptionCreatingRecovery(t *testing.T) {
+	ctx := context.Background()
+	runtime := seededRuntime(t)
+
+	// source-a connects and is mid-way through SubscriptionCreating when a
+	// peer conflict is triggered and then healed.
+	runtime.OnLowerStatus(opc.LowerStatus{
+		SourceID: "source-a", Connection: opc.ConnectionConnected, Session: opc.SessionActive,
+		Subscription: opc.SubscriptionCreating, Catalog: domain.CatalogCached, Epoch: 1, UpdatedAt: time.Now().UTC(),
+	})
+	bad := testNode("KKS001")
+	bad.DataType = domain.DataTypeUInt32
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC(),
+		Nodes: []domain.CatalogNode{bad, testNode("KKS002")},
+	})
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(time.Second),
+		Nodes: []domain.CatalogNode{testNode("KKS002")},
+	})
+	srcA, err := runtime.GetSource(ctx, "source-a")
+	if err != nil || srcA.CatalogState != domain.CatalogCached {
+		t.Fatalf("source-a while SubscriptionCreating = %#v err=%v, want CatalogCached", srcA, err)
+	}
+
+	// Once source-a finishes creating its subscription and reports CatalogReady,
+	// onLowerStatus promotes CatalogCached -> CatalogReady everywhere.
+	runtime.OnLowerStatus(connectedStatus("source-a", 1))
+	srcA, err = runtime.GetSource(ctx, "source-a")
+	if err != nil || srcA.CatalogState != domain.CatalogReady {
+		t.Fatalf("source-a after SubscriptionActive = %#v err=%v, want CatalogReady", srcA, err)
+	}
+	if st, ok := runtime.LowerStatus("source-a"); !ok || st.Catalog != domain.CatalogReady {
+		t.Fatalf("LowerStatus(source-a) = %#v ok=%v, want CatalogReady", st, ok)
+	}
+	if state := runtime.CatalogUnion().SourceStates["source-a"]; state != domain.CatalogReady {
+		t.Fatalf("CatalogUnion SourceStates[source-a] = %s, want CatalogReady", state)
+	}
+	persisted, err := runtime.repo.LoadSourceCatalog(ctx, "source-a")
+	if err != nil || persisted.State != domain.CatalogReady {
+		t.Fatalf("persisted source-a catalog = %#v err=%v, want CatalogReady", persisted, err)
+	}
+
+	// Conflicted sources must NEVER be promoted by OnLowerStatus.
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", DiscoveredAt: time.Now().UTC().Add(2 * time.Second),
+		Nodes: []domain.CatalogNode{bad, testNode("KKS002")},
+	})
+	runtime.OnLowerStatus(connectedStatus("source-a", 2))
+	srcA, err = runtime.GetSource(ctx, "source-a")
+	if err != nil || srcA.CatalogState != domain.CatalogConflict {
+		t.Fatalf("conflicted source-a was falsely promoted: %#v err=%v", srcA, err)
+	}
+}
+
+type failingAfterEpochLowerClient struct {
+	fakeLowerClient
+	sink   opc.LowerSink
+	epoch  uint64
+	exited chan struct{}
+}
+
+func (f *failingAfterEpochLowerClient) Run(context.Context) error {
+	f.sink.OnLowerStatus(opc.LowerStatus{
+		Connection: opc.ConnectionConnected, Session: opc.SessionActive,
+		Subscription: opc.SubscriptionActive, Catalog: domain.CatalogReady,
+		Epoch: f.epoch, UpdatedAt: time.Now().UTC(),
+	})
+	defer close(f.exited)
+	return errors.New("unexpected lower crash")
+}
+
 func seededRuntime(t *testing.T) *Runtime {
 	t.Helper()
 	ctx := context.Background()
@@ -1475,6 +2950,25 @@ type fakeLowerClient struct {
 	lastWrite   any
 	writeStatus domain.StatusCode
 	writeHook   func()
+	callResult  string
+	callStatus  domain.StatusCode
+	callErr     error
+}
+
+type refreshingFakeLowerClient struct {
+	contextLowerClient
+	samples   map[string]domain.Sample
+	onRefresh func()
+}
+
+func (f *refreshingFakeLowerClient) RefreshSamples(_ context.Context, emit func(domain.NodeKey, domain.Sample)) error {
+	for id, sample := range f.samples {
+		emit(testKey(id), sample)
+	}
+	if f.onRefresh != nil {
+		f.onRefresh()
+	}
+	return nil
 }
 
 type blockingLowerClient struct {
@@ -1508,7 +3002,10 @@ func (f *fakeLowerClient) Write(_ context.Context, _ domain.NodeKey, value any) 
 	}
 	return f.writeStatus, nil
 }
-func (*fakeLowerClient) Call(context.Context, domain.NodeKey, string) (string, domain.StatusCode, error) {
+func (f *fakeLowerClient) Call(context.Context, domain.NodeKey, string) (string, domain.StatusCode, error) {
+	if f.callStatus != 0 || f.callErr != nil || f.callResult != "" {
+		return f.callResult, f.callStatus, f.callErr
+	}
 	return "OK", domain.StatusGood, nil
 }
 func (*fakeLowerClient) Status() opc.LowerStatus { return opc.LowerStatus{} }

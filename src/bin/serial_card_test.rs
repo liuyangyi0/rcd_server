@@ -223,6 +223,7 @@ fn query_frame(device: &DeviceConfig) -> Vec<u8> {
 
 fn send_query(port: &mut dyn SerialPort, device: &DeviceConfig, frame: &[u8]) -> io::Result<()> {
     if device.is_special {
+        port.set_parity(Parity::None).map_err(serial_error_to_io)?;
         port.write_all(frame)?;
         return Ok(());
     }
@@ -248,6 +249,18 @@ fn wait_for_wire(byte_count: usize, baud_rate: u32) {
 }
 
 fn read_response(port: &mut dyn SerialPort, configured_data_len: usize) -> ReadResult {
+    let original_timeout = port.timeout();
+    let result = read_response_inner(port, configured_data_len);
+    if let Err(error) = port.set_timeout(original_timeout) {
+        eprintln!(
+            "TIMEOUT_RESTORE_WARNING timeout_ms={} error={error:?}",
+            original_timeout.as_millis()
+        );
+    }
+    result
+}
+
+fn read_response_inner(port: &mut dyn SerialPort, configured_data_len: usize) -> ReadResult {
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut raw = Vec::with_capacity(configured_data_len + 5);
     let mut buffer = [0u8; 512];
@@ -359,12 +372,20 @@ fn add_counters(total: &mut Counters, current: &Counters) {
     total.read_errors += current.read_errors;
 }
 
+fn parse_env_bool(name: &str, value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => {
+            eprintln!("ENV_WARNING name={name} value={value:?} fallback={default}");
+            default
+        }
+    }
+}
+
 fn env_bool(name: &str, default: bool) -> bool {
     match env::var(name) {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
+        Ok(value) => parse_env_bool(name, &value, default),
         Err(_) => default,
     }
 }
@@ -372,6 +393,157 @@ fn env_bool(name: &str, default: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+
+    use serialport::FlowControl;
+
+    struct MockReadPort {
+        timeout: Duration,
+        steps: VecDeque<io::Result<Vec<u8>>>,
+        parity_history: Vec<Parity>,
+    }
+
+    impl MockReadPort {
+        fn new(timeout: Duration, steps: Vec<io::Result<Vec<u8>>>) -> Self {
+            Self {
+                timeout,
+                steps: steps.into(),
+                parity_history: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MockReadPort {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                Some(Ok(bytes)) => {
+                    let count = bytes.len().min(buf.len());
+                    buf[..count].copy_from_slice(&bytes[..count]);
+                    Ok(count)
+                }
+                Some(Err(err)) => Err(err),
+                None => Err(io::Error::new(ErrorKind::TimedOut, "mock timeout")),
+            }
+        }
+    }
+
+    impl Write for MockReadPort {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SerialPort for MockReadPort {
+        fn name(&self) -> Option<String> {
+            Some("mock".to_string())
+        }
+
+        fn baud_rate(&self) -> serialport::Result<u32> {
+            Ok(9_600)
+        }
+
+        fn data_bits(&self) -> serialport::Result<DataBits> {
+            Ok(DataBits::Eight)
+        }
+
+        fn flow_control(&self) -> serialport::Result<FlowControl> {
+            Ok(FlowControl::None)
+        }
+
+        fn parity(&self) -> serialport::Result<Parity> {
+            Ok(Parity::None)
+        }
+
+        fn stop_bits(&self) -> serialport::Result<StopBits> {
+            Ok(StopBits::One)
+        }
+
+        fn timeout(&self) -> Duration {
+            self.timeout
+        }
+
+        fn set_baud_rate(&mut self, _baud_rate: u32) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_data_bits(&mut self, _data_bits: DataBits) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_flow_control(&mut self, _flow_control: FlowControl) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_parity(&mut self, parity: Parity) -> serialport::Result<()> {
+            self.parity_history.push(parity);
+            Ok(())
+        }
+
+        fn set_stop_bits(&mut self, _stop_bits: StopBits) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_timeout(&mut self, timeout: Duration) -> serialport::Result<()> {
+            self.timeout = timeout;
+            Ok(())
+        }
+
+        fn write_request_to_send(&mut self, _level: bool) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn write_data_terminal_ready(&mut self, _level: bool) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+
+        fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+
+        fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+
+        fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+
+        fn bytes_to_read(&self) -> serialport::Result<u32> {
+            Ok(0)
+        }
+
+        fn bytes_to_write(&self) -> serialport::Result<u32> {
+            Ok(0)
+        }
+
+        fn clear(&self, _buffer_to_clear: ClearBuffer) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+            Err(serialport::Error::new(
+                serialport::ErrorKind::Unknown,
+                "mock cannot be cloned",
+            ))
+        }
+
+        fn set_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn clear_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn expected_length_supports_both_deployed_data_len_meanings() {
@@ -391,5 +563,80 @@ mod tests {
             kks_prefix: String::new(),
         };
         assert_eq!(query_frame(&config), vec![13, 8, 2, 48, 16, 30, 117]);
+    }
+
+    #[test]
+    fn read_response_restores_original_timeout_on_all_exit_paths() {
+        let original = Duration::from_millis(750);
+
+        // 完整帧路径
+        let mut ok_port = MockReadPort::new(original, vec![Ok(vec![1, 8, 1, 0x10, 0x20, 0x3A])]);
+        assert!(matches!(read_response(&mut ok_port, 1), ReadResult::Frame(_)));
+        assert_eq!(ok_port.timeout(), original);
+
+        // 超时路径
+        let mut timeout_port = MockReadPort::new(
+            original,
+            vec![Err(io::Error::new(ErrorKind::TimedOut, "timed out"))],
+        );
+        assert!(matches!(
+            read_response(&mut timeout_port, 1),
+            ReadResult::Timeout(_)
+        ));
+        assert_eq!(timeout_port.timeout(), original);
+
+        // I/O 错误路径
+        let mut err_port = MockReadPort::new(
+            original,
+            vec![Err(io::Error::new(ErrorKind::BrokenPipe, "broken pipe"))],
+        );
+        assert!(matches!(
+            read_response(&mut err_port, 1),
+            ReadResult::IoError { .. }
+        ));
+        assert_eq!(err_port.timeout(), original);
+    }
+
+    #[test]
+    fn env_bool_parses_known_values_and_falls_back_to_default_for_unknown() {
+        for truthy in ["1", "true", "TRUE", "yes", "on", "  Yes  "] {
+            assert!(parse_env_bool("TEST_VAR", truthy, false));
+        }
+        for falsy in ["0", "false", "FALSE", "no", "off", "  Off "] {
+            assert!(!parse_env_bool("TEST_VAR", falsy, true));
+        }
+        assert!(parse_env_bool("TEST_VAR", "maybe", true));
+        assert!(!parse_env_bool("TEST_VAR", "maybe", false));
+        assert!(parse_env_bool("TEST_VAR", "", true));
+        assert!(!parse_env_bool("TEST_VAR", "", false));
+    }
+
+    #[test]
+    fn send_query_resets_parity_to_none_for_special_device_after_mark_space() {
+        let mut port = MockReadPort::new(Duration::from_millis(100), vec![]);
+        let mark_space_device = DeviceConfig {
+            com: "/dev/ttyXR0".to_string(),
+            baud_rate: 115_200,
+            is_special: false,
+            com_index: 0,
+            device_id: 1,
+            data_len: 8,
+            kks_prefix: String::new(),
+        };
+        let special_device = DeviceConfig {
+            is_special: true,
+            device_id: 2,
+            ..mark_space_device.clone()
+        };
+
+        let frame1 = query_frame(&mark_space_device);
+        let frame2 = query_frame(&special_device);
+        send_query(&mut port, &mark_space_device, &frame1).unwrap();
+        send_query(&mut port, &special_device, &frame2).unwrap();
+
+        assert_eq!(
+            port.parity_history,
+            vec![Parity::Mark, Parity::Space, Parity::None]
+        );
     }
 }

@@ -5,8 +5,11 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	_ "embed"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"log/slog"
 	"math"
 	mathrand "math/rand"
 	"net"
@@ -93,6 +96,8 @@ type Server struct {
 	sessionEventHandler                  SessionEventHandler
 	sessionScopedWriteHandlers           bool
 	lastChannelID                        uint32
+	listeners                            []net.Listener
+	activeChannels                       int64
 }
 
 // New initializes a new instance of the Server.
@@ -134,12 +139,6 @@ func New(localDescription ua.ApplicationDescription, certPath, keyPath, endpoint
 		}
 	}
 
-	srv.workerpool = workerpool.New(srv.maxWorkerThreads)
-	srv.sessionManager = NewSessionManager(srv)
-	srv.subscriptionManager = NewSubscriptionManager(srv)
-	srv.namespaceManager = NewNamespaceManager(srv)
-	srv.scheduler = NewScheduler(srv)
-
 	cert, err := tls.LoadX509KeyPair(srv.certPath, srv.keyPath)
 	if err != nil {
 		log.Printf("Error loading x509 key pair. %s\n", err)
@@ -148,8 +147,20 @@ func New(localDescription ua.ApplicationDescription, certPath, keyPath, endpoint
 	srv.localCertificate = bytes.Join(cert.Certificate, []byte{})
 	srv.localPrivateKey, _ = cert.PrivateKey.(*rsa.PrivateKey)
 
+	srv.workerpool = workerpool.New(srv.maxWorkerThreads)
+	srv.sessionManager = NewSessionManager(srv)
+	srv.subscriptionManager = NewSubscriptionManager(srv)
+	srv.namespaceManager = NewNamespaceManager(srv)
+	srv.scheduler = NewScheduler(srv)
+
 	if err := srv.initializeNamespace(); err != nil {
 		log.Printf("Error initializing namespace. %s\n", err)
+		srv.closeOnce.Do(func() {
+			close(srv.closing)
+		})
+		if srv.workerpool != nil {
+			srv.workerpool.StopWait()
+		}
 		return nil, err
 	}
 	return srv, nil
@@ -287,14 +298,14 @@ func (srv *Server) NamespaceUris() []string {
 func (srv *Server) ServerUris() []string {
 	srv.RLock()
 	defer srv.RUnlock()
-	return srv.serverUris
+	return append([]string(nil), srv.serverUris...)
 }
 
 // RolePermissions gets the RolePermissions.
 func (srv *Server) RolePermissions() []ua.RolePermissionType {
 	srv.RLock()
 	defer srv.RUnlock()
-	return srv.rolePermissions
+	return append([]ua.RolePermissionType(nil), srv.rolePermissions...)
 }
 
 // WorkerPool gets a pool of workers.
@@ -365,13 +376,9 @@ func (srv *Server) ServerCapabilities() *ua.ServerCapabilities {
 // ListenAndServe always returns a non-nil error. After server Close,
 // the returned error is BadServerHalted.
 func (srv *Server) ListenAndServe() error {
-	srv.Lock()
-	if srv.state != ua.ServerStateUnknown {
-		srv.Unlock()
+	if srv.State() != ua.ServerStateUnknown {
 		return ua.BadInternalError
 	}
-	srv.state = ua.ServerStateRunning
-	srv.Unlock()
 
 	baseURL, err := url.Parse(srv.endpointURL)
 	if err != nil {
@@ -388,20 +395,55 @@ func (srv *Server) ListenAndServe() error {
 		// log.Printf("Error opening secure channel listener. %s\n", err.Error())
 		return ua.BadResourceUnavailable
 	}
+	err = srv.Serve(ln)
+	if err == ua.BadInternalError {
+		_ = ln.Close()
+	}
+	return err
+}
 
+// Serve accepts incoming connections on a caller-provided bound net.Listener
+// and handles OPC UA service requests until the listener fails or Close is called.
+// After server Close, the returned error is BadServerHalted.
+func (srv *Server) Serve(ln net.Listener) error {
+	if ln == nil {
+		return ua.BadResourceUnavailable
+	}
+	srv.Lock()
+	if srv.state != ua.ServerStateUnknown {
+		srv.Unlock()
+		_ = ln.Close()
+		return ua.BadInternalError
+	}
+	srv.state = ua.ServerStateRunning
+	srv.listeners = append(srv.listeners, ln)
+	srv.Unlock()
+
+	defer func() {
+		srv.removeListener(ln)
+		_ = ln.Close()
+	}()
+
+	serveDone := make(chan struct{})
+	defer close(serveDone)
 	go func() {
-		<-srv.closing
-		ln.Close()
+		select {
+		case <-srv.closing:
+			_ = ln.Close()
+		case <-serveDone:
+		}
 	}()
 
 	var wg sync.WaitGroup
-	err = srv.serve(ln, &wg)
+	err := srv.serve(ln, &wg)
 
 	// wait until channels closed
 	wg.Wait()
 
 	// stop workers.
-	srv.workerpool.StopWait()
+	if srv.workerpool != nil {
+		srv.workerpool.StopWait()
+	}
 
 	return err
 }
@@ -433,15 +475,58 @@ func (srv *Server) Close() error {
 			}
 		}
 
+		srv.closeListeners()
+
 		// A server shutdown is a terminal session event. Emit it before channels are
 		// closed so applications can discard session-scoped state deterministically.
-		srv.sessionManager.CloseAll(SessionCloseReasonServerShutdown)
+		if srv.sessionManager != nil {
+			srv.sessionManager.CloseAll(SessionCloseReasonServerShutdown)
+		}
 
 		// Begin closing channels. closeOnce makes Close safe and idempotent even
 		// when service shutdown and application shutdown race with each other.
 		close(srv.closing)
+
+		// If Serve() never started (e.g., startup aborted before Serve), stop
+		// the workerpool here so its dispatcher goroutine cannot leak.
+		if !wasRunning && srv.workerpool != nil {
+			srv.workerpool.StopWait()
+		}
 	})
 	return nil
+}
+
+func (srv *Server) removeListener(ln net.Listener) {
+	srv.Lock()
+	for i, existing := range srv.listeners {
+		if existing == ln {
+			srv.listeners[i] = srv.listeners[len(srv.listeners)-1]
+			srv.listeners[len(srv.listeners)-1] = nil
+			srv.listeners = srv.listeners[:len(srv.listeners)-1]
+			break
+		}
+	}
+	srv.Unlock()
+}
+
+func (srv *Server) closeListeners() {
+	srv.Lock()
+	listeners := srv.listeners
+	srv.listeners = nil
+	srv.Unlock()
+	for _, ln := range listeners {
+		if ln != nil {
+			_ = ln.Close()
+		}
+	}
+}
+
+func (srv *Server) maxSecureChannels() int64 {
+	maxChannels := int64(srv.MaxSessionCount()) * 4
+	if maxChannels < 64 {
+		maxChannels = 64
+	}
+	return maxChannels
 }
 
 // GetRoles returns the roles for the given user identity and connection information.
@@ -473,29 +558,54 @@ func (srv *Server) serve(ln net.Listener, wg *sync.WaitGroup) error {
 
 		}
 		delay = 0
+		maxChannels := srv.maxSecureChannels()
+		active := atomic.AddInt64(&srv.activeChannels, 1)
+		if active > maxChannels {
+			atomic.AddInt64(&srv.activeChannels, -1)
+			slog.Warn("OPC SecureChannel connection limit reached; rejecting connection",
+				"remote_address", addressString(conn.RemoteAddr()),
+				"active_channels", active-1,
+				"max_channels", maxChannels,
+			)
+			_ = conn.Close()
+			continue
+		}
 		wg.Add(1)
-		go srv.handleConnection(conn, wg)
+		go srv.handleAcceptedConnection(conn, wg)
 	}
+}
+
+func (srv *Server) handleAcceptedConnection(conn net.Conn, wg *sync.WaitGroup) {
+	defer wg.Done()
+	defer atomic.AddInt64(&srv.activeChannels, -1)
+	srv.handleConnectionBody(conn)
 }
 
 // handleConnection wraps conn in ServerSecureChannel and handles service requests.
 func (srv *Server) handleConnection(conn net.Conn, wg *sync.WaitGroup) {
-	defer conn.Close()
 	defer wg.Done()
+	srv.handleConnectionBody(conn)
+}
+
+func (srv *Server) handleConnectionBody(conn net.Conn) {
+	defer conn.Close()
+	openedAt := time.Now()
+	remoteAddress := addressString(conn.RemoteAddr())
+	localAddress := addressString(conn.LocalAddr())
 	ch := newServerSecureChannel(srv, conn, srv.trace)
 	defer srv.sessionManager.DetachChannel(ch.ChannelID())
-	err := ch.Open()
-	if err != nil {
-		// log.Printf("Error opening secure channel. %s\n", err)
-		if c, ok := err.(ua.StatusCode); ok {
-			ch.Abort(c, "")
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("OPC SecureChannel connection panic recovered",
+				"remote_address", remoteAddress,
+				"channel_id", ch.ChannelID(),
+				"panic", r,
+			)
 		}
-		return
-	}
-	// log.Printf("Success opening secure channel '%d'.\n", ch.channelID)
+	}()
 	closing := make(chan struct{})
 	defer close(closing)
-	// setup the cancellation to abort reads in process
+	// setup the cancellation to abort reads in process, including the initial Open handshake
 	go func() {
 		select {
 		case <-srv.closing:
@@ -503,12 +613,122 @@ func (srv *Server) handleConnection(conn net.Conn, wg *sync.WaitGroup) {
 		case <-closing:
 		}
 	}()
-	err = srv.requestWorker(ch)
+	err := ch.Open()
 	if err != nil {
-		// log.Printf("Error handling service request for channel id '%d'. %s\n", ch.channelID, err)
+		reason, statusCode := classifySecureChannelEnd(err, srv.isClosing())
+		attrs := []any{
+			"remote_address", remoteAddress,
+			"local_address", localAddress,
+			"channel_id", ch.ChannelID(),
+			"reason", reason,
+			"error", err.Error(),
+			"duration_ms", time.Since(openedAt).Milliseconds(),
+		}
+		if statusCode != "" {
+			attrs = append(attrs, "status_code", statusCode)
+		}
+		slog.Warn("OPC SecureChannel open failed", attrs...)
+		var status ua.StatusCode
+		if errors.As(err, &status) {
+			ch.Abort(status, "")
+		}
 		return
 	}
-	// log.Printf("Success closing secure channel '%d'.\n", ch.channelID)
+	slog.Info("OPC SecureChannel opened",
+		"remote_address", remoteAddress,
+		"local_address", localAddress,
+		"channel_id", ch.ChannelID(),
+		"endpoint_url", ch.endpointURL,
+		"security_policy", ch.SecurityPolicyURI(),
+		"security_mode", ch.SecurityMode().String(),
+	)
+	err = srv.requestWorker(ch)
+	reason, statusCode := classifySecureChannelEnd(err, srv.isClosing())
+	attrs := []any{
+		"remote_address", remoteAddress,
+		"local_address", localAddress,
+		"channel_id", ch.ChannelID(),
+		"endpoint_url", ch.endpointURL,
+		"security_policy", ch.SecurityPolicyURI(),
+		"security_mode", ch.SecurityMode().String(),
+		"reason", reason,
+		"duration_ms", time.Since(openedAt).Milliseconds(),
+	}
+	if statusCode != "" {
+		attrs = append(attrs, "status_code", statusCode)
+	}
+	if err != nil && !isGoodStatus(err) {
+		attrs = append(attrs, "error", err.Error())
+	}
+	if reason == "client_close" || reason == "server_shutdown" || reason == "closed" {
+		slog.Info("OPC SecureChannel closed", attrs...)
+		return
+	}
+	slog.Warn("OPC SecureChannel disconnected", attrs...)
+}
+
+func addressString(address net.Addr) string {
+	if address == nil {
+		return ""
+	}
+	return address.String()
+}
+
+func (srv *Server) isClosing() bool {
+	if srv.State() == ua.ServerStateShutdown {
+		return true
+	}
+	select {
+	case <-srv.closing:
+		return true
+	default:
+		return false
+	}
+}
+
+func isGoodStatus(err error) bool {
+	var status ua.StatusCode
+	return errors.As(err, &status) && status == ua.Good
+}
+
+func classifySecureChannelEnd(err error, serverClosing bool) (reason, statusCode string) {
+	if serverClosing {
+		return "server_shutdown", statusCodeText(err)
+	}
+	if err == nil {
+		return "closed", ""
+	}
+	var status ua.StatusCode
+	if errors.As(err, &status) {
+		statusCode = fmt.Sprintf("0x%08X", uint32(status))
+		switch status {
+		case ua.Good:
+			return "client_close", statusCode
+		case ua.BadSecureChannelClosed:
+			return "secure_channel_closed", statusCode
+		default:
+			return "opc_status_error", statusCode
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "peer_eof", ""
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return "local_transport_closed", ""
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "transport_timeout", ""
+	}
+	return "transport_error", ""
+}
+
+func statusCodeText(err error) string {
+	var status ua.StatusCode
+	if errors.As(err, &status) {
+		return fmt.Sprintf("0x%08X", uint32(status))
+	}
+	return ""
 }
 
 // requestWorker receives service requests from channel and processes them.
@@ -906,41 +1126,6 @@ func (srv *Server) initializeNamespace() error {
 	}
 	if n, ok := nm.FindNode(ua.VariableIDServerServerDiagnosticsSamplingIntervalDiagnosticsArray); ok {
 		nm.DeleteNode(n, true)
-	}
-
-	if n, ok := nm.FindMethod(ua.MethodIDServerGetMonitoredItems); ok {
-		n.SetCallMethodHandler(func(session *Session, req ua.CallMethodRequest) ua.CallMethodResult {
-			if len(req.InputArguments) < 1 {
-				return ua.CallMethodResult{StatusCode: ua.BadArgumentsMissing}
-			}
-			if len(req.InputArguments) > 1 {
-				return ua.CallMethodResult{StatusCode: ua.BadTooManyArguments}
-			}
-			opResult := ua.Good
-			argsResults := make([]ua.StatusCode, 1)
-			subscriptionID, ok := req.InputArguments[0].(uint32)
-			if !ok {
-				opResult = ua.BadInvalidArgument
-				argsResults[0] = ua.BadTypeMismatch
-			}
-			if opResult == ua.BadInvalidArgument {
-				return ua.CallMethodResult{StatusCode: opResult, InputArgumentResults: argsResults}
-			}
-			sub, ok := srv.SubscriptionManager().Get(subscriptionID)
-			if !ok {
-				return ua.CallMethodResult{StatusCode: ua.BadSubscriptionIDInvalid}
-			}
-			if session == nil || !sub.belongsToSession(session) {
-				return ua.CallMethodResult{StatusCode: ua.BadUserAccessDenied}
-			}
-			svrHandles := []uint32{}
-			cliHandles := []uint32{}
-			for _, item := range sub.Items() {
-				svrHandles = append(svrHandles, item.ID())
-				cliHandles = append(cliHandles, item.ClientHandle())
-			}
-			return ua.CallMethodResult{OutputArguments: []ua.Variant{svrHandles, cliHandles}}
-		})
 	}
 
 	if n, ok := nm.FindMethod(ua.MethodIDServerGetMonitoredItems); ok {

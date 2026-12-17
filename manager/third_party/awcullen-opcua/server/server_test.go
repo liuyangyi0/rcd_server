@@ -30,33 +30,56 @@ var (
 	endpointURL = fmt.Sprintf("opc.tcp://%s:%d", host, port) // our testserver
 )
 
-// TestMain is run at the start of client testing. If an opcua server is not already running,
-// then testserver is started.
+// TestMain starts an isolated TestServer on a free port for the server integration tests.
 func TestMain(m *testing.M) {
 	if err := ensurePKI(); err != nil {
 		fmt.Println(errors.Wrap(err, "Error creating pki"))
 		os.Exit(1)
 	}
-	// check if server is listening at endpointURL
-	_, err := client.FindServers(context.Background(), &ua.FindServersRequest{EndpointURL: endpointURL})
+	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
-		// if a server is not listening, start our TestServer.
-		srv, err := NewTestServer()
-		if err != nil {
-			fmt.Println(errors.Wrap(err, "Error constructing server"))
-			os.Exit(2)
+		fmt.Println(errors.Wrap(err, "Error allocating free port"))
+		os.Exit(2)
+	}
+	port = ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	endpointURL = fmt.Sprintf("opc.tcp://%s:%d", host, port)
+
+	srv, err := NewTestServer()
+	if err != nil {
+		fmt.Println(errors.Wrap(err, "Error constructing server"))
+		os.Exit(2)
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != ua.BadServerHalted {
+			serveErr <- err
 		}
-		defer srv.Close()
-		go func() {
-			if err := srv.ListenAndServe(); err != ua.BadServerHalted {
+		close(serveErr)
+	}()
+
+	// Wait until the listener is accepting connections before running tests.
+	readyDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(readyDeadline) {
+		select {
+		case err := <-serveErr:
+			if err != nil {
 				fmt.Println(errors.Wrap(err, "Error starting server"))
 				os.Exit(3)
 			}
-		}()
+		default:
+		}
+		c, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
+		if dialErr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	// run the tests
+
 	res := m.Run()
-	defer os.Exit(res)
+	_ = srv.Close()
+	os.Exit(res)
 }
 
 // TestDiscoveryClient discovers connection information about a server.

@@ -9,7 +9,7 @@ pub struct RuleReport {
     pub name: String,
     /// 原始表达式字符串。
     pub expression: String,
-    /// 数据类型标签 ("uint" / "bool" / "float")。
+    /// 数据类型标签 ("uint" / "bool" / "float" / "double" 及别名)。
     pub data_type: String,
     /// 异常回退默认值。
     pub default_value: f64,
@@ -38,9 +38,9 @@ pub struct RuleReport {
     pub is_self_ref: bool,
     /// 表达式编译错误（tokenize / parse 阶段）。`None` 表示正常。
     pub compile_error: Option<String>,
-    /// data_type 字段是否合法（仅允许 `"uint"` / `"bool"` / `"float"`）。
+    /// data_type 字段是否合法（与 `rcd_server::calc_engine::config::normalize_data_type` 一致）。
     pub data_type_invalid: bool,
-    /// `max_limit < min_limit` 配置错误（始终触发 clamp 到边界）。
+    /// `max_limit < min_limit` 配置错误（主引擎会在编译阶段拒绝并跳过此规则）。
     pub limits_inconsistent: bool,
     /// kks_calc 在整个 calc.toml 中出现 >1 次。
     pub duplicate_kks: bool,
@@ -199,6 +199,38 @@ impl Default for Thresholds {
 }
 
 impl Thresholds {
+    /// 校验阈值满足正数与单调递增约束：`1 <= medium <= high <= critical`。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.depth_medium == 0 || self.depth_high == 0 || self.depth_critical == 0 {
+            return Err("深度阈值（depth_medium / depth_high / depth_critical）必须 >= 1".into());
+        }
+        if self.depth_medium > self.depth_high || self.depth_high > self.depth_critical {
+            return Err(format!(
+                "深度阈值必须满足 depth_medium ({}) <= depth_high ({}) <= depth_critical ({})",
+                self.depth_medium, self.depth_high, self.depth_critical
+            ));
+        }
+        if self.deps_medium == 0 || self.deps_high == 0 {
+            return Err("依赖数阈值（deps_medium / deps_high）必须 >= 1".into());
+        }
+        if self.deps_medium > self.deps_high {
+            return Err(format!(
+                "依赖数阈值必须满足 deps_medium ({}) <= deps_high ({})",
+                self.deps_medium, self.deps_high
+            ));
+        }
+        Ok(())
+    }
+
+    /// 规范化阈值（如加载持久化状态后）：保证所有阈值 >= 1 且满足单调递增。
+    pub fn normalize(&mut self) {
+        self.depth_medium = self.depth_medium.max(1);
+        self.depth_high = self.depth_high.max(self.depth_medium);
+        self.depth_critical = self.depth_critical.max(self.depth_high);
+        self.deps_medium = self.deps_medium.max(1);
+        self.deps_high = self.deps_high.max(self.deps_medium);
+    }
+
     /// 综合所有维度给出严重度。
     pub fn classify(&self, r: &RuleReport) -> Severity {
         // 编译失败 / 循环 / 自引用 / 字段错误 / 命名冲突 → 直接 Critical
@@ -251,5 +283,69 @@ fn bucket2(v: usize, m: usize, h: usize) -> Severity {
         Severity::Medium
     } else {
         Severity::Ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_thresholds_are_valid() {
+        assert!(Thresholds::default().validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_zero_and_non_monotonic_thresholds() {
+        let t = Thresholds {
+            depth_medium: 0,
+            ..Default::default()
+        };
+        assert!(t.validate().is_err());
+
+        let t = Thresholds {
+            depth_medium: 4,
+            depth_high: 3,
+            ..Default::default()
+        };
+        assert!(t.validate().is_err());
+
+        let t = Thresholds {
+            depth_high: 6,
+            depth_critical: 5,
+            ..Default::default()
+        };
+        assert!(t.validate().is_err());
+
+        let t = Thresholds {
+            deps_medium: 0,
+            ..Default::default()
+        };
+        assert!(t.validate().is_err());
+
+        let t = Thresholds {
+            deps_medium: 9,
+            deps_high: 8,
+            ..Default::default()
+        };
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn normalize_restores_positive_monotonic_order() {
+        let mut t = Thresholds {
+            depth_medium: 0,
+            depth_high: 0,
+            depth_critical: 0,
+            deps_medium: 10,
+            deps_high: 3,
+        };
+        t.normalize();
+        assert!(t.validate().is_ok());
+        assert_eq!(t.depth_medium, 1);
+        assert_eq!(t.depth_high, 1);
+        assert_eq!(t.depth_critical, 1);
+        assert_eq!(t.deps_medium, 10);
+        assert_eq!(t.deps_high, 10);
     }
 }

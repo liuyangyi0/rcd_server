@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode"
 
 	"rcd_manager/internal/api"
 	"rcd_manager/internal/domain"
@@ -20,7 +21,7 @@ type OPCBackend struct{ Runtime *Runtime }
 func (b OPCBackend) OpenSession(sessionID string) error { return b.Runtime.openSession(sessionID) }
 func (b OPCBackend) CloseSession(sessionID string)      { b.Runtime.closeSession(sessionID) }
 func (b OPCBackend) TouchSession(sessionID string) error {
-	return b.Runtime.routes.TouchSession(sessionID)
+	return b.Runtime.touchSession(sessionID)
 }
 func (b OPCBackend) ReadSample(sessionID string, key domain.NodeKey) domain.Sample {
 	return b.Runtime.ReadSample(sessionID, key)
@@ -62,7 +63,10 @@ func (r *Runtime) openSession(sessionID string) error {
 		return domain.ErrShuttingDown
 	}
 	if _, err := r.routes.Session(sessionID); err == nil {
-		_, err = r.routes.OpenSession(sessionID)
+		session, err := r.routes.OpenSession(sessionID)
+		if err == nil {
+			r.broker.Publish(api.Event{Type: "session.changed", SessionID: sessionID, Data: session})
+		}
 		return err
 	}
 	if len(r.routes.Sessions()) >= r.options.MaxSessions {
@@ -70,9 +74,17 @@ func (r *Runtime) openSession(sessionID string) error {
 	}
 	session, err := r.routes.OpenSession(sessionID)
 	if err == nil {
-		r.broker.Publish(api.Event{Type: "session.changed", Data: session})
+		r.broker.Publish(api.Event{Type: "session.changed", SessionID: sessionID, Data: session})
 	}
 	return err
+}
+
+func (r *Runtime) touchSession(sessionID string) error {
+	if err := r.routes.TouchSession(sessionID); err != nil {
+		return err
+	}
+	r.broker.Publish(api.Event{Type: "session.changed", SessionID: sessionID, Data: map[string]any{"session_id": sessionID}})
+	return nil
 }
 
 func (r *Runtime) closeSession(sessionID string) {
@@ -85,10 +97,15 @@ func (r *Runtime) selectSource(sessionID, groupID, sourceID string, revision uin
 }
 
 func (r *Runtime) selectSourceWithContext(ctx context.Context, sessionID, groupID, sourceID string, revision uint64, actor string) (domain.GroupRoute, error) {
+	clientName, _ := r.sessionClientInfo(sessionID)
 	r.configMu.Lock()
 	if r.closing.Load() {
 		r.configMu.Unlock()
 		return domain.GroupRoute{}, domain.ErrShuttingDown
+	}
+	previousSourceID := ""
+	if prevRoute, routeErr := r.routes.Route(sessionID, groupID); routeErr == nil {
+		previousSourceID = prevRoute.SourceID
 	}
 	route, err := r.routes.Select(sessionID, groupID, sourceID, revision)
 	if err != nil {
@@ -98,8 +115,15 @@ func (r *Runtime) selectSourceWithContext(ctx context.Context, sessionID, groupI
 	r.configMu.Unlock()
 	r.queueSessionRefresh(sessionID, groupID)
 	r.recordSelection(groupID)
-	r.audit(ctx, "session.selection", sessionID+"/"+groupID, route.Revision,
-		map[string]any{"source_id": sourceID, "actor": actor})
+	details := map[string]any{
+		"previous_source_id": previousSourceID,
+		"source_id":          sourceID,
+		"actor":              actor,
+	}
+	if clientName != "" {
+		details["session_client_name"] = clientName
+	}
+	r.audit(ctx, "session.selection", sessionID+"/"+groupID, route.Revision, details)
 	r.broker.Publish(api.Event{Type: "selection.changed", Data: map[string]any{"session_id": sessionID, "route": route}})
 	return route, nil
 }
@@ -133,7 +157,11 @@ func (r *Runtime) sampleForSourceAtIndex(sourceID string, point indexedPoint, in
 	r.mu.RLock()
 	status := r.statuses[sourceID]
 	r.mu.RUnlock()
-	if index == nil {
+	return r.sampleForSourceWithStatus(sourceID, status, point, index)
+}
+
+func (r *Runtime) sampleForSourceWithStatus(sourceID string, status opc.LowerStatus, point indexedPoint, index *catalogIndex) domain.Sample {
+	if sourceID == "" || index == nil {
 		return domain.Sample{Type: point.Node.DataType, Value: zeroValue(point.Node.DataType, point.Node.ValueRank), StatusCode: domain.StatusBadConfigurationError}
 	}
 	sourceNode, exists := index.sourceNode(sourceID, point.Node.Key.Identifier)
@@ -182,6 +210,8 @@ func (r *Runtime) WriteCommand(ctx context.Context, sessionID string, key domain
 	if passiveSendValue(payload) {
 		return r.writePassiveSendValue(ctx, sessionID, key, payload)
 	}
+	clientName, remoteAddr := r.sessionClientInfo(sessionID)
+	preview := sanitizeCommandPreview(payload, 128)
 	r.configMu.Lock()
 	if r.closing.Load() {
 		r.configMu.Unlock()
@@ -198,20 +228,29 @@ func (r *Runtime) WriteCommand(ctx context.Context, sessionID string, key domain
 		r.configMu.Unlock()
 		return commandErrorStatus(err), err
 	}
-	if err := r.repo.SaveCommand(context.Background(), command); err != nil {
-		_, _ = r.routes.FinishCommand(command.ID, domain.CommandFailed, domain.StatusCode(0x80010000), err.Error())
+	command.PayloadPreview = preview
+	command.ClientName = clientName
+	command.RemoteAddress = remoteAddr
+	r.routes.SetPendingCommandMeta(command.ID, preview, clientName, remoteAddr)
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	saveErr := r.repo.SaveCommand(saveCtx, command)
+	saveCancel()
+	if saveErr != nil {
+		_, _ = r.routes.FinishCommand(command.ID, domain.CommandFailed, domain.StatusCode(0x80010000), saveErr.Error())
 		r.configMu.Unlock()
-		return domain.StatusCode(0x80010000), fmt.Errorf("persist command before dispatch: %w", err)
+		return domain.StatusCode(0x80010000), fmt.Errorf("persist command before dispatch: %w", saveErr)
 	}
+	r.commandMu.Lock()
 	target, targetOK := r.captureLowerCommandTarget(command.SourceID, port, true)
 	if targetOK {
-		r.commandMu.Lock()
 		r.pendingCommandMeta[command.ID] = pendingCommandMeta{
 			generation: target.generation, epoch: target.globalEpoch, baselineSequence: target.baselineSequence,
 		}
-		r.commandMu.Unlock()
 	}
+	r.commandMu.Unlock()
+	r.inFlightCommands.Add(1)
 	r.configMu.Unlock()
+	defer r.inFlightCommands.Done()
 	// Publish Waiting before dispatch. A fast lower source may publish its ACK
 	// before Write returns, so publishing afterward could regress the audit feed.
 	r.broker.Publish(api.Event{Type: "command.changed", Data: command})
@@ -219,7 +258,7 @@ func (r *Runtime) WriteCommand(ctx context.Context, sessionID string, key domain
 		r.finishCommand(command.ID, domain.CommandFailed, domain.StatusBadNoCommunication, opc.ErrLowerUnavailable.Error())
 		return domain.StatusBadNoCommunication, opc.ErrLowerUnavailable
 	}
-	operationContext, cancel := context.WithTimeout(ctx, r.options.CommandTimeout)
+	operationContext, cancel := r.commandOperationContext(ctx)
 	defer cancel()
 	status, err := writePinned(operationContext, target, key, payload)
 	if err != nil || !statusIsGood(status) {
@@ -233,7 +272,7 @@ func (r *Runtime) WriteCommand(ctx context.Context, sessionID string, key domain
 		return status, err
 	}
 	if terminal := r.armWriteCommand(command.ID); terminal != nil {
-		r.finishCommand(command.ID, terminal.state, terminal.status, terminal.message)
+		r.finishCommandWithResponse(command.ID, terminal.state, terminal.status, terminal.message, terminal.response)
 	}
 	return status, nil
 }
@@ -242,6 +281,8 @@ func (r *Runtime) CallCommand(ctx context.Context, sessionID string, key domain.
 	if !strings.HasSuffix(key.Identifier, "_SendCommand") {
 		return "", domain.StatusBadConfigurationError, domain.ErrInvalid
 	}
+	clientName, remoteAddr := r.sessionClientInfo(sessionID)
+	preview := sanitizeCommandPreview(hexData, 128)
 	r.configMu.Lock()
 	if r.closing.Load() {
 		r.configMu.Unlock()
@@ -258,19 +299,28 @@ func (r *Runtime) CallCommand(ctx context.Context, sessionID string, key domain.
 		r.configMu.Unlock()
 		return "", commandErrorStatus(err), err
 	}
-	if err := r.repo.SaveCommand(context.Background(), command); err != nil {
-		_, _ = r.routes.FinishCommand(command.ID, domain.CommandFailed, domain.StatusCode(0x80010000), err.Error())
+	command.PayloadPreview = preview
+	command.ClientName = clientName
+	command.RemoteAddress = remoteAddr
+	r.routes.SetPendingCommandMeta(command.ID, preview, clientName, remoteAddr)
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	saveErr := r.repo.SaveCommand(saveCtx, command)
+	saveCancel()
+	if saveErr != nil {
+		_, _ = r.routes.FinishCommand(command.ID, domain.CommandFailed, domain.StatusCode(0x80010000), saveErr.Error())
 		r.configMu.Unlock()
-		return "", domain.StatusCode(0x80010000), fmt.Errorf("persist command before dispatch: %w", err)
+		return "", domain.StatusCode(0x80010000), fmt.Errorf("persist command before dispatch: %w", saveErr)
 	}
 	target, targetOK := r.captureLowerCommandTarget(command.SourceID, port, false)
+	r.inFlightCommands.Add(1)
 	r.configMu.Unlock()
+	defer r.inFlightCommands.Done()
 	r.broker.Publish(api.Event{Type: "command.changed", Data: command})
 	if !targetOK {
 		r.finishCommand(command.ID, domain.CommandFailed, domain.StatusBadNoCommunication, opc.ErrLowerUnavailable.Error())
 		return "", domain.StatusBadNoCommunication, opc.ErrLowerUnavailable
 	}
-	operationContext, cancel := context.WithTimeout(ctx, r.options.CommandTimeout)
+	operationContext, cancel := r.commandOperationContext(ctx)
 	defer cancel()
 	result, status, err := callPinned(operationContext, target, key, hexData)
 	state := domain.CommandReceived
@@ -283,8 +333,18 @@ func (r *Runtime) CallCommand(ctx context.Context, sessionID string, key domain.
 		} else if statusIsGood(status) {
 			status = domain.StatusBadNoCommunication
 		}
+		trimmedResult := strings.TrimSpace(result)
+		if message == "" {
+			if trimmedResult != "" {
+				message = trimmedResult
+			} else {
+				message = fmt.Sprintf("downstream method returned status 0x%08X", uint32(status))
+			}
+		} else if trimmedResult != "" && !strings.Contains(message, trimmedResult) {
+			message = message + ": " + trimmedResult
+		}
 	}
-	r.finishCommand(command.ID, state, status, message)
+	r.finishCommandWithResponse(command.ID, state, status, message, sanitizeCommandPreview(result, 128))
 	return result, status, err
 }
 
@@ -313,9 +373,9 @@ func (r *Runtime) completeWriteFromAck(sourceID, port string, sample domain.Samp
 	// 250 ms sampling window. QueueSize=1 then exposes only the terminal 1.
 	// Exact source, epoch and a sequence newer than the pre-dispatch baseline
 	// already reject retained/late ACKs, so observing 2 is useful but optional.
-	terminal := pendingCommandTerminal{state: domain.CommandReceived, status: sample.StatusCode}
+	terminal := pendingCommandTerminal{state: domain.CommandReceived, status: sample.StatusCode, response: ack}
 	if ack == "3" {
-		terminal = pendingCommandTerminal{state: domain.CommandFailed, status: domain.StatusBadUnexpectedError, message: "lower source rejected command"}
+		terminal = pendingCommandTerminal{state: domain.CommandFailed, status: domain.StatusBadUnexpectedError, message: "lower source rejected command", response: ack}
 	}
 	if !meta.armed {
 		meta.terminal = &terminal
@@ -324,7 +384,7 @@ func (r *Runtime) completeWriteFromAck(sourceID, port string, sample domain.Samp
 		return
 	}
 	r.commandMu.Unlock()
-	r.finishCommand(command.ID, terminal.state, terminal.status, terminal.message)
+	r.finishCommandWithResponse(command.ID, terminal.state, terminal.status, terminal.message, terminal.response)
 }
 
 func passiveSendValue(value string) bool {
@@ -352,19 +412,45 @@ func (r *Runtime) writePassiveSendValue(ctx context.Context, sessionID string, k
 		r.configMu.Unlock()
 		return commandErrorStatus(err), err
 	}
-	target, targetOK := r.captureLowerCommandTarget(session.Routes[point.GroupID].SourceID,
-		strings.TrimSuffix(key.Identifier, "_Send"), false)
-	r.configMu.Unlock()
+	sourceID := session.Routes[point.GroupID].SourceID
+	port := strings.TrimSuffix(key.Identifier, "_Send")
+	if _, pending := r.routes.PendingCommand(sourceID, port); pending {
+		r.configMu.Unlock()
+		return domain.StatusBadWaitingForResponse, domain.ErrCommandPending
+	}
+	target, targetOK := r.captureLowerCommandTarget(sourceID, port, false)
 	if !targetOK {
+		r.configMu.Unlock()
 		return domain.StatusBadNoCommunication, opc.ErrLowerUnavailable
 	}
-	operationContext, cancel := context.WithTimeout(ctx, r.options.CommandTimeout)
+	r.inFlightCommands.Add(1)
+	r.configMu.Unlock()
+	defer r.inFlightCommands.Done()
+	if strings.EqualFold(strings.TrimSpace(payload), "IDLE") {
+		payload = "IDLE"
+	}
+	operationContext, cancel := r.commandOperationContext(ctx)
 	defer cancel()
 	status, err := writePinned(operationContext, target, key, payload)
 	if errors.Is(operationContext.Err(), context.DeadlineExceeded) {
 		return domain.StatusBadTimeout, operationContext.Err()
 	}
 	return status, err
+}
+
+func (r *Runtime) commandOperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	operationContext, cancel := context.WithTimeout(ctx, r.options.CommandTimeout)
+	r.mu.RLock()
+	runCtx := r.runContext
+	r.mu.RUnlock()
+	if runCtx == nil {
+		return operationContext, cancel
+	}
+	stop := context.AfterFunc(runCtx, cancel)
+	return operationContext, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (r *Runtime) armWriteCommand(commandID string) *pendingCommandTerminal {
@@ -384,17 +470,31 @@ func (r *Runtime) armWriteCommand(commandID string) *pendingCommandTerminal {
 }
 
 func (r *Runtime) finishCommand(id string, state domain.CommandState, status domain.StatusCode, message string) {
+	r.finishCommandWithResponse(id, state, status, message, "")
+}
+
+func (r *Runtime) finishCommandWithResponse(id string, state domain.CommandState, status domain.StatusCode, message, response string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	r.finishCommandContextWithResponse(ctx, id, state, status, message, response)
+}
+
+func (r *Runtime) finishCommandContext(ctx context.Context, id string, state domain.CommandState, status domain.StatusCode, message string) {
+	r.finishCommandContextWithResponse(ctx, id, state, status, message, "")
+}
+
+func (r *Runtime) finishCommandContextWithResponse(ctx context.Context, id string, state domain.CommandState, status domain.StatusCode, message, response string) {
 	r.commandMu.Lock()
 	command, exists := r.dirtyCommands[id]
 	if !exists {
 		var err error
-		command, err = r.routes.PrepareCommandFinish(id, state, status, message, time.Now().UTC())
+		command, err = r.routes.PrepareCommandFinishWithResponse(id, state, status, message, response, r.now())
 		if err != nil {
 			r.commandMu.Unlock()
 			return
 		}
 	}
-	if err := r.repo.SaveCommand(context.Background(), command); err != nil {
+	if err := r.repo.SaveCommand(ctx, command); err != nil {
 		r.dirtyCommands[id] = command
 		r.setCommandPersistError(err)
 		r.commandMu.Unlock()
@@ -415,10 +515,7 @@ func (r *Runtime) finishCommand(id string, state domain.CommandState, status dom
 		r.setCommandPersistError(nil)
 	}
 	r.commandMu.Unlock()
-	for _, change := range routeChanges {
-		r.queueSessionRefresh(change.SessionID, change.Route.GroupID)
-		r.broker.Publish(api.Event{Type: "selection.changed", Data: change})
-	}
+	r.emitSessionRouteChanges(routeChanges)
 	r.broker.Publish(api.Event{Type: "command.changed", Data: command})
 }
 
@@ -432,7 +529,7 @@ func (r *Runtime) setCommandPersistError(err error) {
 	r.mu.Unlock()
 }
 
-func (r *Runtime) retryDirtyCommands() {
+func (r *Runtime) retryDirtyCommands(ctx context.Context) {
 	r.commandMu.Lock()
 	commands := make([]domain.PendingCommand, 0, len(r.dirtyCommands))
 	for _, command := range r.dirtyCommands {
@@ -440,8 +537,53 @@ func (r *Runtime) retryDirtyCommands() {
 	}
 	r.commandMu.Unlock()
 	for _, command := range commands {
-		r.finishCommand(command.ID, command.State, command.StatusCode, command.Error)
+		r.finishCommandContextWithResponse(ctx, command.ID, command.State, command.StatusCode, command.Error, command.Response)
 	}
+}
+
+func (r *Runtime) sessionClientInfo(sessionID string) (clientName, remoteAddress string) {
+	r.mu.RLock()
+	fast := r.sessionClientInfoFn
+	provider := r.sessionViews
+	r.mu.RUnlock()
+	if fast != nil {
+		if name, addr, ok := fast(sessionID); ok {
+			return name, addr
+		}
+		return "", ""
+	}
+	if provider == nil {
+		return "", ""
+	}
+	views := provider()
+	if view, ok := views[sessionID]; ok {
+		return view.ClientName, view.RemoteAddress
+	}
+	return "", ""
+}
+
+func sanitizeCommandPreview(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 128
+	}
+	var builder strings.Builder
+	builder.Grow(min(len(raw), maxRunes))
+	for _, ch := range raw {
+		if ch == '\r' || ch == '\n' || ch == '\t' {
+			builder.WriteByte(' ')
+			continue
+		}
+		if unicode.IsControl(ch) || unicode.Is(unicode.Cf, ch) {
+			continue
+		}
+		builder.WriteRune(ch)
+	}
+	cleaned := strings.TrimSpace(builder.String())
+	runes := []rune(cleaned)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return cleaned
 }
 
 type lowerCommandTarget struct {
@@ -522,10 +664,11 @@ func (r *Runtime) commandSweeper() {
 		case <-r.statusPersistWake:
 			r.retryDirtyStatuses(ctx)
 		case now := <-ticker.C:
-			r.retryDirtyCommands()
+			r.retryDirtyCommands(ctx)
 			r.sweepExpiredCommands(now)
 			r.retryDirtyCatalogs(ctx)
 			r.retryDirtyAudits(ctx)
+			r.checkOperationalAlarms(r.now())
 			r.retryDirtyStatuses(ctx)
 			r.retryDirtyUpstream()
 			r.retryMissingLowers()
@@ -633,7 +776,8 @@ func (r *Runtime) persistDirtyCatalogs(ctx context.Context) {
 		}
 		r.mu.Lock()
 		current, exists := r.dirtyCatalogs[sourceID]
-		if exists && current.DiscoveredAt.Equal(catalog.DiscoveredAt) {
+		if exists && current.DiscoveredAt.Equal(catalog.DiscoveredAt) &&
+			current.State == catalog.State && len(current.Nodes) == len(catalog.Nodes) {
 			delete(r.dirtyCatalogs, sourceID)
 		}
 		if len(r.dirtyCatalogs) == 0 {
@@ -665,45 +809,67 @@ func (r *Runtime) LowerStatus(sourceID string) (opc.LowerStatus, bool) {
 }
 
 func (r *Runtime) SourcePointStatistics(sourceID string) opc.PointStatistics {
+	stats, _ := r.sourcePointDetails(sourceID)
+	return stats
+}
+
+func (r *Runtime) sourcePointDetails(sourceID string) (opc.PointStatistics, map[string]int) {
 	r.mu.RLock()
 	index := r.index
-	catalog := r.catalogs[sourceID]
-	nodes := make([]domain.CatalogNode, 0)
+	status := r.statuses[sourceID]
+	var indexedNodes map[string]domain.CatalogNode
 	if index != nil {
-		if indexedNodes, exists := index.sourceNodes[sourceID]; exists {
-			nodes = make([]domain.CatalogNode, 0, len(indexedNodes))
-			for _, node := range indexedNodes {
-				nodes = append(nodes, node)
+		indexedNodes = index.sourceNodes[sourceID]
+	}
+	fallbackBad := 0
+	if len(indexedNodes) == 0 {
+		for _, node := range r.catalogs[sourceID].Nodes {
+			if node.Class == domain.NodeClassVariable {
+				fallbackBad++
 			}
 		}
 	}
-	if len(nodes) == 0 {
-		nodes = append(nodes, catalog.Nodes...)
-	}
 	r.mu.RUnlock()
 
+	if len(indexedNodes) == 0 {
+		var counts map[string]int
+		if fallbackBad > 0 {
+			code := domain.StatusBadNoCommunication
+			if status.Connection == opc.ConnectionConnected && status.Session == opc.SessionActive {
+				code = domain.StatusBadWaitingInitialData
+			}
+			counts = map[string]int{fmt.Sprintf("0x%08X", uint32(code)): fallbackBad}
+		}
+		return opc.PointStatistics{Bad: fallbackBad, Total: fallbackBad}, counts
+	}
 	stats := opc.PointStatistics{}
-	for _, node := range nodes {
+	var badCodes map[string]int
+	recordBad := func(code domain.StatusCode) {
+		if badCodes == nil {
+			badCodes = make(map[string]int)
+		}
+		badCodes[fmt.Sprintf("0x%08X", uint32(code))]++
+	}
+	for identifier, node := range indexedNodes {
 		if node.Class != domain.NodeClassVariable {
 			continue
 		}
 		stats.Total++
-		if index == nil {
-			stats.Bad++
-			continue
-		}
-		point, exists := index.pointByNode[node.Key.Identifier]
+		point, exists := index.pointByNode[identifier]
 		if !exists || !containsString(point.SourceIDs, sourceID) {
 			stats.Bad++
+			recordBad(domain.StatusBadConfigurationError)
 			continue
 		}
-		if statusIsGood(r.sampleForSourceAtIndex(sourceID, point, index).StatusCode) {
+		sample := r.sampleForSourceWithStatus(sourceID, status, point, index)
+		if statusIsGood(sample.StatusCode) {
 			stats.Good++
 		} else {
 			stats.Bad++
+			recordBad(sample.StatusCode)
 		}
 	}
-	return stats
+	return stats, badCodes
 }
 
 func (r *Runtime) GroupForNode(identifier string) (string, bool) {

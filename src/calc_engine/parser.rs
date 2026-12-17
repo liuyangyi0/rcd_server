@@ -114,10 +114,14 @@ fn collect_variables(expr: &Expr, out: &mut Vec<String>) {
 //  解析器
 // ============================================================
 
+/// 表达式递归嵌套深度上限，防止极端嵌套括号/一元运算导致栈溢出。
+pub const MAX_EXPR_DEPTH: usize = 128;
+
 /// Pratt 解析器。
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 /// 将 Token 列表解析为 AST。
@@ -125,7 +129,11 @@ struct Parser {
 /// # Errors
 /// 表达式不合法时返回描述性错误信息。
 pub fn parse(tokens: Vec<Token>) -> Result<Expr, String> {
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let expr = parser.expr_bp(0)?;
     if parser.peek() != &Token::Eof {
         return Err(format!("解析完成后仍有多余的 Token: {:?}", parser.peek()));
@@ -146,6 +154,16 @@ impl Parser {
 
     /// Pratt 解析核心：以 `min_bp` 为最低绑定力解析表达式。
     fn expr_bp(&mut self, min_bp: u8) -> Result<Expr, String> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(format!("表达式嵌套深度超过上限 ({})", MAX_EXPR_DEPTH));
+        }
+        self.depth += 1;
+        let result = self.expr_bp_inner(min_bp);
+        self.depth -= 1;
+        result
+    }
+
+    fn expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr, String> {
         // ---- 前缀部分 ----
         let mut lhs = match self.advance() {
             Token::Int(n) => Expr::Literal(Literal::Int(n)),
@@ -577,5 +595,35 @@ mod tests {
     fn parse_if_rejects_wrong_arity() {
         assert!(parse_expr("IF(a, b)").is_err());
         assert!(parse_expr("IF(a, b, c, d)").is_err());
+    }
+
+    #[test]
+    fn parse_enforces_max_expr_depth_for_parens_unary_and_if() {
+        let at_limit = format!(
+            "{}1{}",
+            "(".repeat(MAX_EXPR_DEPTH - 1),
+            ")".repeat(MAX_EXPR_DEPTH - 1)
+        );
+        assert!(parse_expr(&at_limit).is_ok());
+
+        let over_parens = format!(
+            "{}1{}",
+            "(".repeat(MAX_EXPR_DEPTH),
+            ")".repeat(MAX_EXPR_DEPTH)
+        );
+        let err = parse_expr(&over_parens).unwrap_err();
+        assert!(err.contains("嵌套深度"), "got: {err}");
+
+        let over_unary = format!("{}1", "!".repeat(MAX_EXPR_DEPTH));
+        assert!(parse_expr(&over_unary).is_err());
+
+        let mut over_if = "1".to_string();
+        for _ in 0..MAX_EXPR_DEPTH {
+            over_if = format!("IF(1, {}, 0)", over_if);
+        }
+        assert!(parse_expr(&over_if).is_err());
+
+        let flat_chain = format!("{}1", "1 + ".repeat(300));
+        assert!(parse_expr(&flat_chain).is_ok());
     }
 }

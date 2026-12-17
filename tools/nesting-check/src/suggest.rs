@@ -13,15 +13,16 @@ pub fn suggest(r: &RuleReport, t: &Thresholds) -> Vec<Suggestion> {
     // ---- 编译错误 ----
     if let Some(err) = &r.compile_error {
         out.push(Suggestion {
-            title: "表达式无法被引擎编译".into(),
+            title: "规则无法被引擎编译".into(),
             detail: format!(
-                "tokenize/parse 阶段失败：{}\n\
+                "编译/参数校验阶段失败：{}\n\
                  calc_engine 会在启动时记录 error 日志并跳过此规则。\n\
                  常见原因：\n\
+                 • kks_calc 为空或全为空白；\n\
+                 • default_value / min_limit / max_limit 包含 NaN 或 Infinity；\n\
                  • 用了单个 `=` 而不是 `==`；\n\
                  • 括号不匹配；\n\
-                 • 表达式为空或只有空白；\n\
-                 • 出现非法字符（@、#、$ 等）。",
+                 • 表达式为空或出现非法字符（@、#、$ 等）。",
                 err
             ),
         });
@@ -32,9 +33,10 @@ pub fn suggest(r: &RuleReport, t: &Thresholds) -> Vec<Suggestion> {
         out.push(Suggestion {
             title: "data_type 取值非法".into(),
             detail: format!(
-                "当前值 `{}`。calc_engine 仅识别 `uint` / `bool` / `float`，\n\
-                 其他值（包括拼写错误，如 `Uint`、`int`、`f32`）会按 `float` 处理且不报错，\n\
-                 容易把语义带偏。请改为这三个值之一。",
+                "当前值 `{}`。calc_engine 仅识别 `uint`/`u32`/`uint32`、`bool`/`boolean`、\n\
+                 `float`/`f32`、`double`/`f64`（大小写不敏感）；\n\
+                 非法值会导致主引擎在启动编译阶段直接跳过此规则，不会输出到 OPC UA。\n\
+                 请改为上述合法类型之一。",
                 r.data_type
             ),
         });
@@ -46,8 +48,8 @@ pub fn suggest(r: &RuleReport, t: &Thresholds) -> Vec<Suggestion> {
             title: "上下限设置矛盾".into(),
             detail: format!(
                 "max_limit = {}，min_limit = {}。\n\
-                 calc_engine 用 `clamp(min_limit, max_limit)` 钳制结果，当 max < min 时\n\
-                 行为退化（结果会被钳到 min_limit 上）。请检查配置，或省略两者使用默认无限制。",
+                 当 min_limit > max_limit 时，calc_engine 会在启动编译阶段直接拒绝并跳过此规则。\n\
+                 请调整上下限使 min_limit <= max_limit，或省略两者使用默认无限制。",
                 r.max_limit, r.min_limit
             ),
         });
@@ -58,8 +60,8 @@ pub fn suggest(r: &RuleReport, t: &Thresholds) -> Vec<Suggestion> {
         out.push(Suggestion {
             title: "kks_calc 在文件中重复".into(),
             detail: format!(
-                "`{}` 出现在多条 [[rules]] 块里。calc_engine 会把它们都当作独立节点编译，\n\
-                 但拓扑排序与 OPC UA 节点空间会以最后一条覆盖前面，造成调试困难。\n\
+                "`{}` 出现在多条 [[rules]] 块里。calc_engine 按配置文件顺序保留首条有效规则，\n\
+                 后续同名规则会被跳过并记录 error 日志，容易造成配置与预期不一致。\n\
                  请合并表达式，或改名一条。",
                 r.name
             ),
@@ -214,4 +216,58 @@ fn expression_is_trivial(expr: &str) -> bool {
     !expr.contains('(')
         && expr.len() <= 30
         && expr.split(|c: char| "+-*/%".contains(c)).count() <= 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report() -> RuleReport {
+        RuleReport {
+            name: "X".into(),
+            expression: "a + 1".into(),
+            data_type: "float".into(),
+            default_value: 0.0,
+            max_limit: f64::MAX,
+            min_limit: f64::MIN,
+            direct_deps: vec!["a".into()],
+            rule_deps: vec![],
+            base_deps: vec!["a".into()],
+            max_chain_depth: 1,
+            chain_example: vec!["X".into()],
+            dependents: vec![],
+            in_cycle: false,
+            blocked_by_cycle: false,
+            is_self_ref: false,
+            compile_error: None,
+            data_type_invalid: false,
+            limits_inconsistent: false,
+            duplicate_kks: false,
+            collides_with_csv: false,
+            missing_in_csv: vec![],
+            source_line: 1,
+        }
+    }
+
+    #[test]
+    fn duplicate_and_data_type_suggestions_match_calc_engine_semantics() {
+        let mut r = sample_report();
+        r.data_type = "text".into();
+        r.data_type_invalid = true;
+        r.duplicate_kks = true;
+        let list = suggest(&r, &Thresholds::default());
+        let dt_s = list
+            .iter()
+            .find(|s| s.title == "data_type 取值非法")
+            .unwrap();
+        assert!(dt_s.detail.contains("double") && dt_s.detail.contains("f64"));
+        assert!(dt_s.detail.contains("跳过此规则"));
+
+        let dup_s = list
+            .iter()
+            .find(|s| s.title == "kks_calc 在文件中重复")
+            .unwrap();
+        assert!(dup_s.detail.contains("首条有效规则"));
+        assert!(!dup_s.detail.contains("最后一条"));
+    }
 }

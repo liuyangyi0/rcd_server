@@ -70,6 +70,34 @@ pub(crate) enum ControllerCommand {
 
 type PendingMessageResponse = dyn Future<Output = Result<Response, String>> + Send + Sync + 'static;
 
+const DEFAULT_CLOSING_TIMEOUT: Duration = Duration::from_secs(3);
+const MIN_SECURE_CHANNEL_TOKEN_LIFETIME_MS: u32 = 10_000;
+const DEFAULT_SECURE_CHANNEL_TOKEN_LIFETIME_MS: u32 = 300_000;
+
+fn effective_request_timeout_ms(timeout_hint: u32, max_timeout_ms: u32) -> u32 {
+    if max_timeout_ms == 0 {
+        timeout_hint
+    } else if timeout_hint == 0 {
+        max_timeout_ms
+    } else {
+        max_timeout_ms.min(timeout_hint)
+    }
+}
+
+fn revise_secure_channel_lifetime_ms(requested_lifetime: u32, max_lifetime_ms: u32) -> u32 {
+    let default_lifetime = if max_lifetime_ms == 0 {
+        DEFAULT_SECURE_CHANNEL_TOKEN_LIFETIME_MS
+    } else {
+        max_lifetime_ms
+    };
+    let min_lifetime = MIN_SECURE_CHANNEL_TOKEN_LIFETIME_MS.min(default_lifetime);
+    if requested_lifetime == 0 {
+        default_lifetime
+    } else {
+        requested_lifetime.clamp(min_lifetime, default_lifetime)
+    }
+}
+
 /// Master type managing a single connection.
 pub(crate) struct SessionController {
     channel: SecureChannel,
@@ -81,6 +109,8 @@ pub(crate) struct SessionController {
     pending_messages: FuturesUnordered<Pin<Box<PendingMessageResponse>>>,
     info: Arc<ServerInfo>,
     deadline: Instant,
+    closing_deadline: Option<tokio::time::Instant>,
+    closing_timeout: Duration,
 }
 
 enum RequestProcessResult {
@@ -188,6 +218,8 @@ impl SessionController {
             message_handler: MessageHandler::new(info.clone(), node_managers, subscriptions),
             deadline: Instant::now()
                 + Duration::from_secs(info.config.tcp_config.hello_timeout as u64),
+            closing_deadline: None,
+            closing_timeout: DEFAULT_CLOSING_TIMEOUT,
             info,
             pending_messages: FuturesUnordered::new(),
         }
@@ -195,25 +227,37 @@ impl SessionController {
 
     async fn run(mut self, mut command: tokio::sync::mpsc::Receiver<ControllerCommand>) {
         loop {
-            let resp_fut = if self.pending_messages.is_empty() {
+            if self.transport.is_closing() && self.closing_deadline.is_none() {
+                self.closing_deadline = Some(tokio::time::Instant::now() + self.closing_timeout);
+            }
+            let is_closing = self.transport.is_closing();
+            let resp_fut = if is_closing || self.pending_messages.is_empty() {
                 Either::Left(futures::future::pending::<Option<Result<Response, String>>>())
             } else {
                 Either::Right(self.pending_messages.next())
             };
+            let close_timeout_fut = match self.closing_deadline {
+                Some(dl) => Either::Left(tokio::time::sleep_until(dl)),
+                None => Either::Right(futures::future::pending()),
+            };
 
             tokio::select! {
-                _ = tokio::time::sleep_until(self.deadline.into()) => {
+                _ = tokio::time::sleep_until(self.deadline.into()), if !is_closing => {
                     warn!("Connection timed out, closing");
                     self.fatal_error(StatusCode::BadTimeout, "Connection timeout");
                 }
-                cmd = command.recv() => {
+                cmd = command.recv(), if !is_closing => {
                     match cmd {
                         Some(ControllerCommand::Close) | None => {
                             self.fatal_error(StatusCode::BadServerHalted, "Server stopped");
                         }
                     }
                 }
-                msg = resp_fut => {
+                _ = close_timeout_fut, if is_closing => {
+                    warn!("Connection close flush timed out, aborting connection");
+                    break;
+                }
+                msg = resp_fut, if !is_closing => {
                     let msg = match msg {
                         Some(Ok(x)) => x,
                         Some(Err(e)) => {
@@ -239,7 +283,7 @@ impl SessionController {
                     match res {
                         TransportPollResult::IncomingMessage(req) => {
                             if matches!(self.process_request(req).await, RequestProcessResult::Close) {
-                                self.transport.set_closing();
+                                self.begin_closing();
                             }
                         }
                         TransportPollResult::RecoverableError(s, id, handle) => {
@@ -252,6 +296,9 @@ impl SessionController {
                         }
                         TransportPollResult::Error(s) => {
                             error!("Fatal transport error: {s}");
+                            if self.transport.is_closing() {
+                                break;
+                            }
                             self.fatal_error(s, "Transport error");
                         }
                         TransportPollResult::Closed => break,
@@ -279,11 +326,18 @@ impl SessionController {
         }
     }
 
+    fn begin_closing(&mut self) {
+        self.transport.set_closing();
+        if self.closing_deadline.is_none() {
+            self.closing_deadline = Some(tokio::time::Instant::now() + self.closing_timeout);
+        }
+    }
+
     fn fatal_error(&mut self, err: StatusCode, msg: &str) {
         if !self.transport.is_closing() {
             self.transport.enqueue_error(ErrorMessage::new(err, msg));
         }
-        self.transport.set_closing();
+        self.begin_closing();
     }
 
     async fn process_request(&mut self, req: Request) -> RequestProcessResult {
@@ -484,13 +538,10 @@ impl SessionController {
                 debug!("Received request on session {session_id}");
 
                 let deadline = {
-                    let timeout = message.request_header().timeout_hint;
-                    let max_timeout = self.info.config.max_timeout_ms;
-                    let timeout = if max_timeout == 0 {
-                        timeout
-                    } else {
-                        max_timeout.max(timeout)
-                    };
+                    let timeout = effective_request_timeout_ms(
+                        message.request_header().timeout_hint,
+                        self.info.config.max_timeout_ms,
+                    );
                     if timeout == 0 {
                         // Just set some huge value. A request taking a day can probably
                         // be safely canceled...
@@ -705,11 +756,10 @@ impl SessionController {
         self.channel
             .set_remote_cert_from_byte_string(&security_header.sender_certificate)?;
 
-        let revised_lifetime = self
-            .info
-            .config
-            .max_secure_channel_token_lifetime_ms
-            .min(request.requested_lifetime);
+        let revised_lifetime = revise_secure_channel_lifetime_ms(
+            request.requested_lifetime,
+            self.info.config.max_secure_channel_token_lifetime_ms,
+        );
         self.channel.set_token_lifetime(revised_lifetime);
 
         self.channel
@@ -769,5 +819,164 @@ impl SecureChannelState {
     fn create_token_id(&mut self) -> u32 {
         self.last_token_id += 1;
         self.last_token_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use opcua_core::{comms::buffer::SendBuffer, sync::RwLock};
+    use opcua_crypto::CertificateStore;
+    use opcua_types::DecodingOptions;
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+    };
+
+    use crate::{
+        diagnostics::NamespaceMetadata, node_manager::memory::simple_node_manager,
+        transport::tcp::TcpTransport, ServerBuilder,
+    };
+
+    use super::{
+        effective_request_timeout_ms, revise_secure_channel_lifetime_ms, ControllerCommand,
+        SessionController,
+    };
+
+    fn make_test_controller(server_stream: TcpStream) -> SessionController {
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_controller_test_{}",
+            std::process::id()
+        ));
+        let (_server, handle) = ServerBuilder::new_anonymous("controller-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(&pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:controller-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build");
+
+        let transport = TcpTransport::for_test(
+            server_stream,
+            SendBuffer::new(8192, 65536, 16, true),
+            DecodingOptions::default(),
+        );
+        SessionController::new(
+            transport,
+            Arc::new(RwLock::new(crate::session::manager::SessionManager::new(
+                handle.info().clone(),
+                Arc::new(tokio::sync::Notify::new()),
+            ))),
+            Arc::new(RwLock::new(CertificateStore::new(&pki_dir))),
+            handle.info().clone(),
+            handle.node_managers().clone(),
+            handle.subscriptions().clone(),
+        )
+    }
+
+    #[test]
+    fn effective_request_timeout_respects_max_timeout_and_zero() {
+        assert_eq!(effective_request_timeout_ms(0, 0), 0);
+        assert_eq!(effective_request_timeout_ms(5_000, 0), 5_000);
+        assert_eq!(effective_request_timeout_ms(0, 300_000), 300_000);
+        assert_eq!(effective_request_timeout_ms(5_000, 300_000), 5_000);
+        assert_eq!(effective_request_timeout_ms(900_000, 300_000), 300_000);
+    }
+
+    #[test]
+    fn revise_secure_channel_lifetime_handles_zero_and_positive_floor() {
+        assert_eq!(revise_secure_channel_lifetime_ms(0, 300_000), 300_000);
+        assert_eq!(revise_secure_channel_lifetime_ms(1, 300_000), 10_000);
+        assert_eq!(revise_secure_channel_lifetime_ms(60_000, 300_000), 60_000);
+        assert_eq!(revise_secure_channel_lifetime_ms(900_000, 300_000), 300_000);
+        assert_eq!(revise_secure_channel_lifetime_ms(0, 5_000), 5_000);
+        assert_eq!(revise_secure_channel_lifetime_ms(1, 5_000), 5_000);
+        assert_eq!(revise_secure_channel_lifetime_ms(0, 0), 300_000);
+    }
+
+    #[tokio::test]
+    async fn timeout_exits_cleanly_without_spinning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.unwrap();
+        let (server_stream, _) = server_res.unwrap();
+
+        let mut controller = make_test_controller(server_stream);
+        controller.deadline = Instant::now() - Duration::from_millis(10);
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+
+        tokio::time::timeout(Duration::from_secs(2), controller.run(rx))
+            .await
+            .expect("controller must exit promptly on timeout without spinning");
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert!(received.starts_with(b"ERRF"));
+    }
+
+    #[tokio::test]
+    async fn close_command_and_dropped_sender_exit_without_spinning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.unwrap();
+        let (server_stream, _) = server_res.unwrap();
+
+        let controller = make_test_controller(server_stream);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(ControllerCommand::Close).await.unwrap();
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(2), controller.run(rx))
+            .await
+            .expect("controller must exit promptly on Close command without spinning");
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert!(received.starts_with(b"ERRF"));
+    }
+
+    #[tokio::test]
+    async fn stalled_socket_exits_when_closing_deadline_elapses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _stalled_client = client_res.unwrap();
+        let (server_stream, _) = server_res.unwrap();
+
+        // Fill the OS TCP send buffer while the peer never reads so flushing blocks.
+        let chunk = vec![0u8; 64 * 1024];
+        let mut total = 0usize;
+        while total < 32 * 1024 * 1024 {
+            match server_stream.try_write(&chunk) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected try_write error: {e}"),
+            }
+        }
+
+        let mut controller = make_test_controller(server_stream);
+        controller.deadline = Instant::now() - Duration::from_millis(10);
+        controller.closing_timeout = Duration::from_millis(80);
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), controller.run(rx))
+            .await
+            .expect("stalled closing socket must exit once closing_deadline elapses");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

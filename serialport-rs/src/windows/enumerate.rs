@@ -9,8 +9,9 @@ use winapi::shared::winerror::*;
 use winapi::um::cfgmgr32::*;
 use winapi::um::cguid::GUID_NULL;
 use winapi::um::errhandlingapi::GetLastError;
+use winapi::um::handleapi::INVALID_HANDLE_VALUE;
 use winapi::um::setupapi::*;
-use winapi::um::winnt::KEY_READ;
+use winapi::um::winnt::{KEY_READ, REG_SZ};
 use winapi::um::winreg::*;
 
 use crate::{Error, ErrorKind, Result, SerialPortInfo, SerialPortType, UsbPortInfo};
@@ -123,6 +124,33 @@ fn parse_usb_port_info(hardware_id: &str, parent_hardware_id: Option<&str>) -> O
     })
 }
 
+fn is_reg_success(status: LSTATUS) -> bool {
+    status == ERROR_SUCCESS as LSTATUS
+}
+
+fn utf16_from_byte_len(buf: &[u16], byte_len: DWORD) -> String {
+    let code_units = (byte_len as usize / mem::size_of::<u16>()).min(buf.len());
+    let slice = &buf[..code_units];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end])
+}
+
+fn merge_registry_ports(ports: &mut Vec<SerialPortInfo>, mut raw_ports_set: HashSet<String>) {
+    // remove any duplicates. HashSet makes this relatively cheap
+    for port in ports.iter() {
+        raw_ports_set.remove(&port.port_name);
+    }
+    // add remaining ports as "unknown" type
+    for raw_port in raw_ports_set {
+        if !raw_port.is_empty() {
+            ports.push(SerialPortInfo {
+                port_name: raw_port,
+                port_type: SerialPortType::Unknown,
+            });
+        }
+    }
+}
+
 struct PortDevices {
     /// Handle to a device information set.
     hdi: HDEVINFO,
@@ -134,10 +162,13 @@ struct PortDevices {
 impl PortDevices {
     // Creates PortDevices object which represents the set of devices associated with a particular
     // Ports class (given by `guid`).
-    pub fn new(guid: &GUID) -> Self {
-        PortDevices {
-            hdi: unsafe { SetupDiGetClassDevsA(guid, ptr::null(), ptr::null_mut(), DIGCF_PRESENT) },
-            dev_idx: 0,
+    pub fn new(guid: &GUID) -> Option<Self> {
+        let hdi =
+            unsafe { SetupDiGetClassDevsW(guid, ptr::null(), ptr::null_mut(), DIGCF_PRESENT) };
+        if hdi == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(PortDevices { hdi, dev_idx: 0 })
         }
     }
 }
@@ -148,6 +179,9 @@ impl Iterator for PortDevices {
     /// Iterator which returns a PortDevice from the set of PortDevices associated with a
     /// particular PortDevices class (guid).
     fn next(&mut self) -> Option<PortDevice> {
+        if self.hdi == INVALID_HANDLE_VALUE {
+            return None;
+        }
         let mut port_dev = PortDevice {
             hdi: self.hdi,
             devinfo_data: SP_DEVINFO_DATA {
@@ -170,9 +204,11 @@ impl Iterator for PortDevices {
 
 impl Drop for PortDevices {
     fn drop(&mut self) {
-        // Release the PortDevices object allocated in the constructor.
-        unsafe {
-            SetupDiDestroyDeviceInfoList(self.hdi);
+        if self.hdi != INVALID_HANDLE_VALUE {
+            // Release the PortDevices object allocated in the constructor.
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.hdi);
+            }
         }
     }
 }
@@ -273,7 +309,7 @@ impl PortDevice {
     }
 
     // Retrieves the port name (i.e. COM6) associated with this device.
-    pub fn name(&mut self) -> String {
+    pub fn name(&mut self) -> Option<String> {
         let hkey = unsafe {
             SetupDiOpenDevRegKey(
                 self.hdi,
@@ -284,28 +320,36 @@ impl PortDevice {
                 KEY_READ,
             )
         };
+        if hkey == INVALID_HANDLE_VALUE as HKEY || hkey.is_null() {
+            return None;
+        }
 
         let mut port_name_buffer = [0u16; MAX_PATH];
-        let mut port_name_len = port_name_buffer.len() as DWORD;
+        let mut port_name_byte_len = mem::size_of_val(&port_name_buffer) as DWORD;
         let value_name: Vec<u16> = "PortName".encode_utf16().chain(Some(0)).collect();
 
-        unsafe {
+        let res = unsafe {
             RegQueryValueExW(
                 hkey,
                 value_name.as_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 port_name_buffer.as_mut_ptr() as *mut u8,
-                &mut port_name_len,
+                &mut port_name_byte_len,
             )
         };
         unsafe { RegCloseKey(hkey) };
 
-        let port_name = &port_name_buffer[0..port_name_len as usize];
+        if !is_reg_success(res) {
+            return None;
+        }
 
-        String::from_utf16_lossy(port_name)
-            .trim_end_matches(0 as char)
-            .to_string()
+        let port_name = utf16_from_byte_len(&port_name_buffer, port_name_byte_len);
+        if port_name.is_empty() {
+            None
+        } else {
+            Some(port_name)
+        }
     }
 
     // Determines the port_type for this device, and if it's a USB port populate the various fields.
@@ -324,31 +368,57 @@ impl PortDevice {
     // Retrieves a device property and returns it, if it exists. Returns None if the property
     // doesn't exist.
     fn property(&mut self, property_id: DWORD) -> Option<String> {
-        let mut property_buf = [0u16; MAX_PATH];
+        let mut property_buf = vec![0u16; MAX_PATH];
+        let mut required_size: DWORD = 0;
 
-        let res = unsafe {
+        let mut res = unsafe {
             SetupDiGetDeviceRegistryPropertyW(
                 self.hdi,
                 &mut self.devinfo_data,
                 property_id,
                 ptr::null_mut(),
                 property_buf.as_mut_ptr() as PBYTE,
-                property_buf.len() as DWORD,
-                ptr::null_mut(),
+                (property_buf.len() * mem::size_of::<u16>()) as DWORD,
+                &mut required_size,
             )
         };
 
-        if res == FALSE && unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
-            return None;
+        if res == FALSE {
+            if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || required_size == 0 {
+                return None;
+            }
+            let needed_units = (required_size as usize).saturating_add(mem::size_of::<u16>() - 1)
+                / mem::size_of::<u16>();
+            property_buf.resize(needed_units, 0);
+            let mut actual_size: DWORD = 0;
+            res = unsafe {
+                SetupDiGetDeviceRegistryPropertyW(
+                    self.hdi,
+                    &mut self.devinfo_data,
+                    property_id,
+                    ptr::null_mut(),
+                    property_buf.as_mut_ptr() as PBYTE,
+                    (property_buf.len() * mem::size_of::<u16>()) as DWORD,
+                    &mut actual_size,
+                )
+            };
+            if res == FALSE {
+                return None;
+            }
+            required_size = actual_size;
         }
 
         // Using the unicode version of 'SetupDiGetDeviceRegistryProperty' seems to report the
         // entire mfg registry string. This typically includes some driver information that we should discard.
         // Example string: 'FTDI5.inf,%ftdi%;FTDI'
-        String::from_utf16_lossy(&property_buf)
-            .trim_end_matches(0 as char)
+        let byte_len = if required_size > 0 {
+            required_size
+        } else {
+            (property_buf.len() * mem::size_of::<u16>()) as DWORD
+        };
+        utf16_from_byte_len(&property_buf, byte_len)
             .split(';')
-            .last()
+            .next_back()
             .map(str::to_string)
     }
 }
@@ -361,75 +431,82 @@ impl PortDevice {
 fn get_registry_com_ports() -> HashSet<String> {
     let mut ports_list = HashSet::new();
 
-    let reg_key = b"HARDWARE\\DEVICEMAP\\SERIALCOMM\0";
-    let key_ptr = reg_key.as_ptr() as *const i8;
-    let mut ports_key = std::ptr::null_mut();
+    let reg_key: Vec<u16> = r"HARDWARE\DEVICEMAP\SERIALCOMM"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut ports_key: HKEY = ptr::null_mut();
 
     // SAFETY: ffi, all inputs are correct
-    let open_res =
-        unsafe { RegOpenKeyExA(HKEY_LOCAL_MACHINE, key_ptr, 0, KEY_READ, &mut ports_key) };
-    if SUCCEEDED(open_res) {
-        let mut class_name_buff = [0i8; MAX_PATH];
-        let mut class_name_size = MAX_PATH as u32;
-        let mut sub_key_count = 0;
-        let mut largest_sub_key = 0;
-        let mut largest_class_string = 0;
-        let mut num_key_values = 0;
-        let mut longest_value_name = 0;
-        let mut longest_value_data = 0;
-        let mut size_security_desc = 0;
-        let mut last_write_time = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            reg_key.as_ptr(),
+            0,
+            KEY_READ,
+            &mut ports_key,
+        )
+    };
+    if is_reg_success(open_res) && !ports_key.is_null() && ports_key != INVALID_HANDLE_VALUE as HKEY
+    {
+        let mut num_key_values: DWORD = 0;
+        let mut longest_value_name: DWORD = 0;
+        let mut longest_value_data: DWORD = 0;
         // SAFETY: ffi, all inputs are correct
         let query_res = unsafe {
-            RegQueryInfoKeyA(
+            RegQueryInfoKeyW(
                 ports_key,
-                class_name_buff.as_mut_ptr(),
-                &mut class_name_size,
-                std::ptr::null_mut(),
-                &mut sub_key_count,
-                &mut largest_sub_key,
-                &mut largest_class_string,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
                 &mut num_key_values,
                 &mut longest_value_name,
                 &mut longest_value_data,
-                &mut size_security_desc,
-                &mut last_write_time,
+                ptr::null_mut(),
+                ptr::null_mut(),
             )
         };
-        if SUCCEEDED(query_res) {
+        if is_reg_success(query_res) {
+            let name_units = (longest_value_name as usize)
+                .saturating_add(1)
+                .max(MAX_PATH);
+            let data_units = ((longest_value_data as usize)
+                .saturating_add(mem::size_of::<u16>() - 1)
+                / mem::size_of::<u16>())
+            .max(100);
+            let mut val_name_buff = vec![0u16; name_units];
+            let mut val_data = vec![0u16; data_units];
+
             for idx in 0..num_key_values {
-                let mut val_name_buff = [0i8; MAX_PATH];
-                let mut val_name_size = MAX_PATH as u32;
-                let mut value_type = 0;
-                // if 100 chars is not enough for COM<number> something is very wrong
-                let mut val_data = [0; 100];
-                let mut data_size = val_data.len() as u32;
+                let mut val_name_size = val_name_buff.len() as DWORD;
+                let mut value_type: DWORD = 0;
+                let mut data_byte_size = (val_data.len() * mem::size_of::<u16>()) as DWORD;
                 // SAFETY: ffi, all inputs are correct
                 let res = unsafe {
-                    RegEnumValueA(
+                    RegEnumValueW(
                         ports_key,
                         idx,
                         val_name_buff.as_mut_ptr(),
                         &mut val_name_size,
-                        std::ptr::null_mut(),
+                        ptr::null_mut(),
                         &mut value_type,
-                        val_data.as_mut_ptr(),
-                        &mut data_size,
+                        val_data.as_mut_ptr() as LPBYTE,
+                        &mut data_byte_size,
                     )
                 };
-                if FAILED(res) || val_data.len() < data_size as usize {
+                if res == ERROR_NO_MORE_ITEMS as LSTATUS {
                     break;
                 }
-                // SAFETY: data_size is checked and pointer is valid
-                let val_data = CStr::from_bytes_with_nul(unsafe {
-                    std::slice::from_raw_parts(val_data.as_ptr(), data_size as usize)
-                });
+                if !is_reg_success(res) || value_type != REG_SZ {
+                    continue;
+                }
 
-                if let Ok(port) = val_data {
-                    ports_list.insert(port.to_string_lossy().into_owned());
+                let port = utf16_from_byte_len(&val_data, data_byte_size);
+                if !port.is_empty() {
+                    ports_list.insert(port);
                 }
             }
         }
@@ -443,47 +520,39 @@ fn get_registry_com_ports() -> HashSet<String> {
 pub fn available_ports() -> Result<Vec<SerialPortInfo>> {
     let mut ports = Vec::new();
     for guid in get_ports_guids()? {
-        let port_devices = PortDevices::new(&guid);
-        for mut port_device in port_devices {
-            // Ignore nonfunctional devices
-            if port_device.problem() != Some(0) {
-                continue;
+        if let Some(port_devices) = PortDevices::new(&guid) {
+            for mut port_device in port_devices {
+                // Ignore nonfunctional devices
+                if port_device.problem() != Some(0) {
+                    continue;
+                }
+
+                let port_name = match port_device.name() {
+                    Some(name) => name,
+                    None => continue,
+                };
+
+                debug_assert!(
+                    port_name.as_bytes().last().map_or(true, |c| *c != b'\0'),
+                    "port_name has a trailing nul: {:?}",
+                    port_name
+                );
+
+                // This technique also returns parallel ports, so we filter these out.
+                if port_name.starts_with("LPT") {
+                    continue;
+                }
+
+                ports.push(SerialPortInfo {
+                    port_name,
+                    port_type: port_device.port_type(),
+                });
             }
-
-            let port_name = port_device.name();
-
-            debug_assert!(
-                port_name.as_bytes().last().map_or(true, |c| *c != b'\0'),
-                "port_name has a trailing nul: {:?}",
-                port_name
-            );
-
-            // This technique also returns parallel ports, so we filter these out.
-            if port_name.starts_with("LPT") {
-                continue;
-            }
-
-            ports.push(SerialPortInfo {
-                port_name,
-                port_type: port_device.port_type(),
-            });
         }
     }
-    // ports identified through the registry have no additional information
-    let mut raw_ports_set = get_registry_com_ports();
-    if raw_ports_set.len() > ports.len() {
-        // remove any duplicates. HashSet makes this relatively cheap
-        for port in ports.iter() {
-            raw_ports_set.remove(&port.port_name);
-        }
-        // add remaining ports as "unknown" type
-        for raw_port in raw_ports_set {
-            ports.push(SerialPortInfo {
-                port_name: raw_port,
-                port_type: SerialPortType::Unknown,
-            })
-        }
-    }
+    // Unconditionally merge registry-only ports (e.g. virtual or PCIe serial ports
+    // not listed under the SetupAPI Ports/Modem classes).
+    merge_registry_ports(&mut ports, get_registry_com_ports());
     Ok(ports)
 }
 
@@ -516,4 +585,98 @@ fn test_parsing_usb_port_information() {
     assert_eq!(info.serial_number, Some("385435603432".to_string()));
     #[cfg(feature = "usbportinfo-interface")]
     assert_eq!(info.interface, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_reg_success_rejects_positive_win32_error_codes() {
+        assert!(is_reg_success(ERROR_SUCCESS as LSTATUS));
+        assert!(!is_reg_success(ERROR_FILE_NOT_FOUND as LSTATUS));
+        assert!(!is_reg_success(ERROR_ACCESS_DENIED as LSTATUS));
+        assert!(!is_reg_success(ERROR_MORE_DATA as LSTATUS));
+        assert!(!is_reg_success(ERROR_NO_MORE_ITEMS as LSTATUS));
+        assert!(!is_reg_success(-1));
+    }
+
+    #[test]
+    fn utf16_from_byte_len_handles_byte_counts_and_clamping() {
+        let mut buf = [b'X' as u16; 16];
+        let encoded: Vec<u16> = "COM10".encode_utf16().chain(Some(0)).collect();
+        buf[..encoded.len()].copy_from_slice(&encoded);
+        // 6 UTF-16 code units = 12 bytes
+        assert_eq!(utf16_from_byte_len(&buf, 12), "COM10");
+
+        // Exact byte length without trailing NUL must stop at byte_len / 2, not bleed into 'X'.
+        let no_nul: Vec<u16> = "COM3".encode_utf16().collect();
+        buf[..no_nul.len()].copy_from_slice(&no_nul);
+        assert_eq!(utf16_from_byte_len(&buf, 8), "COM3");
+
+        // Odd byte length truncates cleanly to whole UTF-16 code units without panic.
+        assert_eq!(utf16_from_byte_len(&buf, 7), "COM");
+
+        // Oversized byte length clamps to buffer length without panic.
+        assert_eq!(utf16_from_byte_len(&encoded, 1024), "COM10");
+
+        // Zero byte length returns empty string.
+        assert_eq!(utf16_from_byte_len(&buf, 0), "");
+    }
+
+    #[test]
+    fn merge_registry_ports_merges_unconditionally_even_when_fewer_or_equal() {
+        let usb_type = SerialPortType::UsbPort(UsbPortInfo {
+            vid: 0x0403,
+            pid: 0x6001,
+            serial_number: None,
+            manufacturer: None,
+            product: None,
+            #[cfg(feature = "usbportinfo-interface")]
+            interface: None,
+        });
+
+        // Case 1: raw_ports_set.len() == ports.len(), with a distinct registry-only port
+        let mut ports = vec![
+            SerialPortInfo {
+                port_name: "COM1".to_string(),
+                port_type: usb_type.clone(),
+            },
+            SerialPortInfo {
+                port_name: "COM2".to_string(),
+                port_type: SerialPortType::Unknown,
+            },
+        ];
+        let raw_ports: HashSet<String> = ["COM1", "COM10", ""]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        merge_registry_ports(&mut ports, raw_ports);
+
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[0].port_name, "COM1");
+        assert_eq!(ports[0].port_type, usb_type);
+        assert!(ports
+            .iter()
+            .any(|p| p.port_name == "COM10" && p.port_type == SerialPortType::Unknown));
+
+        // Case 2: raw_ports_set.len() < ports.len(), with a distinct registry-only port
+        let raw_ports_smaller: HashSet<String> =
+            ["COM20"].into_iter().map(str::to_string).collect();
+        merge_registry_ports(&mut ports, raw_ports_smaller);
+        assert_eq!(ports.len(), 4);
+        assert!(ports
+            .iter()
+            .any(|p| p.port_name == "COM20" && p.port_type == SerialPortType::Unknown));
+    }
+
+    #[test]
+    fn available_ports_returns_valid_non_empty_names() {
+        let ports = available_ports().expect("available_ports should succeed on Windows");
+        for port in ports {
+            assert!(!port.port_name.is_empty());
+            assert!(!port.port_name.ends_with('\0'));
+            assert!(!port.port_name.starts_with("LPT"));
+        }
+    }
 }

@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
 
 use flexi_logger::{
     filter::{LogLineFilter, LogLineWriter},
@@ -15,10 +16,11 @@ const DEFAULT_LOG_SPEC: &str = "warn,rcd_server=info";
 const DEFAULT_LOG_BASENAME: &str = "rcd_server";
 const SERIAL_FRAME_LOG_ENV: &str = "RCD_LOG_SERIAL_FRAMES";
 const OPCUA_TRANSPORT_ERRORS_ENV: &str = "RCD_LOG_OPCUA_TRANSPORT_ERRORS";
-const LOG_CONFIG_PATH_ENV: &str = "RCD_CONFIG";
 
 static SERIAL_FRAME_LOGS_ENABLED: AtomicBool = AtomicBool::new(false);
+static SERIAL_FRAME_LOGS_CACHE: OnceLock<bool> = OnceLock::new();
 static OPCUA_TRANSPORT_ERRORS_ENABLED: AtomicBool = AtomicBool::new(false);
+static ZERO_ROTATE_SIZE_WARNED: Once = Once::new();
 
 /// 日志配置，对应 `config.toml` 的 `[logging]` 段。
 #[derive(Deserialize, Debug, Clone)]
@@ -82,7 +84,11 @@ pub fn init() -> Option<LoggerHandle> {
 
 pub fn init_with_config(config: LoggingConfig) -> Option<LoggerHandle> {
     SERIAL_FRAME_LOGS_ENABLED.store(config.serial_frame_logs, Ordering::Relaxed);
+    let resolved_frame_logs = env_flag_value(std::env::var_os(SERIAL_FRAME_LOG_ENV).as_deref())
+        .unwrap_or(config.serial_frame_logs);
+    let _ = SERIAL_FRAME_LOGS_CACHE.set(resolved_frame_logs);
     OPCUA_TRANSPORT_ERRORS_ENABLED.store(config.opcua_transport_errors, Ordering::Relaxed);
+    let zero_rotate_size = config.rotate_size_bytes == Some(0);
 
     let log_dir = match log_dir(config.directory.as_deref()) {
         Ok(dir) => dir,
@@ -112,7 +118,14 @@ pub fn init_with_config(config: LoggingConfig) -> Option<LoggerHandle> {
         })
         .and_then(|logger| logger.start())
     {
-        Ok(handle) => Some(handle),
+        Ok(handle) => {
+            if zero_rotate_size {
+                ZERO_ROTATE_SIZE_WARNED.call_once(|| {
+                    log::warn!("logging.rotate_size_bytes=0 无效，已禁用按大小滚动");
+                });
+            }
+            Some(handle)
+        }
         Err(e) => {
             eprintln!("初始化文件日志失败，将只输出到控制台: {e}");
             init_console_logger()
@@ -164,7 +177,7 @@ fn init_console_logger() -> Option<LoggerHandle> {
 }
 
 fn load_config_from_file() -> Result<LoggingConfig, Box<dyn std::error::Error>> {
-    let path = configured_config_path()?;
+    let path = crate::config::config_path()?;
     if !path.exists() {
         return Ok(LoggingConfig::default());
     }
@@ -173,47 +186,41 @@ fn load_config_from_file() -> Result<LoggingConfig, Box<dyn std::error::Error>> 
     Ok(config.logging)
 }
 
-fn configured_config_path() -> Result<PathBuf, std::io::Error> {
-    if let Some(path) = std::env::var_os(LOG_CONFIG_PATH_ENV) {
-        return Ok(PathBuf::from(path));
-    }
-    let exe = std::env::current_exe()?;
-    Ok(config_path_for_exe(&exe))
-}
-
-pub(crate) fn config_path_for_exe(exe: &Path) -> PathBuf {
-    exe.parent()
-        .map(|p| p.join("config").join("config.toml"))
-        .unwrap_or_else(|| PathBuf::from("config").join("config.toml"))
-}
-
 fn log_dir(configured_dir: Option<&str>) -> Result<PathBuf, std::io::Error> {
-    let exe = std::env::current_exe()?;
-    Ok(log_dir_for_exe(&exe, configured_dir))
+    let base = crate::config::runtime_base_dir()?;
+    Ok(log_dir_for_base(&base, configured_dir))
 }
 
-pub(crate) fn log_dir_for_exe(exe: &Path, configured_dir: Option<&str>) -> PathBuf {
+fn log_dir_for_base(base: &Path, configured_dir: Option<&str>) -> PathBuf {
     match configured_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
         Some(dir) => {
             let dir = PathBuf::from(dir);
             if dir.is_absolute() {
                 dir
             } else {
-                exe.parent()
-                    .map(|p| p.join(&dir))
-                    .unwrap_or_else(|| dir.clone())
+                base.join(dir)
             }
         }
-        None => exe
-            .parent()
-            .map(|p| p.join("logs"))
-            .unwrap_or_else(|| PathBuf::from("logs")),
+        None => base.join("logs"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn log_dir_for_exe(exe: &Path, configured_dir: Option<&str>) -> PathBuf {
+    match exe.parent() {
+        Some(parent) => log_dir_for_base(parent, configured_dir),
+        None => match configured_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => PathBuf::from("logs"),
+        },
     }
 }
 
 pub(crate) fn serial_frame_logs_enabled() -> bool {
-    env_flag_value(std::env::var_os(SERIAL_FRAME_LOG_ENV).as_deref())
-        .unwrap_or_else(|| SERIAL_FRAME_LOGS_ENABLED.load(Ordering::Relaxed))
+    *SERIAL_FRAME_LOGS_CACHE.get_or_init(|| {
+        env_flag_value(std::env::var_os(SERIAL_FRAME_LOG_ENV).as_deref())
+            .unwrap_or_else(|| SERIAL_FRAME_LOGS_ENABLED.load(Ordering::Relaxed))
+    })
 }
 
 #[cfg(test)]
@@ -268,9 +275,14 @@ fn apply_rotation(logger: Logger, config: &LoggingConfig) -> Logger {
     }
 }
 
+fn effective_rotate_size_bytes(rotate_size_bytes: Option<u64>) -> Option<u64> {
+    rotate_size_bytes.filter(|&size| size > 0)
+}
+
 fn rotation_criterion(config: &LoggingConfig) -> Option<Criterion> {
     let age = age_from(&config.rotate_age);
-    match (age, config.rotate_size_bytes) {
+    let size = effective_rotate_size_bytes(config.rotate_size_bytes);
+    match (age, size) {
         (Some(age), Some(size)) => Some(Criterion::AgeOrSize(age, size)),
         (Some(age), None) => Some(Criterion::Age(age)),
         (None, Some(size)) => Some(Criterion::Size(size)),
@@ -409,7 +421,7 @@ mod tests {
     fn config_path_is_next_to_exe() {
         let exe = PathBuf::from(r"C:\deploy\rcd_server.exe");
         assert_eq!(
-            config_path_for_exe(&exe),
+            crate::config::config_path_for_exe(&exe),
             PathBuf::from(r"C:\deploy\config\config.toml")
         );
     }
@@ -473,6 +485,30 @@ mod tests {
 
         config.rotate_size_bytes = None;
         assert!(rotation_criterion(&config).is_none());
+    }
+
+    #[test]
+    fn rotation_treats_zero_size_bytes_as_disabled() {
+        let mut config = LoggingConfig {
+            rotate_size_bytes: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            rotation_criterion(&config),
+            Some(Criterion::Age(Age::Day))
+        ));
+
+        config.rotate_age = "none".to_string();
+        assert!(rotation_criterion(&config).is_none());
+    }
+
+    #[test]
+    fn serial_frame_logs_enabled_is_cached_in_once_lock() {
+        let first = serial_frame_logs_enabled();
+        SERIAL_FRAME_LOGS_ENABLED.store(!first, Ordering::Relaxed);
+        let second = serial_frame_logs_enabled();
+        SERIAL_FRAME_LOGS_ENABLED.store(false, Ordering::Relaxed);
+        assert_eq!(first, second, "OnceLock 缓存应避免每次串口帧重复查询");
     }
 
     #[test]

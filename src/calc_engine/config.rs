@@ -96,13 +96,14 @@ impl fmt::Display for CalcRule {
 /// 文件不存在时静默返回空规则列表（info 日志）。
 /// TOML 格式不正确时返回错误。
 pub fn load_calc_config(path: &Path) -> Result<CalcConfig, String> {
-    if !path.exists() {
-        info!("计算规则文件不存在: {:?}，跳过加载", path);
-        return Ok(CalcConfig { rules: vec![] });
-    }
-
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("读取计算规则文件失败: {}", e))?;
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            info!("计算规则文件不存在: {:?}，跳过加载", path);
+            return Ok(CalcConfig { rules: vec![] });
+        }
+        Err(e) => return Err(format!("读取计算规则文件失败: {}", e)),
+    };
 
     let config: CalcConfig =
         toml::from_str(&content).map_err(|e| format!("解析计算规则 TOML 失败: {}", e))?;
@@ -179,6 +180,13 @@ expression = "a + b"
         let result = load_calc_config(Path::new("nonexistent_file.toml"));
         assert!(result.is_ok());
         assert!(result.unwrap().rules.is_empty());
+    }
+
+    #[test]
+    fn load_directory_returns_io_error_instead_of_empty() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let err = load_calc_config(dir.path()).unwrap_err();
+        assert!(err.contains("读取计算规则文件失败"), "got: {err}");
     }
 
     /// 加载用户提供的真实 calc.toml，统计编译/循环依赖/基础变量情况。

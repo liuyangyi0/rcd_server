@@ -5,7 +5,7 @@ use opcua_core::{trace_read_lock, trace_write_lock};
 use opcua_nodes::{HasNodeId, NodeSetImport};
 
 use crate::{
-    address_space::{read_node_value, write_node_value, AddressSpace},
+    address_space::{read_node_value, write_node_value, AccessLevel, AddressSpace, NodeType},
     node_manager::{
         DefaultTypeTree, MethodCall, MonitoredItemRef, MonitoredItemUpdateRef, NodeManagerBuilder,
         NodeManagersRef, ParsedReadValueId, RequestContext, ServerContext, SyncSampler, WriteNode,
@@ -190,26 +190,66 @@ impl InMemoryNodeManagerImpl for SimpleNodeManagerImpl {
         address_space: &RwLock<AddressSpace>,
         items: &mut [&mut &mut CreateMonitoredItem],
     ) {
-        let to_read: Vec<_> = items.iter().map(|r| r.item_to_monitor()).collect();
-        let values = self
-            .read_values(
-                context,
-                address_space,
-                &to_read,
-                0.0,
-                TimestampsToReturn::Both,
-            )
-            .await;
-
+        let address_space = address_space.read();
         let cbs = trace_read_lock!(self.read_cbs);
 
-        for (value, node) in values.into_iter().zip(items.iter_mut()) {
-            if value.status() != StatusCode::BadAttributeIdInvalid {
-                node.set_initial_value(value);
-            }
-            node.set_status(StatusCode::Good);
-            let rf = &node.item_to_monitor().node_id;
+        for node in items.iter_mut() {
+            let item_to_monitor = node.item_to_monitor();
+            let addr_node = match address_space.validate_node_read(context, item_to_monitor) {
+                Ok(n) => n,
+                Err(e) => {
+                    node.set_status(e);
+                    continue;
+                }
+            };
 
+            match addr_node {
+                NodeType::Variable(var) => {
+                    if !var.access_level().contains(AccessLevel::CURRENT_READ) {
+                        node.set_status(StatusCode::BadNotReadable);
+                        continue;
+                    }
+                }
+                NodeType::VariableType(_) => {}
+                _ => {
+                    node.set_status(StatusCode::BadAttributeIdInvalid);
+                    continue;
+                }
+            }
+
+            let value = if let Some(cb) = cbs.get(&item_to_monitor.node_id) {
+                match cb(&item_to_monitor.index_range, TimestampsToReturn::Both, 0.0) {
+                    Err(e) => DataValue {
+                        status: Some(e),
+                        ..Default::default()
+                    },
+                    Ok(v) => v,
+                }
+            } else {
+                read_node_value(
+                    addr_node,
+                    context,
+                    item_to_monitor,
+                    0.0,
+                    TimestampsToReturn::Both,
+                )
+            };
+
+            if matches!(
+                value.status(),
+                StatusCode::BadNodeIdUnknown
+                    | StatusCode::BadAttributeIdInvalid
+                    | StatusCode::BadUserAccessDenied
+                    | StatusCode::BadNotReadable
+            ) {
+                node.set_status(value.status());
+                continue;
+            }
+
+            node.set_initial_value(value);
+            node.set_status(StatusCode::Good);
+
+            let rf = &node.item_to_monitor().node_id;
             if let Some(cb) = cbs.get(rf).cloned() {
                 let tss = node.timestamps_to_return();
                 let index_range = node.item_to_monitor().index_range.clone();
@@ -436,5 +476,263 @@ impl SimpleNodeManagerImpl {
     ) {
         let mut cbs = trace_write_lock!(self.method_cbs);
         cbs.insert(id, Arc::new(cb));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use opcua_core::sync::RwLock;
+    use opcua_types::{
+        ApplicationDescription, AttributeId, ByteString, CreateSubscriptionRequest, DataTypeId,
+        DataValue, DateTime, MessageSecurityMode, MonitoredItemCreateRequest, MonitoringMode,
+        MonitoringParameters, NodeId, ObjectId, ReadValueId, StatusCode, TimestampsToReturn,
+        UAString, Variant,
+    };
+
+    use crate::{
+        address_space::{AccessLevel, EventNotifier, Object, ReferenceDirection, Variable},
+        authenticator::UserToken,
+        diagnostics::NamespaceMetadata,
+        identity_token::IdentityToken,
+        node_manager::{
+            memory::{simple_node_manager, SimpleNodeManager},
+            NodeManager, RequestContext, RequestContextInner,
+        },
+        session::instance::Session,
+        CreateMonitoredItem, ServerBuilder,
+    };
+
+    #[tokio::test]
+    async fn create_value_monitored_items_validates_nodes_and_preserves_waiting_quality() {
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_simple_nm_monitored_test_{}",
+            std::process::id()
+        ));
+        let (_server, handle) = ServerBuilder::new_anonymous("simple-nm-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:simple-nm-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build");
+
+        let nm = handle
+            .node_managers()
+            .get_of_type::<SimpleNodeManager>()
+            .expect("simple node manager should exist");
+        let ns = handle
+            .get_namespace_index("urn:simple-nm-test")
+            .expect("namespace should be registered");
+
+        let good_id = NodeId::new(ns, "good_var");
+        let waiting_id = NodeId::new(ns, "waiting_var");
+        let nocomm_id = NodeId::new(ns, "nocomm_var");
+        let obj_id = NodeId::new(ns, "folder_obj");
+        let denied_id = NodeId::new(ns, "user_denied_var");
+        let not_readable_id = NodeId::new(ns, "not_readable_var");
+        let missing_id = NodeId::new(ns, "does_not_exist");
+
+        {
+            let mut address_space = nm.address_space().write();
+            address_space.insert::<_, NodeId>(
+                Variable::new(&good_id, "good", "good", 42i32),
+                Some(&[(
+                    &ObjectId::ObjectsFolder.into(),
+                    &opcua_types::ReferenceTypeId::Organizes.into(),
+                    ReferenceDirection::Inverse,
+                )]),
+            );
+
+            let mut waiting_var = Variable::new_data_value(
+                &waiting_id,
+                "waiting",
+                "waiting",
+                DataTypeId::Float,
+                None,
+                None,
+                Variant::Empty,
+            );
+            waiting_var.set_data_value(DataValue {
+                value: Some(Variant::Empty),
+                status: Some(StatusCode::BadWaitingForInitialData),
+                source_timestamp: None,
+                source_picoseconds: None,
+                server_timestamp: Some(DateTime::now()),
+                server_picoseconds: None,
+            });
+            address_space.insert::<_, NodeId>(waiting_var, None);
+
+            let mut nocomm_var = Variable::new_data_value(
+                &nocomm_id,
+                "nocomm",
+                "nocomm",
+                DataTypeId::Float,
+                None,
+                None,
+                Variant::Float(0.0),
+            );
+            nocomm_var.set_data_value(DataValue {
+                value: Some(Variant::Float(0.0)),
+                status: Some(StatusCode::BadNoCommunication),
+                source_timestamp: None,
+                source_picoseconds: None,
+                server_timestamp: Some(DateTime::now()),
+                server_picoseconds: None,
+            });
+            address_space.insert::<_, NodeId>(nocomm_var, None);
+
+            address_space.insert::<_, NodeId>(
+                Object::new(&obj_id, "folder_obj", "folder_obj", EventNotifier::empty()),
+                None,
+            );
+
+            let mut denied_var = Variable::new(&denied_id, "denied", "denied", 1i32);
+            denied_var.set_user_access_level(AccessLevel::CURRENT_WRITE);
+            address_space.insert::<_, NodeId>(denied_var, None);
+
+            let mut not_readable_var =
+                Variable::new(&not_readable_id, "not_readable", "not_readable", 1i32);
+            not_readable_var.set_access_level(AccessLevel::CURRENT_WRITE);
+            not_readable_var.set_user_access_level(AccessLevel::CURRENT_READ);
+            address_space.insert::<_, NodeId>(not_readable_var, None);
+        }
+
+        let mut session_val = Session::create(
+            handle.info(),
+            NodeId::new(0, 1u32),
+            1,
+            60_000,
+            65536,
+            65536,
+            UAString::from("opc.tcp://127.0.0.1:4840/"),
+            "http://opcfoundation.org/UA/SecurityPolicy#None".to_owned(),
+            IdentityToken::None,
+            None,
+            ByteString::null(),
+            UAString::from("test-session"),
+            ApplicationDescription::default(),
+            MessageSecurityMode::None,
+        );
+        session_val.activate(
+            1,
+            ByteString::null(),
+            IdentityToken::None,
+            None,
+            UserToken("ANONYMOUS".to_owned()),
+        );
+        let session = Arc::new(RwLock::new(session_val));
+        let session_id = session.read().session_id_numeric();
+        let ctx = RequestContext {
+            current_node_manager_index: 0,
+            inner: Arc::new(RequestContextInner {
+                session,
+                session_id,
+                authenticator: handle.info().authenticator.clone(),
+                token: UserToken("ANONYMOUS".to_owned()),
+                type_tree: handle.info().type_tree.clone(),
+                subscriptions: handle.subscriptions().clone(),
+                info: handle.info().clone(),
+                type_tree_getter: handle.info().type_tree_getter.clone(),
+            }),
+        };
+
+        let sub_resp = handle
+            .subscriptions()
+            .create_subscription(
+                session_id,
+                &CreateSubscriptionRequest {
+                    requested_publishing_interval: 100.0,
+                    requested_lifetime_count: 30,
+                    requested_max_keep_alive_count: 10,
+                    publishing_enabled: true,
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .expect("subscription creation should succeed");
+
+        let requested_ids = [
+            &missing_id,
+            &obj_id,
+            &denied_id,
+            &not_readable_id,
+            &good_id,
+            &waiting_id,
+            &nocomm_id,
+        ];
+        let type_tree = ctx.get_type_tree_for_user();
+        let mut items: Vec<CreateMonitoredItem> = requested_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, node_id)| {
+                CreateMonitoredItem::new(
+                    MonitoredItemCreateRequest {
+                        item_to_monitor: ReadValueId {
+                            node_id: (*node_id).clone(),
+                            attribute_id: AttributeId::Value as u32,
+                            ..Default::default()
+                        },
+                        monitoring_mode: MonitoringMode::Reporting,
+                        requested_parameters: MonitoringParameters {
+                            client_handle: (idx + 1) as u32,
+                            sampling_interval: 0.0,
+                            queue_size: 1,
+                            discard_oldest: true,
+                            ..Default::default()
+                        },
+                    },
+                    (idx + 1) as u32,
+                    sub_resp.subscription_id,
+                    handle.info(),
+                    TimestampsToReturn::Both,
+                    type_tree.get(),
+                    None,
+                )
+            })
+            .collect();
+        drop(type_tree);
+
+        let mut item_refs: Vec<&mut CreateMonitoredItem> = items.iter_mut().collect();
+        nm.create_monitored_items(&ctx, &mut item_refs)
+            .await
+            .expect("create_monitored_items call should succeed");
+
+        let results = handle
+            .subscriptions()
+            .create_monitored_items(session_id, sub_resp.subscription_id, &items)
+            .expect("subscription cache create_monitored_items should succeed");
+
+        assert_eq!(results[0].status_code, StatusCode::BadNodeIdUnknown);
+        assert_eq!(results[0].monitored_item_id, 0);
+        assert_eq!(results[1].status_code, StatusCode::BadAttributeIdInvalid);
+        assert_eq!(results[1].monitored_item_id, 0);
+        assert_eq!(results[2].status_code, StatusCode::BadUserAccessDenied);
+        assert_eq!(results[2].monitored_item_id, 0);
+        assert_eq!(results[3].status_code, StatusCode::BadNotReadable);
+        assert_eq!(results[3].monitored_item_id, 0);
+
+        assert_eq!(results[4].status_code, StatusCode::Good);
+        assert_ne!(results[4].monitored_item_id, 0);
+        assert_eq!(results[5].status_code, StatusCode::Good);
+        assert_ne!(results[5].monitored_item_id, 0);
+        assert_eq!(results[6].status_code, StatusCode::Good);
+        assert_ne!(results[6].monitored_item_id, 0);
+
+        // Only the 3 valid Variable nodes should be registered in the subscription (zero leaked items).
+        assert_eq!(
+            handle
+                .subscriptions()
+                .get_monitored_item_count(session_id, sub_resp.subscription_id),
+            Some(3)
+        );
     }
 }

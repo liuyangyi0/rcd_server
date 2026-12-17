@@ -79,6 +79,15 @@ impl SystemState {
         self.lock().clone()
     }
 
+    /// 查询指定串口当前是否处于启用状态；未注册时默认视为启用。
+    pub fn is_port_enabled(&self, port_number: &str) -> bool {
+        self.lock()
+            .iter()
+            .find(|p| p.port_number == port_number)
+            .map(|p| p.status)
+            .unwrap_or(true)
+    }
+
     /// 内部 lock helper：遇到锁中毒时恢复 inner 值，避免级联 panic。
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PortRuntimeState>> {
         self.inner

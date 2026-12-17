@@ -8,6 +8,7 @@
 use tokio::sync::broadcast;
 
 use crate::model::DeviceStatus;
+use crate::runtime_cache::SequencedStatus;
 
 /// 广播通道默认容量（条）。超出容量时最慢的订阅者会收到 `Lagged` 错误并丢帧。
 pub const DEFAULT_CAPACITY: usize = 128;
@@ -18,7 +19,7 @@ pub const DEFAULT_CAPACITY: usize = 128;
 /// `subscribe()` 返回异步 `Receiver`，供 tokio 任务消费。
 #[derive(Clone)]
 pub struct Broadcaster {
-    sender: broadcast::Sender<DeviceStatus>,
+    sender: broadcast::Sender<SequencedStatus>,
 }
 
 impl Broadcaster {
@@ -36,17 +37,22 @@ impl Broadcaster {
     /// 订阅广播通道，返回异步接收端。
     ///
     /// `Receiver` drop 时自动注销；慢速消费者可能收到 `RecvError::Lagged`。
-    pub fn subscribe(&self) -> broadcast::Receiver<DeviceStatus> {
+    pub fn subscribe(&self) -> broadcast::Receiver<SequencedStatus> {
         self.sender.subscribe()
     }
 
-    /// 广播一条数据（同步，非阻塞）。
+    /// 广播一条未带序号的数据（同步，非阻塞）。
+    pub fn broadcast(&self, data: DeviceStatus) {
+        self.broadcast_sequenced(0, data);
+    }
+
+    /// 广播一条带有缓存序号的数据（同步，非阻塞）。
     ///
     /// - 无订阅者时 `send` 返回 Err，静默忽略。
     /// - 订阅者通道容量溢出时 tokio 会在该订阅者下次 `recv()` 时返回 `Lagged`，
     ///   不会阻塞此调用。
-    pub fn broadcast(&self, data: DeviceStatus) {
-        let _ = self.sender.send(data);
+    pub fn broadcast_sequenced(&self, seq: u64, status: DeviceStatus) {
+        let _ = self.sender.send(SequencedStatus { seq, status });
     }
 
     /// 当前订阅者数量。
@@ -85,12 +91,14 @@ mod tests {
         let mut rx1 = bc.subscribe();
         let mut rx2 = bc.subscribe();
 
-        bc.broadcast(sample(1));
+        bc.broadcast_sequenced(7, sample(1));
 
         let a = rx1.recv().await.unwrap();
         let b = rx2.recv().await.unwrap();
-        assert_eq!(a.id, 1);
-        assert_eq!(b.id, 1);
+        assert_eq!(a.seq, 7);
+        assert_eq!(a.status.id, 1);
+        assert_eq!(b.seq, 7);
+        assert_eq!(b.status.id, 1);
     }
 
     #[tokio::test]

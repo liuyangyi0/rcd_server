@@ -26,3 +26,6 @@ rcd_server = { path = "../.." }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+async-opcua-server = { path = "../../vendor/async-opcua-server" }

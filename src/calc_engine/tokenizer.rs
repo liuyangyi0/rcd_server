@@ -73,7 +73,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             || (ch == '.' && pos + 1 < chars.len() && chars[pos + 1].is_ascii_digit())
         {
             let start = pos;
-            // 先尝试消费数字（含小数点）
+            // 先尝试消费数字（含至多一个小数点）
             let mut has_dot = false;
             while pos < chars.len() && (chars[pos].is_ascii_digit() || chars[pos] == '.') {
                 if chars[pos] == '.' {
@@ -84,8 +84,63 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 }
                 pos += 1;
             }
-            // 如果数字后面紧跟字母或下划线，说明这是以数字开头的标识符
-            if pos < chars.len() && (chars[pos].is_ascii_alphabetic() || chars[pos] == '_') {
+
+            if has_dot {
+                // 含小数点的字面量绝不回退为标识符；支持科学计数法 [eE][+-]?[0-9]+
+                if pos < chars.len() && matches!(chars[pos], 'e' | 'E') {
+                    pos += 1;
+                    if pos < chars.len() && matches!(chars[pos], '+' | '-') {
+                        pos += 1;
+                    }
+                    let exp_digits_start = pos;
+                    while pos < chars.len() && chars[pos].is_ascii_digit() {
+                        pos += 1;
+                    }
+                    if pos == exp_digits_start {
+                        let raw: String = chars[start..pos].iter().collect();
+                        return Err(format!("浮点数字面量 '{}' 缺少指数数字", raw));
+                    }
+                }
+                if pos < chars.len()
+                    && (chars[pos].is_ascii_alphabetic() || chars[pos] == '_' || chars[pos] == '.')
+                {
+                    let raw: String = chars[start..=pos].iter().collect();
+                    return Err(format!("非法浮点数字面量 '{}'", raw));
+                }
+                let num_str: String = chars[start..pos].iter().collect();
+                let num = num_str
+                    .parse::<f64>()
+                    .map_err(|e| format!("无法解析浮点数 '{}': {}", num_str, e))?;
+                if !num.is_finite() {
+                    return Err(format!("浮点数字面量 '{}' 超出有限值范围", num_str));
+                }
+                tokens.push(Token::Float(num));
+            } else if pos + 2 < chars.len()
+                && matches!(chars[pos], 'e' | 'E')
+                && matches!(chars[pos + 1], '+' | '-')
+                && chars[pos + 2].is_ascii_digit()
+            {
+                // 整数后接显式正负号指数的科学计数法（如 1e-3、1E+3），同时保留 1E01 类 KKS 标识符
+                pos += 2;
+                while pos < chars.len() && chars[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if pos < chars.len()
+                    && (chars[pos].is_ascii_alphabetic() || chars[pos] == '_' || chars[pos] == '.')
+                {
+                    let raw: String = chars[start..=pos].iter().collect();
+                    return Err(format!("非法科学计数法浮点数字面量 '{}'", raw));
+                }
+                let num_str: String = chars[start..pos].iter().collect();
+                let num = num_str
+                    .parse::<f64>()
+                    .map_err(|e| format!("无法解析浮点数 '{}': {}", num_str, e))?;
+                if !num.is_finite() {
+                    return Err(format!("浮点数字面量 '{}' 超出有限值范围", num_str));
+                }
+                tokens.push(Token::Float(num));
+            } else if pos < chars.len() && (chars[pos].is_ascii_alphabetic() || chars[pos] == '_') {
+                // 如果纯数字后面紧跟字母或下划线，说明这是以数字开头的标识符
                 while pos < chars.len() && (chars[pos].is_ascii_alphanumeric() || chars[pos] == '_')
                 {
                     pos += 1;
@@ -94,17 +149,10 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 tokens.push(Token::Ident(ident));
             } else {
                 let num_str: String = chars[start..pos].iter().collect();
-                if has_dot {
-                    let num = num_str
-                        .parse::<f64>()
-                        .map_err(|e| format!("无法解析浮点数 '{}': {}", num_str, e))?;
-                    tokens.push(Token::Float(num));
-                } else {
-                    let num = num_str
-                        .parse::<i64>()
-                        .map_err(|e| format!("无法解析整数 '{}': {}", num_str, e))?;
-                    tokens.push(Token::Int(num));
-                }
+                let num = num_str
+                    .parse::<i64>()
+                    .map_err(|e| format!("无法解析整数 '{}': {}", num_str, e))?;
+                tokens.push(Token::Int(num));
             }
             continue;
         }
@@ -421,5 +469,49 @@ mod tests {
                 Token::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn tokenize_scientific_floats_and_preserve_kks_identifiers() {
+        assert_eq!(
+            tokenize("1.0e-3 + 2.5E+4 + 1.5e2 + 1e-3 + 1e+3").unwrap(),
+            vec![
+                Token::Float(1.0e-3),
+                Token::Plus,
+                Token::Float(2.5e4),
+                Token::Plus,
+                Token::Float(1.5e2),
+                Token::Plus,
+                Token::Float(1e-3),
+                Token::Plus,
+                Token::Float(1e3),
+                Token::Eof,
+            ]
+        );
+        assert_eq!(
+            tokenize("1E01 + 10LCA01CP001 + 1CYE01").unwrap(),
+            vec![
+                Token::Ident("1E01".into()),
+                Token::Plus,
+                Token::Ident("10LCA01CP001".into()),
+                Token::Plus,
+                Token::Ident("1CYE01".into()),
+                Token::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn tokenize_rejects_malformed_floats_instead_of_falling_through_to_ident() {
+        assert!(tokenize("1.2abc").is_err());
+        assert!(tokenize("1.2_x").is_err());
+        assert!(tokenize("1.2.3").is_err());
+        assert!(tokenize("1.0e").is_err());
+        assert!(tokenize("1.0e+").is_err());
+        assert!(tokenize("1.0e-abc").is_err());
+        assert!(tokenize("1.0e3abc").is_err());
+        assert!(tokenize("1e-3abc").is_err());
+        assert!(tokenize("1.0e400").is_err());
+        assert!(tokenize("1e+400").is_err());
     }
 }

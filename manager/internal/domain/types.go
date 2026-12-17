@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"encoding/json"
+	"math"
+	"time"
+)
 
 // NodeKey is stable across reconnects and namespace-index changes.
 type NodeKey struct {
@@ -42,7 +46,184 @@ type Sample struct {
 	Value           any        `json:"value,omitempty"`
 	StatusCode      StatusCode `json:"status_code"`
 	SourceTimestamp time.Time  `json:"source_timestamp,omitempty,omitzero"`
+	ServerTimestamp time.Time  `json:"server_timestamp,omitempty,omitzero"`
+	ReceivedAt      time.Time  `json:"received_at,omitempty,omitzero"`
 	Epoch           uint64     `json:"epoch"`
+}
+
+// EffectiveTimestamp returns the most authoritative non-zero timestamp carried
+// by the sample: SourceTimestamp, falling back to ServerTimestamp, and finally
+// ReceivedAt.
+func (s Sample) EffectiveTimestamp() time.Time {
+	if !s.SourceTimestamp.IsZero() {
+		return s.SourceTimestamp
+	}
+	if !s.ServerTimestamp.IsZero() {
+		return s.ServerTimestamp
+	}
+	return s.ReceivedAt
+}
+
+// MarshalJSON sanitizes non-finite floating-point values (NaN, +Inf, -Inf)
+// into JSON string tokens ("NaN", "Infinity", "-Infinity") so encoding/json
+// never fails when serializing OPC UA point samples.
+func (s Sample) MarshalJSON() ([]byte, error) {
+	type sampleAlias Sample
+	alias := sampleAlias(s)
+	alias.Value = SanitizeJSONValue(s.Value)
+	return json.Marshal(alias)
+}
+
+// SanitizeJSONValue replaces non-finite IEEE-754 floating-point values with
+// deterministic string tokens while preserving finite numeric types unchanged.
+func SanitizeJSONValue(value any) any {
+	switch v := value.(type) {
+	case float32:
+		if token, nonFinite := nonFiniteToken(float64(v)); nonFinite {
+			return token
+		}
+		return v
+	case float64:
+		if token, nonFinite := nonFiniteToken(v); nonFinite {
+			return token
+		}
+		return v
+	case *float32:
+		if v == nil {
+			return nil
+		}
+		if token, nonFinite := nonFiniteToken(float64(*v)); nonFinite {
+			return token
+		}
+		return v
+	case *float64:
+		if v == nil {
+			return nil
+		}
+		if token, nonFinite := nonFiniteToken(*v); nonFinite {
+			return token
+		}
+		return v
+	case []float32:
+		if !hasNonFinite(v) {
+			return v
+		}
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = SanitizeJSONValue(item)
+		}
+		return out
+	case []float64:
+		if !hasNonFinite(v) {
+			return v
+		}
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = SanitizeJSONValue(item)
+		}
+		return out
+	case [][]float32:
+		if !hasNonFinite(v) {
+			return v
+		}
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = SanitizeJSONValue(item)
+		}
+		return out
+	case [][]float64:
+		if !hasNonFinite(v) {
+			return v
+		}
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = SanitizeJSONValue(item)
+		}
+		return out
+	case []any:
+		if !hasNonFinite(v) {
+			return v
+		}
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = SanitizeJSONValue(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func nonFiniteToken(v float64) (string, bool) {
+	if math.IsNaN(v) {
+		return "NaN", true
+	}
+	if math.IsInf(v, 1) {
+		return "Infinity", true
+	}
+	if math.IsInf(v, -1) {
+		return "-Infinity", true
+	}
+	return "", false
+}
+
+func hasNonFinite(value any) bool {
+	switch v := value.(type) {
+	case float32:
+		f := float64(v)
+		return math.IsNaN(f) || math.IsInf(f, 0)
+	case float64:
+		return math.IsNaN(v) || math.IsInf(v, 0)
+	case *float32:
+		if v == nil {
+			return false
+		}
+		f := float64(*v)
+		return math.IsNaN(f) || math.IsInf(f, 0)
+	case *float64:
+		if v == nil {
+			return false
+		}
+		return math.IsNaN(*v) || math.IsInf(*v, 0)
+	case []float32:
+		for _, item := range v {
+			f := float64(item)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return true
+			}
+		}
+		return false
+	case []float64:
+		for _, item := range v {
+			if math.IsNaN(item) || math.IsInf(item, 0) {
+				return true
+			}
+		}
+		return false
+	case [][]float32:
+		for _, item := range v {
+			if hasNonFinite(item) {
+				return true
+			}
+		}
+		return false
+	case [][]float64:
+		for _, item := range v {
+			if hasNonFinite(item) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range v {
+			if hasNonFinite(item) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 type CatalogState string
@@ -145,17 +326,21 @@ const (
 )
 
 type PendingCommand struct {
-	ID         string       `json:"id"`
-	SessionID  string       `json:"session_id"`
-	GroupID    string       `json:"group_id"`
-	SourceID   string       `json:"source_id"`
-	Port       string       `json:"port"`
-	Kind       string       `json:"kind"`
-	State      CommandState `json:"state"`
-	StatusCode StatusCode   `json:"status_code"`
-	Error      string       `json:"error,omitempty"`
-	StartedAt  time.Time    `json:"started_at"`
-	FinishedAt time.Time    `json:"finished_at,omitempty,omitzero"`
+	ID             string       `json:"id"`
+	SessionID      string       `json:"session_id"`
+	GroupID        string       `json:"group_id"`
+	SourceID       string       `json:"source_id"`
+	Port           string       `json:"port"`
+	Kind           string       `json:"kind"`
+	State          CommandState `json:"state"`
+	StatusCode     StatusCode   `json:"status_code"`
+	Error          string       `json:"error,omitempty"`
+	PayloadPreview string       `json:"payload_preview,omitempty"`
+	Response       string       `json:"response,omitempty"`
+	ClientName     string       `json:"client_name,omitempty"`
+	RemoteAddress  string       `json:"remote_address,omitempty"`
+	StartedAt      time.Time    `json:"started_at"`
+	FinishedAt     time.Time    `json:"finished_at,omitempty,omitzero"`
 }
 
 type AuditEntry struct {

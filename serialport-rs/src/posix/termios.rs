@@ -17,7 +17,6 @@ cfg_if! {
         all(
             target_os = "linux",
             any(
-                target_env = "musl",
                 target_arch = "powerpc",
                 target_arch = "powerpc64"
             )
@@ -29,7 +28,6 @@ cfg_if! {
         all(
             target_os = "linux",
             not(any(
-                target_env = "musl",
                 target_arch = "powerpc",
                 target_arch = "powerpc64"
             ))
@@ -66,7 +64,6 @@ pub(crate) fn get_termios(fd: RawFd) -> Result<Termios> {
     all(
         target_os = "linux",
         any(
-            target_env = "musl",
             target_arch = "powerpc",
             target_arch = "powerpc64"
         )
@@ -86,7 +83,6 @@ pub(crate) fn get_termios(fd: RawFd) -> Result<Termios> {
     all(
         target_os = "linux",
         not(any(
-            target_env = "musl",
             target_arch = "powerpc",
             target_arch = "powerpc64"
         ))
@@ -118,7 +114,6 @@ pub(crate) fn set_termios(fd: RawFd, termios: &libc::termios, baud_rate: u32) ->
     all(
         target_os = "linux",
         any(
-            target_env = "musl",
             target_arch = "powerpc",
             target_arch = "powerpc64"
         )
@@ -135,7 +130,6 @@ pub(crate) fn set_termios(fd: RawFd, termios: &libc::termios) -> Result<()> {
     all(
         target_os = "linux",
         not(any(
-            target_env = "musl",
             target_arch = "powerpc",
             target_arch = "powerpc64"
         ))
@@ -214,6 +208,26 @@ pub(crate) fn set_parity(termios: &mut Termios, parity: Parity) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn get_parity(termios: &Termios) -> Parity {
+    if termios.c_cflag & libc::PARENB == libc::PARENB {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if termios.c_cflag & libc::CMSPAR == libc::CMSPAR {
+            return if termios.c_cflag & libc::PARODD == libc::PARODD {
+                Parity::Mark
+            } else {
+                Parity::Space
+            };
+        }
+        if termios.c_cflag & libc::PARODD == libc::PARODD {
+            Parity::Odd
+        } else {
+            Parity::Even
+        }
+    } else {
+        Parity::None
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
@@ -237,6 +251,7 @@ mod tests {
             value.c_iflag & (libc::INPCK | libc::IGNPAR | libc::PARMRK),
             0
         );
+        assert_eq!(get_parity(&value), Parity::Mark);
     }
 
     #[test]
@@ -252,6 +267,32 @@ mod tests {
             value.c_iflag & (libc::INPCK | libc::IGNPAR | libc::PARMRK),
             0
         );
+        assert_eq!(get_parity(&value), Parity::Space);
+    }
+
+    #[test]
+    fn parity_roundtrip_distinguishes_all_variants() {
+        let mut value: Termios = unsafe { std::mem::zeroed() };
+        for parity in [
+            Parity::None,
+            Parity::Odd,
+            Parity::Even,
+            Parity::Mark,
+            Parity::Space,
+        ] {
+            set_parity(&mut value, parity).unwrap();
+            assert_eq!(get_parity(&value), parity);
+        }
+    }
+
+    #[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64")))]
+    #[test]
+    fn set_baud_rate_supports_non_standard_28800_via_bother() {
+        let mut value: Termios = unsafe { std::mem::zeroed() };
+        set_baud_rate(&mut value, 28_800).unwrap();
+        assert_eq!(value.c_cflag & libc::CBAUD, libc::BOTHER);
+        assert_eq!(value.c_ispeed, 28_800);
+        assert_eq!(value.c_ospeed, 28_800);
     }
 }
 
@@ -296,17 +337,18 @@ pub(crate) fn set_stop_bits(termios: &mut Termios, stop_bits: StopBits) {
     all(
         target_os = "linux",
         not(any(
-            target_env = "musl",
             target_arch = "powerpc",
             target_arch = "powerpc64"
         ))
     )
 ))]
-pub(crate) fn set_baud_rate(termios: &mut Termios, baud_rate: u32) {
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn set_baud_rate(termios: &mut Termios, baud_rate: u32) -> Result<()> {
     termios.c_cflag &= !nix::libc::CBAUD;
     termios.c_cflag |= nix::libc::BOTHER;
     termios.c_ispeed = baud_rate;
     termios.c_ospeed = baud_rate;
+    Ok(())
 }
 
 // BSDs use the baud rate as the constant value so there's no translation necessary
@@ -316,20 +358,20 @@ pub(crate) fn set_baud_rate(termios: &mut Termios, baud_rate: u32) {
     target_os = "netbsd",
     target_os = "openbsd"
 ))]
-pub(crate) fn set_baud_rate(termios: &mut Termios, baud_rate: u32) {
-    // Ignore the return value because this should never fail
-    unsafe { libc::cfsetspeed(termios, baud_rate.into()) };
+pub(crate) fn set_baud_rate(termios: &mut Termios, baud_rate: u32) -> Result<()> {
+    let res = unsafe { libc::cfsetspeed(termios, baud_rate.into()) };
+    nix::errno::Errno::result(res)?;
+    Ok(())
 }
 
 #[cfg(all(
     target_os = "linux",
     any(
-        target_env = "musl",
         target_arch = "powerpc",
         target_arch = "powerpc64"
     )
 ))]
-pub(crate) fn set_baud_rate(termios: &mut Termios, baud_rate: u32) {
+pub(crate) fn set_baud_rate(termios: &mut Termios, baud_rate: u32) -> Result<()> {
     use self::libc::{
         B1000000, B1152000, B1500000, B2000000, B2500000, B3000000, B3500000, B4000000, B460800,
         B500000, B576000, B921600,
@@ -370,8 +412,14 @@ pub(crate) fn set_baud_rate(termios: &mut Termios, baud_rate: u32) {
         3_000_000 => B3000000,
         3_500_000 => B3500000,
         4_000_000 => B4000000,
-        _ => return,
+        _ => {
+            return Err(crate::Error::new(
+                crate::ErrorKind::InvalidInput,
+                "Unsupported baud rate on this platform",
+            ));
+        }
     };
     let res = unsafe { libc::cfsetspeed(termios, baud_rate) };
-    nix::errno::Errno::result(res).expect("cfsetspeed failed");
+    nix::errno::Errno::result(res)?;
+    Ok(())
 }

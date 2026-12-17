@@ -19,6 +19,7 @@ var (
 	ErrNodeRetired         = errors.New("node is retired")
 	ErrNodeNotConfigured   = errors.New("node is not configured for selected source")
 	ErrShuttingDown        = errors.New("manager is shutting down")
+	ErrTooManyRequests     = errors.New("too many concurrent requests")
 	ErrInvalid             = errors.New("invalid input")
 )
 

@@ -1,10 +1,18 @@
 export type ServiceState = 'running' | 'starting' | 'stopped' | 'degraded' | 'unknown';
-export type HealthState = 'good' | 'bad' | 'warning' | 'unknown';
+export type HealthState = 'good' | 'bad' | 'warning' | 'disabled' | 'unknown';
+
+export interface HealthStatus {
+  ok: boolean;
+  status: string;
+  time?: string;
+  checks: Record<string, string>;
+}
 
 export interface Overview {
   managerState: ServiceState;
   uptimeSeconds: number;
   opcEndpoint: string;
+  groupCount: number;
   connectedSources: number;
   abnormalSources: number;
   unknownSources: number;
@@ -13,15 +21,20 @@ export interface Overview {
   badPoints: number;
   totalPoints: number;
   qualityKnown?: boolean;
+  pendingCommands: number;
+  catalogConflicts: number;
   recentSelectionAt?: string;
   recentSelectionCount: number;
   sessionCount: number;
+  deviatingSessions?: number;
   subscriptionCount: number;
   openAlarms: number;
   unacknowledgedAlarms: number;
   version: string;
   gitSha: string;
+  startedAt?: string;
   systemTime?: string;
+  lastLowerDataAt?: string;
   webApiState: string;
 }
 
@@ -31,14 +44,19 @@ export interface Group {
   defaultSourceId: string;
   selectedSourceId?: string;
   selectionRevision: number;
+  memberSourceIds: string[];
   sourceCount: number;
+  healthySources?: number;
   goodPoints: number;
   badPoints: number;
   totalPoints: number;
   qualityKnown?: boolean;
   pendingCommandCount: number;
   lastSelectedAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
   status: HealthState;
+  rawStatus: string;
 }
 
 export interface CatalogConflict {
@@ -63,9 +81,17 @@ export interface Source {
   sessionState: string;
   subscriptionState: string;
   catalogState: string;
-  catalogConflicts?: CatalogConflict[];
+  selectable: boolean;
+  catalogConflicts: CatalogConflict[];
   lastDataAt?: string;
   lastProbeAt?: string;
+  lastProbeLatencyMs?: number;
+  connectedAt?: string;
+  disconnectedAt?: string;
+  catalogDiscoveredAt?: string;
+  variableCount: number;
+  methodCount: number;
+  statusCodeCounts: Record<string, number>;
   lastError?: string;
   reconnectCount: number;
   monitoredCount: number;
@@ -74,29 +100,59 @@ export interface Source {
   totalPoints: number;
   qualityKnown?: boolean;
   revision: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface UaSession {
   id: string;
   clientName: string;
+  clientApplicationUri?: string;
   remoteAddress: string;
   connectedAt?: string;
   lastSeenAt?: string;
+  attached: boolean;
+  securityPolicy?: string;
+  securityMode?: string;
+  authMechanism?: string;
+  userId?: string;
+  subscriptionCount: number;
+  monitoredItemCount: number;
+  timeoutMs?: number;
   selectionRevision: number;
   selectedSources: Record<string, string>;
   routeRevisions: Record<string, number>;
+  deviations?: string[];
+}
+
+export interface PointArgument {
+  name: string;
+  dataType: string;
+  valueRank: number;
 }
 
 export interface Point {
   nodeId: string;
+  namespaceUri?: string;
   browseName: string;
-	nodeClass: string;
+  parentPath?: string;
+  nodeClass: string;
   groupId: string;
+  sourceIds: string[];
   selectedSourceId?: string;
   dataType: string;
+  valueRank: number;
+  writable: boolean;
+  inputArguments: PointArgument[];
+  outputArguments: PointArgument[];
   value?: unknown;
   statusCode: string;
+  rawStatusCode?: string;
   sourceTimestamp?: string;
+  serverTimestamp?: string;
+  receivedAt?: string;
+  effectiveTimestamp?: string;
+  epoch?: number;
   sourcePresent: boolean;
   deleted: boolean;
 }
@@ -105,6 +161,7 @@ export interface CommandAudit {
   id: string;
   createdAt: string;
   completedAt?: string;
+  timeoutAt?: string;
   sessionId?: string;
   groupId: string;
   sourceId: string;
@@ -112,8 +169,13 @@ export interface CommandAudit {
   operation: string;
   result: string;
   statusCode?: string;
+  rawStatusCode?: string;
   durationMs?: number;
   error?: string;
+  payloadPreview?: string;
+  response?: string;
+  clientName?: string;
+  remoteAddress?: string;
 }
 
 export interface PageResult<T> {
@@ -138,6 +200,7 @@ export interface ListParams {
 export interface Alarm {
   id: number;
   sourceId?: string;
+  groupId?: string;
   kind: string;
   severity: string;
   state: string;
@@ -145,7 +208,6 @@ export interface Alarm {
   occurrences: number;
   acknowledgedAt?: string;
   acknowledgedBy?: string;
-  silencedUntil?: string;
   openedAt: string;
   updatedAt: string;
   resolvedAt?: string;
@@ -193,9 +255,50 @@ export interface SourceProbeResult {
   testedAt: string;
 }
 
+export interface SourceProbeDraftInput {
+  sourceId?: string;
+  endpoint: string;
+  securityPolicy: string;
+  securityMode: string;
+  username?: string;
+  password?: string;
+}
+
+export type GroupSwitchInput =
+  | {
+    sourceId: string;
+    updateDefault: true;
+    applyAllSessions: boolean;
+    sessionIds?: string[];
+    revision: number;
+  }
+  | {
+    sourceId: string;
+    updateDefault: false;
+    applyAllSessions: boolean;
+    sessionIds?: string[];
+    revision?: number;
+  };
+
+export interface GroupSwitchResult {
+  group: Group;
+  updatedDefault: boolean;
+  switchedSessions: number;
+  sessionIds: string[];
+}
+
+export interface AcknowledgeAllAlarmsResult {
+  acknowledgedCount: number;
+}
+
 export interface SystemInfo {
   opcEndpoint: string;
+  opcListen?: string;
   httpListen: string;
+  httpAllowedHosts: string[];
+  development: boolean;
+  startedAt?: string;
+  version?: string;
   dataDirectory: string;
   databasePath: string;
   logDirectory: string;
@@ -240,31 +343,6 @@ export interface SystemInfo {
   };
 }
 
-export interface ConfigurationDocument {
-  schema_version: number;
-  exported_at?: string;
-  groups: Array<{ id: string; name: string; default_source_id?: string }>;
-  sources: Array<{
-    id: string;
-    group_id: string;
-    name: string;
-    endpoint: string;
-    security_policy: string;
-    security_mode: string;
-    username?: string;
-    enabled: boolean;
-  }>;
-}
-
-export interface ConfigurationImportResult {
-  dryRun: boolean;
-  createdGroups: number;
-  updatedGroups: number;
-  createdSources: number;
-  updatedSources: number;
-  warnings: string[];
-}
-
 export interface RevisionMutation {
   sourceId: string;
   revision: number;
@@ -273,7 +351,6 @@ export interface RevisionMutation {
 export interface GroupInput {
   id: string;
   name?: string;
-  defaultSourceId?: string;
   revision?: number;
 }
 
@@ -305,24 +382,3 @@ export interface ApiFailure {
   detail?: string;
   details?: unknown;
 }
-
-export const EMPTY_OVERVIEW: Overview = {
-  managerState: 'unknown',
-  uptimeSeconds: 0,
-  opcEndpoint: '—',
-  connectedSources: 0,
-  abnormalSources: 0,
-  unknownSources: 0,
-  totalSources: 0,
-  goodPoints: 0,
-  badPoints: 0,
-  totalPoints: 0,
-  recentSelectionCount: 0,
-  sessionCount: 0,
-  subscriptionCount: 0,
-  openAlarms: 0,
-  unacknowledgedAlarms: 0,
-  version: '—',
-  gitSha: '—',
-  webApiState: '不可用',
-};

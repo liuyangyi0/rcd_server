@@ -179,20 +179,19 @@ func (t *RouteTable) Sources() []Source {
 // rebuilding the table or losing existing Session selections. Existing Session
 // routes never follow a default-source change. Newly added groups are appended
 // to every live Session using the new group's current default.
-func (t *RouteTable) ApplyConfiguration(groups []Group, sources []Source) error {
+func (t *RouteTable) ApplyConfiguration(groups []Group, sources []Source) ([]SessionRouteChange, error) {
 	candidate, err := NewRouteTable(groups, sources)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	t.configurationMu.Lock()
 	defer t.configurationMu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.validateConfigurationTransitionLocked(candidate); err != nil {
-		return err
+		return nil, err
 	}
-	t.applyConfigurationLocked(candidate)
-	return nil
+	return t.applyConfigurationLocked(candidate), nil
 }
 
 // CommitConfiguration validates and serializes route-changing operations while
@@ -202,29 +201,83 @@ func (t *RouteTable) ApplyConfiguration(groups []Group, sources []Source) error 
 // group/source or invalidate a Session route. The caller may replace elements
 // in the supplied slices with repository-returned metadata before persist
 // returns; topology and catalog state always come from the validated candidate.
-func (t *RouteTable) CommitConfiguration(groups []Group, sources []Source, persist func() error) error {
+func (t *RouteTable) CommitConfiguration(groups []Group, sources []Source, persist func() error) ([]SessionRouteChange, error) {
 	candidate, err := NewRouteTable(groups, sources)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	t.configurationMu.Lock()
 	defer t.configurationMu.Unlock()
 	t.mu.Lock()
 	if err := t.validateConfigurationTransitionLocked(candidate); err != nil {
 		t.mu.Unlock()
-		return err
+		return nil, err
 	}
 	t.mu.Unlock()
 	if persist != nil {
 		if err := persist(); err != nil {
-			return err
+			return nil, err
 		}
 		mergePersistedConfigurationMetadata(candidate, groups, sources)
 	}
 	t.mu.Lock()
-	t.applyConfigurationLocked(candidate)
+	changes := t.applyConfigurationLocked(candidate)
 	t.mu.Unlock()
-	return nil
+	return changes, nil
+}
+
+// SessionSelection describes an atomic group route switch to apply to either
+// all active sessions or an explicit list of session IDs.
+type SessionSelection struct {
+	GroupID    string
+	SourceID   string
+	ApplyAll   bool
+	SessionIDs []string
+}
+
+// CommitConfigurationAndSelectSessions validates and commits a configuration
+// change together with a session-route switch under a single configurationMu
+// lock acquisition. Holding configurationMu across validation, persist, and
+// publication blocks concurrent CloseSession and BeginCommand calls from
+// interleaving between SQLite persistence and session updates while leaving
+// hot Route reads unblocked during persist.
+func (t *RouteTable) CommitConfigurationAndSelectSessions(
+	groups []Group,
+	sources []Source,
+	selection SessionSelection,
+	persist func() error,
+) ([]SessionRouteChange, []SessionSwitchRecord, error) {
+	candidate, err := NewRouteTable(groups, sources)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.configurationMu.Lock()
+	defer t.configurationMu.Unlock()
+	t.mu.Lock()
+	if err := t.validateConfigurationTransitionLocked(candidate); err != nil {
+		t.mu.Unlock()
+		return nil, nil, err
+	}
+	if _, err := t.resolveSelectionTargetsLocked(candidate, selection.GroupID, selection.SourceID, selection.ApplyAll, selection.SessionIDs); err != nil {
+		t.mu.Unlock()
+		return nil, nil, err
+	}
+	t.mu.Unlock()
+	if persist != nil {
+		if err := persist(); err != nil {
+			return nil, nil, err
+		}
+		mergePersistedConfigurationMetadata(candidate, groups, sources)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changes := t.applyConfigurationLocked(candidate)
+	targets, err := t.resolveSelectionTargetsLocked(t, selection.GroupID, selection.SourceID, selection.ApplyAll, selection.SessionIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	records := t.applySessionSelectionLocked(targets, selection.GroupID, selection.SourceID)
+	return changes, records, nil
 }
 
 func mergePersistedConfigurationMetadata(candidate *RouteTable, groups []Group, sources []Source) {
@@ -284,13 +337,18 @@ func (t *RouteTable) validateConfigurationTransitionLocked(candidate *RouteTable
 	return nil
 }
 
-func (t *RouteTable) applyConfigurationLocked(candidate *RouteTable) {
+func (t *RouteTable) applyConfigurationLocked(candidate *RouteTable) []SessionRouteChange {
 	t.groups = candidate.groups
 	t.sources = candidate.sources
-	for _, session := range t.sessions {
+	var changes []SessionRouteChange
+	for sessionID, session := range t.sessions {
 		for groupID := range session.Routes {
 			if _, exists := t.groups[groupID]; !exists {
 				delete(session.Routes, groupID)
+				changes = append(changes, SessionRouteChange{
+					SessionID: sessionID,
+					Route:     GroupRoute{GroupID: groupID},
+				})
 			}
 		}
 		for groupID, group := range t.groups {
@@ -301,7 +359,9 @@ func (t *RouteTable) applyConfigurationLocked(candidate *RouteTable) {
 						sourceID = ""
 					}
 				}
-				session.Routes[groupID] = GroupRoute{GroupID: groupID, SourceID: sourceID, Revision: 1}
+				route := GroupRoute{GroupID: groupID, SourceID: sourceID, Revision: 1}
+				session.Routes[groupID] = route
+				changes = append(changes, SessionRouteChange{SessionID: sessionID, Route: route})
 			}
 		}
 		for groupID, route := range session.Routes {
@@ -318,9 +378,17 @@ func (t *RouteTable) applyConfigurationLocked(candidate *RouteTable) {
 				route.SourceID = ""
 				route.Revision++
 				session.Routes[groupID] = route
+				changes = append(changes, SessionRouteChange{SessionID: sessionID, Route: route})
 			}
 		}
 	}
+	sort.Slice(changes, func(i, j int) bool {
+		if changes[i].SessionID != changes[j].SessionID {
+			return changes[i].SessionID < changes[j].SessionID
+		}
+		return changes[i].Route.GroupID < changes[j].Route.GroupID
+	})
+	return changes
 }
 
 func (t *RouteTable) Select(sessionID, groupID, sourceID string, expectedRevision uint64) (GroupRoute, error) {
@@ -350,6 +418,93 @@ func (t *RouteTable) Select(sessionID, groupID, sourceID string, expectedRevisio
 	s.Routes[groupID] = route
 	s.LastSeenAt = t.clock().UTC()
 	return route, nil
+}
+
+type SessionSwitchRecord struct {
+	SessionID        string
+	PreviousSourceID string
+	Route            GroupRoute
+}
+
+// SelectSessions atomically updates groupID -> sourceID for all targeted
+// sessions under a single lock acquisition. If applyAll is true, every
+// currently active session is switched; otherwise every ID in sessionIDs must
+// exist.
+func (t *RouteTable) SelectSessions(groupID, sourceID string, applyAll bool, sessionIDs []string) ([]SessionSwitchRecord, error) {
+	t.configurationMu.RLock()
+	defer t.configurationMu.RUnlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	targets, err := t.resolveSelectionTargetsLocked(t, groupID, sourceID, applyAll, sessionIDs)
+	if err != nil {
+		return nil, err
+	}
+	return t.applySessionSelectionLocked(targets, groupID, sourceID), nil
+}
+
+func (t *RouteTable) resolveSelectionTargetsLocked(topology *RouteTable, groupID, sourceID string, applyAll bool, sessionIDs []string) ([]*Session, error) {
+	if t.pendingByGroup[groupID] > 0 {
+		return nil, ErrGroupPending
+	}
+	if _, exists := topology.groups[groupID]; !exists {
+		return nil, ErrNotFound
+	}
+	if err := topology.validateSourceLocked(groupID, sourceID); err != nil {
+		return nil, err
+	}
+	targets := make([]*Session, 0)
+	if applyAll {
+		ids := make([]string, 0, len(t.sessions))
+		for id := range t.sessions {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			targets = append(targets, t.sessions[id])
+		}
+		return targets, nil
+	}
+	_, groupExisted := t.groups[groupID]
+	seen := make(map[string]struct{}, len(sessionIDs))
+	for _, id := range sessionIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		s := t.sessions[id]
+		if s == nil {
+			return nil, ErrSessionClosed
+		}
+		if groupExisted {
+			if _, ok := s.Routes[groupID]; !ok {
+				return nil, ErrNotFound
+			}
+		}
+		targets = append(targets, s)
+	}
+	return targets, nil
+}
+
+func (t *RouteTable) applySessionSelectionLocked(targets []*Session, groupID, sourceID string) []SessionSwitchRecord {
+	now := t.clock().UTC()
+	records := make([]SessionSwitchRecord, 0, len(targets))
+	for _, s := range targets {
+		route, ok := s.Routes[groupID]
+		if !ok {
+			continue
+		}
+		previous := route.SourceID
+		route.SourceID = sourceID
+		route.Revision++
+		s.Routes[groupID] = route
+		s.LastSeenAt = now
+		records = append(records, SessionSwitchRecord{
+			SessionID:        s.ID,
+			PreviousSourceID: previous,
+			Route:            route,
+		})
+	}
+	return records
 }
 
 func (t *RouteTable) SetDefault(groupID, sourceID string, expectedRevision uint64) (Group, error) {
@@ -415,6 +570,22 @@ func (t *RouteTable) BeginCommand(sessionID, groupID, port, kind string) (Pendin
 	return command, nil
 }
 
+// SetPendingCommandMeta attaches optional operator/payload diagnostic metadata
+// to an active pending command so terminal audit snapshots retain it.
+func (t *RouteTable) SetPendingCommandMeta(id, payloadPreview, clientName, remoteAddress string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key, ok := t.pendingByID[id]
+	if !ok {
+		return
+	}
+	command := t.pendingByKey[key]
+	command.PayloadPreview = payloadPreview
+	command.ClientName = clientName
+	command.RemoteAddress = remoteAddress
+	t.pendingByKey[key] = command
+}
+
 // RestorePending rehydrates a persisted in-flight command after a process
 // restart. It intentionally does not require the originating Session to exist;
 // the pinned source/port still has to reach ACK or timeout before selection is
@@ -470,6 +641,12 @@ func (t *RouteTable) FinishCommand(id string, state CommandState, status StatusC
 // in-memory command lock. Runtime persists this record before CommitCommandFinish
 // so a database error cannot resurrect a stale Waiting command after restart.
 func (t *RouteTable) PrepareCommandFinish(id string, state CommandState, status StatusCode, message string, finishedAt time.Time) (PendingCommand, error) {
+	return t.PrepareCommandFinishWithResponse(id, state, status, message, "", finishedAt)
+}
+
+// PrepareCommandFinishWithResponse creates the terminal audit record including
+// a bounded response preview without releasing the in-memory command lock.
+func (t *RouteTable) PrepareCommandFinishWithResponse(id string, state CommandState, status StatusCode, message, response string, finishedAt time.Time) (PendingCommand, error) {
 	if !terminalCommandState(state) {
 		return PendingCommand{}, &FieldError{Field: "state", Message: "must be Received, Failed, or TimedOut"}
 	}
@@ -483,6 +660,9 @@ func (t *RouteTable) PrepareCommandFinish(id string, state CommandState, status 
 	command.State = state
 	command.StatusCode = status
 	command.Error = message
+	if response != "" {
+		command.Response = response
+	}
 	command.FinishedAt = finishedAt.UTC()
 	return command, nil
 }

@@ -2,9 +2,13 @@ package opc
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +31,8 @@ type observedNode struct {
 type observedVersion struct {
 	epoch     uint64
 	timestamp time.Time
+	status    gu.StatusCode
+	value     any
 }
 
 type LowerSupervisor struct {
@@ -35,6 +41,8 @@ type LowerSupervisor struct {
 
 	mu         sync.RWMutex
 	runContext context.Context
+	connCtx    context.Context
+	probeWg    *sync.WaitGroup
 	client     *gopcua.Client
 	namespaces map[string]uint16
 	nodes      map[string]observedNode
@@ -74,6 +82,9 @@ func NewLowerSupervisor(cfg LowerConfig, sink LowerSink) (*LowerSupervisor, erro
 	}
 	if cfg.OperationTimeout <= 0 {
 		cfg.OperationTimeout = 5 * time.Second
+	}
+	if cfg.AckProbeTimeout <= 0 {
+		cfg.AckProbeTimeout = cfg.OperationTimeout
 	}
 	if cfg.SessionProbeInterval <= 0 {
 		cfg.SessionProbeInterval = DefaultSessionProbeInterval
@@ -197,14 +208,26 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 		return fmt.Errorf("connect source %s: %w", s.cfg.Source.ID, err)
 	}
 	defer func() {
-		closeCtx, cancelClose := context.WithTimeout(context.Background(), s.cfg.OperationTimeout)
+		closeTimeout := s.cfg.OperationTimeout
+		if parent.Err() != nil && closeTimeout > 1500*time.Millisecond {
+			closeTimeout = 1500 * time.Millisecond
+		}
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), closeTimeout)
 		_ = client.Close(closeCtx)
 		cancelClose()
+	}()
+	runCtx, cancelRun := context.WithCancel(parent)
+	probeWg := &sync.WaitGroup{}
+	defer func() {
 		s.mu.Lock()
 		if s.client == client {
 			s.client = nil
+			s.connCtx = nil
+			s.probeWg = nil
 		}
 		s.mu.Unlock()
+		cancelRun()
+		probeWg.Wait()
 	}()
 
 	namespaces := namespaceIndex(client.Namespaces())
@@ -212,6 +235,8 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 		st.Connection = ConnectionConnected
 		st.Session = SessionActive
 		st.Subscription = SubscriptionCreating
+		st.ConnectedAt = time.Now().UTC()
+		st.DisconnectedAt = time.Time{}
 	})
 
 	discoveryCtx, cancelDiscovery := context.WithTimeout(parent, s.cfg.OperationTimeout*4)
@@ -222,8 +247,6 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 	}
 	s.sink.OnCatalog(catalog)
 
-	runCtx, cancelRun := context.WithCancel(parent)
-	defer cancelRun()
 	monitorClient, err := monitor.NewNodeMonitor(client)
 	if err != nil {
 		return fmt.Errorf("create node monitor: %w", err)
@@ -241,6 +264,12 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 		return err
 	}
 	defer func() {
+		// On manager shutdown, closing the client/session already tears down
+		// server subscriptions; avoid burning extra shutdown budget on a
+		// redundant Unsubscribe against an unreachable peer.
+		if parent.Err() != nil {
+			return
+		}
 		unsubscribeCtx, cancel := context.WithTimeout(context.Background(), s.cfg.OperationTimeout)
 		defer cancel()
 		for _, sub := range subs {
@@ -249,6 +278,8 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 	}()
 	s.mu.Lock()
 	s.client = client
+	s.connCtx = runCtx
+	s.probeWg = probeWg
 	s.namespaces = namespaces
 	s.nodes = nodes
 	s.status.PointCount = len(nodes)
@@ -288,6 +319,7 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 func (s *LowerSupervisor) probeSession(parent context.Context, client *gopcua.Client) error {
 	probeCtx, cancel := context.WithTimeout(parent, s.cfg.OperationTimeout)
 	defer cancel()
+	started := time.Now()
 	response, err := client.Read(probeCtx, &gu.ReadRequest{
 		TimestampsToReturn: gu.TimestampsToReturnNeither,
 		NodesToRead: []*gu.ReadValueID{{
@@ -303,7 +335,15 @@ func (s *LowerSupervisor) probeSession(parent context.Context, client *gopcua.Cl
 	if response.Results[0].Status != gu.StatusOK {
 		return response.Results[0].Status
 	}
-	s.updateStatus(func(st *LowerStatus) { st.LastProbeAt = time.Now().UTC() })
+	elapsed := time.Since(started)
+	latencyMs := elapsed.Milliseconds()
+	if latencyMs == 0 && elapsed > 0 {
+		latencyMs = 1
+	}
+	s.updateStatus(func(st *LowerStatus) {
+		st.LastProbeAt = time.Now().UTC()
+		st.LastProbeLatencyMs = latencyMs
+	})
 	return nil
 }
 
@@ -330,7 +370,7 @@ func (s *LowerSupervisor) newClientFromEndpoints(endpoints []*gu.EndpointDescrip
 		gopcua.AutoReconnect(false),
 		gopcua.StateChangedCh(stateCh),
 		gopcua.ApplicationName("RCD Manager Lower Connector"),
-		gopcua.ApplicationURI("urn:RcdManager:lower-client:" + s.cfg.Source.ID),
+		gopcua.ApplicationURI(lowerApplicationURI(s.cfg.CertificateFile)),
 		gopcua.SessionName("rcd-manager-" + s.cfg.Source.ID),
 		gopcua.RequestTimeout(s.cfg.OperationTimeout),
 	}
@@ -355,6 +395,23 @@ func lowerDialEndpoint(configured, advertised string) string {
 		return endpoint
 	}
 	return strings.TrimSpace(advertised)
+}
+
+func lowerApplicationURI(certFile string) string {
+	if strings.TrimSpace(certFile) != "" {
+		if content, err := os.ReadFile(certFile); err == nil {
+			if block, _ := pem.Decode(content); block != nil {
+				if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+					for _, uri := range cert.URIs {
+						if uri != nil && strings.TrimSpace(uri.String()) != "" {
+							return uri.String()
+						}
+					}
+				}
+			}
+		}
+	}
+	return ApplicationNamespaceURI
 }
 
 // ProbeLower performs endpoint discovery, authentication, namespace resolution
@@ -401,7 +458,7 @@ func ProbeLower(ctx context.Context, cfg LowerConfig) (LowerProbeResult, error) 
 		return result, nil
 	}
 	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), supervisor.cfg.OperationTimeout)
+		closeCtx, cancel := context.WithTimeout(context.Background(), probeCloseTimeout(supervisor.cfg.OperationTimeout))
 		_ = client.Close(closeCtx)
 		cancel()
 	}()
@@ -437,6 +494,15 @@ func ProbeLower(ctx context.Context, cfg LowerConfig) (LowerProbeResult, error) 
 	return result, nil
 }
 
+const maxProbeCloseTimeout = 1500 * time.Millisecond
+
+func probeCloseTimeout(opTimeout time.Duration) time.Duration {
+	if opTimeout <= 0 || opTimeout > maxProbeCloseTimeout {
+		return maxProbeCloseTimeout
+	}
+	return opTimeout
+}
+
 func (s *LowerSupervisor) subscribeBatches(
 	ctx context.Context,
 	m *monitor.NodeMonitor,
@@ -451,8 +517,8 @@ func (s *LowerSupervisor) subscribeBatches(
 	sort.Strings(ids)
 	params := &gopcua.SubscriptionParameters{
 		Interval:                   s.cfg.PublishingInterval,
-		LifetimeCount:              10000,
-		MaxKeepAliveCount:          3000,
+		LifetimeCount:              120,
+		MaxKeepAliveCount:          20,
 		MaxNotificationsPerPublish: 10000,
 	}
 	if len(ids) == 0 {
@@ -523,7 +589,7 @@ func (s *LowerSupervisor) Read(ctx context.Context, key domain.NodeKey) (domain.
 	if err != nil {
 		return domain.Sample{}, err
 	}
-	if len(res.Results) != 1 {
+	if res == nil || len(res.Results) != 1 {
 		return domain.Sample{}, errors.New("read returned no result")
 	}
 	return sampleFromGopcua(res.Results[0], dataType, epoch), nil
@@ -538,7 +604,13 @@ func (s *LowerSupervisor) WriteAtEpoch(ctx context.Context, key domain.NodeKey, 
 	if err != nil {
 		return domain.StatusBadNoCommunication, err
 	}
-	baselineTimestamp, hasBaseline := readServerTimestamp(ctx, client, nodeID)
+	activeSend := strings.HasSuffix(key.Identifier, "_Send") && isActiveSendCommand(value)
+	var baselineTimestamp time.Time
+	var baselineAck string
+	var hasBaseline bool
+	if activeSend {
+		baselineTimestamp, baselineAck, hasBaseline = readServerBaseline(ctx, client, nodeID)
+	}
 	variant, err := gu.NewVariant(value)
 	if err != nil {
 		return domain.StatusBadConfigurationError, err
@@ -550,49 +622,167 @@ func (s *LowerSupervisor) WriteAtEpoch(ctx context.Context, key domain.NodeKey, 
 	if err != nil {
 		return domain.StatusBadNoCommunication, err
 	}
-	if len(res.Results) != 1 {
+	if res == nil || len(res.Results) != 1 {
 		return domain.StatusBadNoCommunication, errors.New("write returned no result")
 	}
 	status := domain.StatusCode(res.Results[0])
-	if status.IsGood() && hasBaseline && strings.HasSuffix(key.Identifier, "_Send") {
-		s.startCommandAckProbe(client, nodeID, key, dataType, epoch, baselineTimestamp)
+	if status.IsGood() && activeSend && hasBaseline {
+		s.startCommandAckProbe(client, nodeID, key, dataType, epoch, baselineTimestamp, baselineAck, true)
 	}
 	return status, nil
+}
+
+func isActiveSendCommand(value any) bool {
+	text, ok := value.(string)
+	if !ok {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(text)) {
+	case "", "IDLE", "0", "1", "2", "3":
+		return false
+	default:
+		return true
+	}
+}
+
+// RefreshSamples performs a non-disruptive batched Read of currently subscribed
+// variable nodes and forwards each value to emit, bypassing local duplicate
+// suppression so callers can backfill samples dropped during a catalog conflict.
+func (s *LowerSupervisor) RefreshSamples(ctx context.Context, emit func(domain.NodeKey, domain.Sample)) error {
+	if emit == nil {
+		return nil
+	}
+	type refreshItem struct {
+		nodeIDStr string
+		observed  observedNode
+	}
+	s.mu.RLock()
+	client := s.client
+	connCtx := s.connCtx
+	epoch := s.status.Epoch
+	active := client != nil && connCtx != nil && s.status.Connection == ConnectionConnected && s.status.Subscription == SubscriptionActive
+	var items []refreshItem
+	if active {
+		items = make([]refreshItem, 0, len(s.nodes))
+		for idStr, obs := range s.nodes {
+			items = append(items, refreshItem{nodeIDStr: idStr, observed: obs})
+		}
+	}
+	s.mu.RUnlock()
+	if !active || len(items) == 0 {
+		return nil
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].nodeIDStr < items[j].nodeIDStr })
+	refreshCtx, cancelRefresh := context.WithCancel(ctx)
+	stop := context.AfterFunc(connCtx, cancelRefresh)
+	defer func() {
+		stop()
+		cancelRefresh()
+	}()
+	const batchSize = 100
+	for start := 0; start < len(items); start += batchSize {
+		if refreshCtx.Err() != nil || s.epoch.Load() != epoch {
+			return refreshCtx.Err()
+		}
+		end := start + batchSize
+		if end > len(items) {
+			end = len(items)
+		}
+		batch := items[start:end]
+		readIDs := make([]*gu.ReadValueID, 0, len(batch))
+		validItems := make([]refreshItem, 0, len(batch))
+		for _, item := range batch {
+			nodeID, err := gu.ParseNodeID(item.nodeIDStr)
+			if err != nil {
+				continue
+			}
+			readIDs = append(readIDs, &gu.ReadValueID{NodeID: nodeID, AttributeID: gu.AttributeIDValue})
+			validItems = append(validItems, item)
+		}
+		if len(readIDs) == 0 {
+			continue
+		}
+		batchCtx, cancelBatch := context.WithTimeout(refreshCtx, s.cfg.OperationTimeout)
+		response, err := client.Read(batchCtx, &gu.ReadRequest{
+			TimestampsToReturn: gu.TimestampsToReturnBoth,
+			NodesToRead:        readIDs,
+		})
+		cancelBatch()
+		if err != nil {
+			return err
+		}
+		if response == nil || len(response.Results) != len(validItems) {
+			return errors.New("refresh read returned incomplete result")
+		}
+		for i, dv := range response.Results {
+			if dv == nil || s.epoch.Load() != epoch {
+				continue
+			}
+			emit(validItems[i].observed.key, sampleFromGopcua(dv, validItems[i].observed.dataType, epoch))
+		}
+	}
+	return nil
 }
 
 type opcValueReader interface {
 	Read(context.Context, *gu.ReadRequest) (*gu.ReadResponse, error)
 }
 
-func readServerTimestamp(ctx context.Context, client opcValueReader, nodeID *gu.NodeID) (time.Time, bool) {
+func readServerBaseline(ctx context.Context, client opcValueReader, nodeID *gu.NodeID) (time.Time, string, bool) {
 	response, err := client.Read(ctx, &gu.ReadRequest{
 		TimestampsToReturn: gu.TimestampsToReturnBoth,
 		NodesToRead:        []*gu.ReadValueID{{NodeID: nodeID, AttributeID: gu.AttributeIDValue}},
 	})
 	if err != nil || response == nil || len(response.Results) != 1 || response.Results[0] == nil || response.Results[0].ServerTimestamp.IsZero() {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
-	return response.Results[0].ServerTimestamp, true
+	baselineAck := ""
+	if response.Results[0].Value != nil {
+		baselineAck = strings.TrimSpace(fmt.Sprint(response.Results[0].Value.Value()))
+	}
+	return response.Results[0].ServerTimestamp, baselineAck, true
 }
 
-func (s *LowerSupervisor) startCommandAckProbe(client opcValueReader, nodeID *gu.NodeID, key domain.NodeKey, dataType domain.DataType, epoch uint64, baseline time.Time) {
+func (s *LowerSupervisor) startCommandAckProbe(client opcValueReader, nodeID *gu.NodeID, key domain.NodeKey, dataType domain.DataType, epoch uint64, baseline time.Time, baselineAck string, hasBaselineAck bool) {
 	s.mu.RLock()
-	parent := s.runContext
-	s.mu.RUnlock()
-	if parent == nil || parent.Err() != nil {
+	connCtx := s.connCtx
+	probeWg := s.probeWg
+	clientMatches := true
+	if concrete, ok := client.(*gopcua.Client); ok {
+		clientMatches = s.client == concrete
+	}
+	if !clientMatches || connCtx == nil || connCtx.Err() != nil || probeWg == nil {
+		s.mu.RUnlock()
 		return
 	}
-	probeCtx, cancel := context.WithTimeout(parent, s.cfg.OperationTimeout)
+	probeWg.Add(1)
+	s.mu.RUnlock()
+
+	probeTimeout := s.cfg.AckProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = s.cfg.OperationTimeout
+	}
+	if probeTimeout <= 0 {
+		probeTimeout = 5 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(connCtx, probeTimeout)
 	go func() {
+		defer probeWg.Done()
 		defer cancel()
-		s.pollCommandAck(probeCtx, client, nodeID, key, dataType, epoch, baseline)
+		s.pollCommandAckWithBaseline(probeCtx, client, nodeID, key, dataType, epoch, baseline, baselineAck, hasBaselineAck)
 	}()
 }
 
 func (s *LowerSupervisor) pollCommandAck(ctx context.Context, client opcValueReader, nodeID *gu.NodeID, key domain.NodeKey, dataType domain.DataType, epoch uint64, baseline time.Time) {
+	s.pollCommandAckWithBaseline(ctx, client, nodeID, key, dataType, epoch, baseline, "", false)
+}
+
+func (s *LowerSupervisor) pollCommandAckWithBaseline(ctx context.Context, client opcValueReader, nodeID *gu.NodeID, key domain.NodeKey, dataType domain.DataType, epoch uint64, baseline time.Time, baselineAck string, hasBaselineAck bool) {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	lastTimestamp := baseline
+	lastAck := baselineAck
+	hasLastAck := hasBaselineAck
 	for {
 		select {
 		case <-ctx.Done():
@@ -609,14 +799,22 @@ func (s *LowerSupervisor) pollCommandAck(ctx context.Context, client opcValueRea
 				continue
 			}
 			value := response.Results[0]
-			if value.ServerTimestamp.IsZero() || !value.ServerTimestamp.After(lastTimestamp) || value.Status != gu.StatusOK || value.Value == nil {
+			if value.ServerTimestamp.IsZero() || value.Status != gu.StatusOK || value.Value == nil {
 				continue
 			}
 			ack := strings.TrimSpace(fmt.Sprint(value.Value.Value()))
 			if ack != "1" && ack != "2" && ack != "3" {
 				continue
 			}
+			if value.ServerTimestamp.Before(lastTimestamp) {
+				continue
+			}
+			if value.ServerTimestamp.Equal(lastTimestamp) && (!hasLastAck || ack == lastAck) {
+				continue
+			}
 			lastTimestamp = value.ServerTimestamp
+			lastAck = ack
+			hasLastAck = true
 			s.emitObservedSample(nodeID.String(), key, dataType, value, epoch)
 			if ack == "1" || ack == "3" {
 				return
@@ -630,16 +828,26 @@ func (s *LowerSupervisor) emitObservedSample(nodeID string, key domain.NodeKey, 
 		return false
 	}
 	timestamp := value.ServerTimestamp
+	var rawValue any
+	if value.Value != nil {
+		rawValue = value.Value.Value()
+	}
 	s.mu.Lock()
 	if s.versions == nil {
 		s.versions = make(map[string]observedVersion)
 	}
 	version := s.versions[nodeID]
-	if version.epoch == epoch && !timestamp.IsZero() && !version.timestamp.IsZero() && !timestamp.After(version.timestamp) {
-		s.mu.Unlock()
-		return false
+	if version.epoch == epoch && !timestamp.IsZero() && !version.timestamp.IsZero() {
+		if timestamp.Before(version.timestamp) {
+			s.mu.Unlock()
+			return false
+		}
+		if timestamp.Equal(version.timestamp) && value.Status == version.status && reflect.DeepEqual(rawValue, version.value) {
+			s.mu.Unlock()
+			return false
+		}
 	}
-	s.versions[nodeID] = observedVersion{epoch: epoch, timestamp: timestamp}
+	s.versions[nodeID] = observedVersion{epoch: epoch, timestamp: timestamp, status: value.Status, value: rawValue}
 	s.mu.Unlock()
 	s.sink.OnSample(s.cfg.Source.ID, key, sampleFromGopcua(value, dataType, epoch))
 	s.touchLastData()
@@ -667,11 +875,24 @@ func (s *LowerSupervisor) CallAtEpoch(ctx context.Context, key domain.NodeKey, h
 	if err != nil {
 		return "", domain.StatusBadNoCommunication, err
 	}
+	return decodeCallMethodResult(result)
+}
+
+func decodeCallMethodResult(result *gu.CallMethodResult) (string, domain.StatusCode, error) {
+	if result == nil {
+		return "", domain.StatusBadNoCommunication, errors.New("method returned no result")
+	}
 	status := domain.StatusCode(result.StatusCode)
 	if result.StatusCode != gu.StatusOK {
-		return "", status, nil
+		output := ""
+		if len(result.OutputArguments) > 0 && result.OutputArguments[0] != nil {
+			if text, ok := result.OutputArguments[0].Value().(string); ok {
+				output = text
+			}
+		}
+		return output, status, nil
 	}
-	if len(result.OutputArguments) != 1 {
+	if len(result.OutputArguments) != 1 || result.OutputArguments[0] == nil {
 		return "", domain.StatusBadConfigurationError, errors.New("method returned an invalid output signature")
 	}
 	output, ok := result.OutputArguments[0].Value().(string)
@@ -726,6 +947,8 @@ func (s *LowerSupervisor) setDisconnected(message string) {
 		st.Connection = ConnectionDisconnected
 		st.Session = SessionInactive
 		st.Subscription = SubscriptionInactive
+		st.ConnectedAt = time.Time{}
+		st.DisconnectedAt = time.Now().UTC()
 		st.LastError = message
 	})
 }

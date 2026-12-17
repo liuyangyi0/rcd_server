@@ -2,6 +2,7 @@
 import argparse
 import collections
 import json
+import os
 import signal
 import subprocess
 import time
@@ -21,15 +22,35 @@ def progress(path):
     counts = collections.Counter()
     marked = 0
     if path.exists():
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 row = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if row["type"] == "query":
+            if isinstance(row, dict) and row.get("type") == "query" and "result" in row:
                 counts[row["result"]] += 1
-                marked += bool(row["error_marks"])
+                marked += bool(row.get("error_marks"))
     return dict(counts), marked
+
+
+def terminate_process_group(process, force=False):
+    """Terminate a spawned subprocess (and its POSIX process group when supported)."""
+    if process.poll() is not None:
+        return
+    if hasattr(os, "killpg"):
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+    else:
+        try:
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+        except ProcessLookupError:
+            pass
 
 
 def main():
@@ -66,7 +87,10 @@ def main():
                 log = root / f"{stem}.jsonl"
                 error_log = root / f"{stem}.err"
                 # Exclusive creation prevents accidentally replacing prior test evidence.
-                with log.open("x") as output, error_log.open("x") as error:
+                with (
+                    log.open("x", encoding="utf-8", errors="replace") as output,
+                    error_log.open("x", encoding="utf-8", errors="replace") as error,
+                ):
                     process = subprocess.Popen(
                         ["timeout", "-k", "3s", f"{args.seconds + 10}s", str(root / "probe"),
                          port, "28800", str(args.seconds), "0", mode, rx_mode, query],
@@ -88,14 +112,12 @@ def main():
                 time.sleep(1)
         finally:
             for process, _ in children:
-                if process.poll() is None:
-                    process.terminate()
+                terminate_process_group(process, force=False)
             for process, log in children:
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    import os
-                    os.killpg(process.pid, signal.SIGKILL)
+                    terminate_process_group(process, force=True)
                     process.wait(timeout=5)
                 print("EXIT", log.name, process.returncode, flush=True)
                 summarize(log)

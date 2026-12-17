@@ -47,25 +47,40 @@ type GroupView struct {
 
 type SourceView struct {
 	domain.Source
-	CatalogConflicts  []domain.CatalogConflictDetail `json:"catalog_conflicts,omitempty"`
-	ConnectionState   string                         `json:"connection_state"`
-	SessionState      string                         `json:"session_state"`
-	SubscriptionState string                         `json:"subscription_state"`
-	LastDataAt        time.Time                      `json:"last_data_at,omitempty,omitzero"`
-	LastProbeAt       time.Time                      `json:"last_probe_at,omitempty,omitzero"`
-	LastError         string                         `json:"last_error,omitempty"`
-	ReconnectCount    uint64                         `json:"reconnect_count"`
-	MonitoredCount    int                            `json:"monitored_count"`
-	GoodPoints        int                            `json:"good_points"`
-	BadPoints         int                            `json:"bad_points"`
-	TotalPoints       int                            `json:"total_points"`
+	CatalogConflicts    []domain.CatalogConflictDetail `json:"catalog_conflicts,omitempty"`
+	ConnectionState     string                         `json:"connection_state"`
+	SessionState        string                         `json:"session_state"`
+	SubscriptionState   string                         `json:"subscription_state"`
+	ConnectedAt         *time.Time                     `json:"connected_at,omitempty"`
+	DisconnectedAt      *time.Time                     `json:"disconnected_at,omitempty"`
+	LastDataAt          time.Time                      `json:"last_data_at,omitempty,omitzero"`
+	LastProbeAt         time.Time                      `json:"last_probe_at,omitempty,omitzero"`
+	LastProbeLatencyMs  int64                          `json:"last_probe_latency_ms,omitempty"`
+	CatalogDiscoveredAt *time.Time                     `json:"catalog_discovered_at,omitempty"`
+	VariableCount       int                            `json:"variable_count"`
+	MethodCount         int                            `json:"method_count"`
+	StatusCodeCounts    map[string]int                 `json:"status_code_counts,omitempty"`
+	LastError           string                         `json:"last_error,omitempty"`
+	ReconnectCount      uint64                         `json:"reconnect_count"`
+	MonitoredCount      int                            `json:"monitored_count"`
+	GoodPoints          int                            `json:"good_points"`
+	BadPoints           int                            `json:"bad_points"`
+	TotalPoints         int                            `json:"total_points"`
 }
 
 type SessionView struct {
 	domain.Session
-	ClientName           string `json:"client_name,omitempty"`
-	ClientApplicationURI string `json:"client_application_uri,omitempty"`
-	RemoteAddress        string `json:"remote_address,omitempty"`
+	ClientName           string  `json:"client_name,omitempty"`
+	ClientApplicationURI string  `json:"client_application_uri,omitempty"`
+	RemoteAddress        string  `json:"remote_address,omitempty"`
+	Attached             bool    `json:"attached"`
+	SecurityPolicy       string  `json:"security_policy,omitempty"`
+	SecurityMode         string  `json:"security_mode,omitempty"`
+	AuthMechanism        string  `json:"auth_mechanism,omitempty"`
+	UserID               string  `json:"user_id,omitempty"`
+	SubscriptionCount    int     `json:"subscription_count"`
+	MonitoredItemCount   int     `json:"monitored_item_count"`
+	TimeoutMs            float64 `json:"timeout_ms,omitempty"`
 }
 
 type PointView struct {
@@ -145,6 +160,33 @@ type SourceProbeResult struct {
 	TestedAt       time.Time          `json:"tested_at"`
 }
 
+type SourceProbeDraftRequest struct {
+	SourceID       string  `json:"source_id,omitempty"`
+	Endpoint       string  `json:"endpoint"`
+	SecurityPolicy string  `json:"security_policy"`
+	SecurityMode   string  `json:"security_mode"`
+	Username       string  `json:"username,omitempty"`
+	Password       *string `json:"password,omitempty"`
+}
+
+type GroupSwitchRequest struct {
+	SourceID         string   `json:"source_id"`
+	UpdateDefault    bool     `json:"update_default"`
+	ApplyAllSessions bool     `json:"apply_all_sessions"`
+	SessionIDs       []string `json:"session_ids,omitempty"`
+}
+
+type GroupSwitchResult struct {
+	Group            GroupView `json:"group"`
+	UpdatedDefault   bool      `json:"updated_default"`
+	SwitchedSessions int       `json:"switched_sessions"`
+	SessionIDs       []string  `json:"session_ids"`
+}
+
+type AcknowledgeAllAlarmsResult struct {
+	AcknowledgedCount int `json:"acknowledged_count"`
+}
+
 type CertificateInfo struct {
 	Error           string    `json:"error,omitempty"`
 	Subject         string    `json:"subject"`
@@ -183,7 +225,11 @@ type RuntimeMetrics struct {
 
 type SystemInfo struct {
 	OPCEndpoint          string          `json:"opc_endpoint"`
+	OPCListen            string          `json:"opc_listen,omitempty"`
 	HTTPListen           string          `json:"http_listen"`
+	HTTPAllowedHosts     []string        `json:"http_allowed_hosts,omitempty"`
+	Development          bool            `json:"development"`
+	StartedAt            time.Time       `json:"started_at"`
 	DataDirectory        string          `json:"data_directory"`
 	DatabasePath         string          `json:"database_path"`
 	LogDirectory         string          `json:"log_directory"`
@@ -276,6 +322,7 @@ type Subscription struct {
 // connection state or point values from cached catalog rows.
 type Service interface {
 	Overview(context.Context) (Overview, error)
+	LastLowerDataAt() time.Time
 
 	ListGroups(context.Context) ([]GroupView, error)
 	GetGroup(context.Context, string) (GroupView, error)
@@ -283,6 +330,7 @@ type Service interface {
 	UpdateGroup(context.Context, string, uint64, GroupMutation) (GroupView, error)
 	DeleteGroup(context.Context, string, uint64) error
 	SetDefaultSource(context.Context, string, string, uint64) (GroupView, error)
+	SwitchGroup(context.Context, string, uint64, GroupSwitchRequest) (GroupSwitchResult, error)
 
 	ListSources(context.Context) ([]SourceView, error)
 	GetSource(context.Context, string) (SourceView, error)
@@ -290,6 +338,7 @@ type Service interface {
 	UpdateSource(context.Context, string, uint64, SourceMutation) (SourceView, error)
 	DeleteSource(context.Context, string, uint64) error
 	ProbeSource(context.Context, string) (SourceProbeResult, error)
+	ProbeSourceDraft(context.Context, SourceProbeDraftRequest) (SourceProbeResult, error)
 	RestartSource(context.Context, string, uint64, bool) (SourceView, error)
 
 	ListSessions(context.Context) ([]SessionView, error)
@@ -299,6 +348,7 @@ type Service interface {
 	ListCommands(context.Context, PageRequest) (CommandPage, error)
 	ListAlarms(context.Context, PageRequest) (AlarmPage, error)
 	AcknowledgeAlarm(context.Context, int64, uint64) (domain.Alarm, error)
+	AcknowledgeAllAlarms(context.Context) (AcknowledgeAllAlarmsResult, error)
 	SilenceAlarm(context.Context, int64, uint64, time.Time) (domain.Alarm, error)
 	ListSourceEvents(context.Context, PageRequest) (SourceEventPage, error)
 	ListManagementAudit(context.Context, PageRequest) (AuditPage, error)

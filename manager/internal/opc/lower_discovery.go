@@ -65,12 +65,17 @@ func discoverCatalog(
 
 func discoverVariables(
 	ctx context.Context,
-	client *gopcua.Client,
+	client opcValueReader,
 	source domain.Source,
 	namespaces map[string]uint16,
 	refs []*gu.ReferenceDescription,
 ) ([]domain.CatalogNode, map[string]observedNode, error) {
 	_ = source
+	for _, ref := range refs {
+		if ref == nil || ref.NodeID == nil || ref.NodeID.NodeID == nil {
+			return nil, nil, errors.New("browse returned variable reference with nil NodeID")
+		}
+	}
 	nodes := make([]domain.CatalogNode, len(refs))
 	observed := make(map[string]observedNode, len(refs))
 	const attrsPerNode = 3
@@ -96,29 +101,33 @@ func discoverVariables(
 		if err != nil {
 			return nil, nil, fmt.Errorf("read variable attributes: %w", err)
 		}
-		if len(response.Results) != len(request.NodesToRead) {
+		if response == nil || len(response.Results) != len(request.NodesToRead) {
 			return nil, nil, errors.New("read variable attributes returned an incomplete result")
 		}
 		for local, ref := range refs[start:end] {
 			offset := local * attrsPerNode
+			browseName := refBrowseName(ref)
 			dataType, err := dataTypeFromAttribute(response.Results[offset])
 			if err != nil {
-				return nil, nil, fmt.Errorf("node %s data type: %w", ref.BrowseName.Name, err)
+				return nil, nil, fmt.Errorf("node %s data type: %w", browseName, err)
 			}
 			valueRank, err := int32Attribute(response.Results[offset+1])
 			if err != nil {
-				return nil, nil, fmt.Errorf("node %s value rank: %w", ref.BrowseName.Name, err)
+				return nil, nil, fmt.Errorf("node %s value rank: %w", browseName, err)
 			}
 			access, err := byteAttribute(response.Results[offset+2])
 			if err != nil {
-				return nil, nil, fmt.Errorf("node %s access level: %w", ref.BrowseName.Name, err)
+				return nil, nil, fmt.Errorf("node %s access level: %w", browseName, err)
 			}
 			key, err := stableKey(namespaces, ref.NodeID.NodeID)
 			if err != nil {
 				return nil, nil, err
 			}
+			if browseName == "" {
+				browseName = key.Identifier
+			}
 			node := domain.CatalogNode{
-				Key: key, BrowseName: ref.BrowseName.Name, ParentPath: "Objects/Devices",
+				Key: key, BrowseName: browseName, ParentPath: "Objects/Devices",
 				Class: domain.NodeClassVariable, DataType: dataType, ValueRank: valueRank,
 				Writable: gu.AccessLevelType(access)&gu.AccessLevelTypeCurrentWrite != 0,
 			}
@@ -135,12 +144,19 @@ func discoverMethod(
 	namespaces map[string]uint16,
 	ref *gu.ReferenceDescription,
 ) (domain.CatalogNode, error) {
+	if ref == nil || ref.NodeID == nil || ref.NodeID.NodeID == nil {
+		return domain.CatalogNode{}, errors.New("browse returned method reference with nil NodeID")
+	}
 	key, err := stableKey(namespaces, ref.NodeID.NodeID)
 	if err != nil {
 		return domain.CatalogNode{}, err
 	}
+	browseName := refBrowseName(ref)
+	if browseName == "" {
+		browseName = key.Identifier
+	}
 	node := domain.CatalogNode{
-		Key: key, BrowseName: ref.BrowseName.Name, ParentPath: "Objects/Methods",
+		Key: key, BrowseName: browseName, ParentPath: "Objects/Methods",
 		Class: domain.NodeClassMethod, ValueRank: -1,
 	}
 	properties, err := client.Node(ref.NodeID.NodeID).References(ctx, id.HasProperty, gu.BrowseDirectionForward, gu.NodeClassVariable, true)
@@ -148,18 +164,15 @@ func discoverMethod(
 		return domain.CatalogNode{}, fmt.Errorf("browse method %s properties: %w", key.Identifier, err)
 	}
 	for _, property := range properties {
+		if property == nil || property.BrowseName == nil || property.NodeID == nil || property.NodeID.NodeID == nil {
+			continue
+		}
 		if property.BrowseName.Name != "InputArguments" && property.BrowseName.Name != "OutputArguments" {
 			continue
 		}
-		res, err := client.Read(ctx, &gu.ReadRequest{NodesToRead: []*gu.ReadValueID{{
-			NodeID: property.NodeID.NodeID, AttributeID: gu.AttributeIDValue,
-		}}})
-		if err != nil || len(res.Results) != 1 {
-			return domain.CatalogNode{}, fmt.Errorf("read method %s %s: %w", key.Identifier, property.BrowseName.Name, err)
-		}
-		args, err := argumentsFromDataValue(res.Results[0])
+		args, err := readMethodPropertyArguments(ctx, client, key.Identifier, property)
 		if err != nil {
-			return domain.CatalogNode{}, fmt.Errorf("method %s %s: %w", key.Identifier, property.BrowseName.Name, err)
+			return domain.CatalogNode{}, err
 		}
 		if property.BrowseName.Name == "InputArguments" {
 			node.InputArguments = args
@@ -168,6 +181,38 @@ func discoverMethod(
 		}
 	}
 	return node, nil
+}
+
+func readMethodPropertyArguments(
+	ctx context.Context,
+	client opcValueReader,
+	methodID string,
+	property *gu.ReferenceDescription,
+) ([]domain.Argument, error) {
+	if property == nil || property.BrowseName == nil || property.NodeID == nil || property.NodeID.NodeID == nil {
+		return nil, fmt.Errorf("method %s property reference is incomplete", methodID)
+	}
+	res, err := client.Read(ctx, &gu.ReadRequest{NodesToRead: []*gu.ReadValueID{{
+		NodeID: property.NodeID.NodeID, AttributeID: gu.AttributeIDValue,
+	}}})
+	if err != nil {
+		return nil, fmt.Errorf("read method %s %s: %w", methodID, property.BrowseName.Name, err)
+	}
+	if res == nil || len(res.Results) != 1 {
+		return nil, fmt.Errorf("read method %s %s returned incomplete result", methodID, property.BrowseName.Name)
+	}
+	args, err := argumentsFromDataValue(res.Results[0])
+	if err != nil {
+		return nil, fmt.Errorf("method %s %s: %w", methodID, property.BrowseName.Name, err)
+	}
+	return args, nil
+}
+
+func refBrowseName(ref *gu.ReferenceDescription) string {
+	if ref == nil || ref.BrowseName == nil {
+		return ""
+	}
+	return ref.BrowseName.Name
 }
 
 func stableKey(namespaces map[string]uint16, nodeID *gu.NodeID) (domain.NodeKey, error) {
@@ -192,7 +237,7 @@ func dataTypeFromAttribute(value *gu.DataValue) (domain.DataType, error) {
 		return "", err
 	}
 	nodeID, ok := value.Value.Value().(*gu.NodeID)
-	if !ok || nodeID.Namespace() != 0 {
+	if !ok || nodeID == nil || nodeID.Namespace() != 0 {
 		return "", fmt.Errorf("unsupported data type %T", value.Value.Value())
 	}
 	return dataTypeFromNumericID(nodeID.IntID())
@@ -302,7 +347,13 @@ func sampleFromGopcua(value *gu.DataValue, dataType domain.DataType, epoch uint6
 		return sample
 	}
 	sample.StatusCode = domain.StatusCode(value.Status)
-	sample.SourceTimestamp = value.SourceTimestamp.UTC()
+	if !value.SourceTimestamp.IsZero() {
+		sample.SourceTimestamp = value.SourceTimestamp.UTC()
+	}
+	if !value.ServerTimestamp.IsZero() {
+		sample.ServerTimestamp = value.ServerTimestamp.UTC()
+	}
+	sample.ReceivedAt = time.Now().UTC()
 	if value.Value != nil {
 		sample.Value = value.Value.Value()
 		if sample.Type == "" {

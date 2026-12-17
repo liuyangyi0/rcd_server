@@ -91,6 +91,24 @@ struct SubscriptionCacheInner {
     monitored_items: HashMap<MonitoredItemKey, HashMap<MonitoredItemHandle, MonitoredItemEntry>>,
 }
 
+impl SubscriptionCacheInner {
+    fn remove_monitored_item_ref(&mut self, rf: &MonitoredItemRef) {
+        let key = MonitoredItemKeyRef {
+            id: rf.node_id().into(),
+            attribute_id: rf.attribute(),
+        };
+        let is_empty = if let Some(it) = self.monitored_items.get_mut(&key) {
+            it.remove(&rf.handle());
+            it.is_empty()
+        } else {
+            false
+        };
+        if is_empty {
+            self.monitored_items.remove(&key);
+        }
+    }
+}
+
 /// Structure storing all subscriptions and monitored items on the server.
 /// Used to notify users of changes.
 ///
@@ -133,25 +151,45 @@ impl SubscriptionCache {
         // be more efficient, and would be more responsive.
         let mut to_delete = Vec::new();
         let mut items_to_delete = Vec::new();
+        let mut removed_subscriptions = Vec::new();
         {
             let now = Utc::now();
             let now_instant = Instant::now();
             let lck = trace_read_lock!(self.inner);
             for (session_id, sub) in lck.session_subscriptions.iter() {
                 let mut sub_lck = sub.lock();
-                items_to_delete.push((
-                    sub_lck.session().clone(),
-                    sub_lck.tick(&now, now_instant, TickReason::TickTimerFired),
-                ));
+                let (expired_items, expired_subs) =
+                    sub_lck.tick(&now, now_instant, TickReason::TickTimerFired);
+                if !expired_items.is_empty() {
+                    items_to_delete.push((sub_lck.session().clone(), expired_items));
+                }
+                removed_subscriptions.extend(expired_subs);
                 if sub_lck.is_ready_to_delete() {
                     to_delete.push(*session_id);
                 }
             }
         }
-        if !to_delete.is_empty() {
+        if !to_delete.is_empty() || !items_to_delete.is_empty() || !removed_subscriptions.is_empty()
+        {
             let mut lck = trace_write_lock!(self.inner);
-            for id in to_delete {
-                lck.session_subscriptions.remove(&id);
+            for (_, items) in &items_to_delete {
+                for rf in items {
+                    lck.remove_monitored_item_ref(rf);
+                }
+            }
+            for sub_id in &removed_subscriptions {
+                lck.subscription_to_session.remove(sub_id);
+            }
+            for id in &to_delete {
+                let ready = lck
+                    .session_subscriptions
+                    .get(id)
+                    .is_some_and(|sub| sub.lock().is_ready_to_delete());
+                if ready {
+                    lck.session_subscriptions.remove(id);
+                    lck.subscription_to_session
+                        .retain(|_, session_id| session_id != id);
+                }
             }
             context
                 .info
@@ -304,6 +342,7 @@ impl SubscriptionCache {
         now: &DateTimeUtc,
         now_instant: Instant,
         request: PendingPublish,
+        info: &ServerInfo,
     ) -> Result<(), StatusCode> {
         let Some(cache) = ({
             let lck = trace_read_lock!(self.inner);
@@ -312,8 +351,18 @@ impl SubscriptionCache {
             return Err(StatusCode::BadNoSubscription);
         };
 
-        let mut cache_lck = cache.lock();
-        cache_lck.enqueue_publish_request(now, now_instant, request);
+        let removed_subscriptions = {
+            let mut cache_lck = cache.lock();
+            cache_lck.enqueue_publish_request(now, now_instant, request)
+        };
+        if !removed_subscriptions.is_empty() {
+            let mut lck = trace_write_lock!(self.inner);
+            for sub_id in removed_subscriptions {
+                lck.subscription_to_session.remove(&sub_id);
+            }
+            info.diagnostics
+                .set_current_subscription_count(lck.subscription_to_session.len() as u32);
+        }
         Ok(())
     }
 
@@ -549,13 +598,7 @@ impl SubscriptionCache {
         if let Ok(res) = &result {
             for (status, rf) in res {
                 if status.is_good() {
-                    let key = MonitoredItemKeyRef {
-                        id: rf.node_id().into(),
-                        attribute_id: rf.attribute(),
-                    };
-                    if let Some(it) = lck.monitored_items.get_mut(&key) {
-                        it.remove(&rf.handle());
-                    }
+                    lck.remove_monitored_item_ref(rf);
                 }
             }
         }
@@ -588,15 +631,7 @@ impl SubscriptionCache {
             }
 
             for rf in item_res {
-                if rf.attribute() == AttributeId::EventNotifier {
-                    let key = MonitoredItemKeyRef {
-                        id: rf.node_id().into(),
-                        attribute_id: rf.attribute(),
-                    };
-                    if let Some(it) = lck.monitored_items.get_mut(&key) {
-                        it.remove(&rf.handle());
-                    }
-                }
+                lck.remove_monitored_item_ref(rf);
             }
         }
 
@@ -752,5 +787,503 @@ impl PersistentSessionKey {
         } else {
             other.token == self.token
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU16, AtomicU8};
+    use std::sync::Arc;
+
+    use arc_swap::ArcSwap;
+    use opcua_core::handle::AtomicHandle;
+    use opcua_core::sync::RwLock;
+    use opcua_nodes::DefaultTypeTree;
+    use opcua_types::{
+        ApplicationDescription, AttributeId, ByteString, CreateSubscriptionRequest, DataValue,
+        DateTime, LocalizedText, MessageSecurityMode, MonitoredItemCreateRequest, MonitoringMode,
+        MonitoringParameters, NodeId, PublishRequest, ReadValueId, StatusCode, TimestampsToReturn,
+        TypeLoaderCollection, UAString, VariableId, Variant,
+    };
+
+    use crate::{
+        authenticator::{DefaultAuthenticator, UserToken},
+        config::ServerConfig,
+        diagnostics::ServerDiagnostics,
+        identity_token::IdentityToken,
+        info::ServerInfo,
+        node_manager::{
+            DefaultTypeTreeGetter, NodeManagersRef, RequestContext, RequestContextInner,
+            ServerContext,
+        },
+        session::instance::Session,
+        subscriptions::{CreateMonitoredItem, PendingPublish, SubscriptionCache},
+        ServerCapabilities, ServerStatusWrapper, SubscriptionLimits, ANONYMOUS_USER_TOKEN_ID,
+    };
+
+    fn test_server_info() -> Arc<ServerInfo> {
+        let config = Arc::new(ServerConfig::default());
+        let type_tree = Arc::new(RwLock::new(DefaultTypeTree::new()));
+        Arc::new(ServerInfo {
+            application_uri: UAString::from("urn:test"),
+            product_uri: UAString::from("urn:test"),
+            application_name: LocalizedText::new("", "test"),
+            start_time: ArcSwap::new(Arc::new(DateTime::now())),
+            servers: vec!["urn:test".to_string()],
+            config: config.clone(),
+            server_certificate: None,
+            server_pkey: None,
+            operational_limits: config.limits.operational.clone(),
+            state: ArcSwap::new(Arc::new(opcua_types::ServerState::Running)),
+            send_buffer_size: config.limits.send_buffer_size,
+            receive_buffer_size: config.limits.receive_buffer_size,
+            authenticator: Arc::new(DefaultAuthenticator::new(config.user_tokens.clone())),
+            type_tree,
+            type_tree_getter: Arc::new(DefaultTypeTreeGetter),
+            subscription_id_handle: AtomicHandle::new(1),
+            monitored_item_id_handle: AtomicHandle::new(1),
+            secure_channel_id_handle: Arc::new(AtomicHandle::new(1)),
+            capabilities: ServerCapabilities::default(),
+            service_level: Arc::new(AtomicU8::new(255)),
+            port: AtomicU16::new(0),
+            type_loaders: RwLock::new(TypeLoaderCollection::new()),
+            diagnostics: ServerDiagnostics {
+                enabled: true,
+                ..Default::default()
+            },
+        })
+    }
+
+    fn current_subscription_count(info: &ServerInfo) -> u32 {
+        match info
+            .diagnostics
+            .get(VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CurrentSubscriptionCount)
+            .and_then(|dv| dv.value)
+        {
+            Some(Variant::UInt32(count)) => count,
+            other => panic!("Unexpected CurrentSubscriptionCount value: {other:?}"),
+        }
+    }
+
+    fn test_request_context(
+        info: Arc<ServerInfo>,
+        subscriptions: Arc<SubscriptionCache>,
+    ) -> (u32, RequestContext, ServerContext) {
+        let mut session = Session::create(
+            &info,
+            NodeId::new(1, 1),
+            1,
+            60_000,
+            65_536,
+            65_536,
+            UAString::from("opc.tcp://localhost:4840/"),
+            String::new(),
+            IdentityToken::None,
+            None,
+            ByteString::null(),
+            UAString::from("test-session"),
+            ApplicationDescription::default(),
+            MessageSecurityMode::None,
+        );
+        session.activate(
+            1,
+            ByteString::null(),
+            IdentityToken::None,
+            None,
+            UserToken(ANONYMOUS_USER_TOKEN_ID.to_string()),
+        );
+        let session_id = session.session_id_numeric();
+        let session = Arc::new(RwLock::new(session));
+
+        let req_ctx = RequestContext {
+            current_node_manager_index: 0,
+            inner: Arc::new(RequestContextInner {
+                session,
+                session_id,
+                authenticator: info.authenticator.clone(),
+                token: UserToken(ANONYMOUS_USER_TOKEN_ID.to_string()),
+                type_tree: info.type_tree.clone(),
+                subscriptions: subscriptions.clone(),
+                info: info.clone(),
+                type_tree_getter: info.type_tree_getter.clone(),
+            }),
+        };
+
+        let status = Arc::new(ServerStatusWrapper::new(
+            Default::default(),
+            subscriptions.clone(),
+        ));
+        let server_ctx = ServerContext {
+            node_managers: NodeManagersRef::new_empty(),
+            subscriptions,
+            info: info.clone(),
+            authenticator: info.authenticator.clone(),
+            type_tree: info.type_tree.clone(),
+            type_tree_getter: info.type_tree_getter.clone(),
+            status,
+        };
+
+        (session_id, req_ctx, server_ctx)
+    }
+
+    #[tokio::test]
+    async fn delete_subscriptions_removes_value_handles_and_prunes_empty_maps() {
+        let info = test_server_info();
+        let cache = Arc::new(SubscriptionCache::new(SubscriptionLimits::default()));
+        let (session_id, req_ctx, _server_ctx) = test_request_context(info.clone(), cache.clone());
+
+        let sub = cache
+            .create_subscription(
+                session_id,
+                &CreateSubscriptionRequest {
+                    requested_publishing_interval: 100.0,
+                    requested_lifetime_count: 10,
+                    requested_max_keep_alive_count: 3,
+                    publishing_enabled: true,
+                    ..Default::default()
+                },
+                &req_ctx,
+            )
+            .expect("create_subscription should succeed");
+
+        let node_id = NodeId::new(1, "POINT_A");
+        let type_tree = info.type_tree.read();
+        let mut create_item = CreateMonitoredItem::new(
+            MonitoredItemCreateRequest {
+                item_to_monitor: ReadValueId {
+                    node_id: node_id.clone(),
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                monitoring_mode: MonitoringMode::Reporting,
+                requested_parameters: MonitoringParameters {
+                    client_handle: 1,
+                    sampling_interval: 0.0,
+                    queue_size: 1,
+                    discard_oldest: true,
+                    ..Default::default()
+                },
+            },
+            1,
+            sub.subscription_id,
+            &info,
+            TimestampsToReturn::Both,
+            &*type_tree,
+            None,
+        );
+        create_item.set_status(StatusCode::Good);
+        create_item.set_initial_value(DataValue::new_now(42u32));
+        drop(type_tree);
+
+        let create_results = cache
+            .create_monitored_items(session_id, sub.subscription_id, &[create_item])
+            .expect("create_monitored_items should succeed");
+        assert_eq!(create_results[0].status_code, StatusCode::Good);
+        assert_eq!(cache.inner.read().monitored_items.len(), 1);
+        assert_eq!(cache.inner.read().subscription_to_session.len(), 1);
+
+        let delete_results = cache
+            .delete_subscriptions(session_id, &[sub.subscription_id], &info)
+            .expect("delete_subscriptions should succeed");
+        assert_eq!(delete_results[0].0, StatusCode::Good);
+        assert_eq!(delete_results[0].1.len(), 1);
+
+        let inner = cache.inner.read();
+        assert!(
+            inner.monitored_items.is_empty(),
+            "Value monitored item handles and empty maps must be removed on delete_subscriptions"
+        );
+        assert!(inner.subscription_to_session.is_empty());
+    }
+
+    #[tokio::test]
+    async fn periodic_tick_cleans_up_expired_subscription_monitored_items_and_mappings() {
+        let info = test_server_info();
+        let cache = Arc::new(SubscriptionCache::new(SubscriptionLimits::default()));
+        let (session_id, req_ctx, server_ctx) = test_request_context(info.clone(), cache.clone());
+
+        let sub = cache
+            .create_subscription(
+                session_id,
+                &CreateSubscriptionRequest {
+                    requested_publishing_interval: 1.0,
+                    requested_lifetime_count: 3,
+                    requested_max_keep_alive_count: 1,
+                    publishing_enabled: true,
+                    ..Default::default()
+                },
+                &req_ctx,
+            )
+            .expect("create_subscription should succeed");
+
+        let node_id = NodeId::new(1, "POINT_EXPIRE");
+        let type_tree = info.type_tree.read();
+        let mut create_item = CreateMonitoredItem::new(
+            MonitoredItemCreateRequest {
+                item_to_monitor: ReadValueId {
+                    node_id,
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                monitoring_mode: MonitoringMode::Reporting,
+                requested_parameters: MonitoringParameters {
+                    client_handle: 1,
+                    sampling_interval: 0.0,
+                    queue_size: 1,
+                    discard_oldest: true,
+                    ..Default::default()
+                },
+            },
+            1,
+            sub.subscription_id,
+            &info,
+            TimestampsToReturn::Both,
+            &*type_tree,
+            None,
+        );
+        create_item.set_status(StatusCode::Good);
+        create_item.set_initial_value(DataValue::new_now(1u32));
+        drop(type_tree);
+
+        cache
+            .create_monitored_items(session_id, sub.subscription_id, &[create_item])
+            .expect("create_monitored_items should succeed");
+
+        // Force the subscription to expire by advancing its publishing interval and ticking.
+        {
+            let session_subs = cache.get_session_subscriptions(session_id).unwrap();
+            let mut lck = session_subs.lock();
+            let s = lck.get_mut(sub.subscription_id).unwrap();
+            s.set_publishing_interval(std::time::Duration::from_millis(0));
+            s.set_max_keep_alive_counter(1);
+            s.set_max_lifetime_counter(1);
+            s.reset_lifetime_counter();
+            s.reset_keep_alive_counter();
+        }
+
+        // Tick 1: Creating -> Normal; Tick 2: Normal -> Late; Tick 3: Late -> Closed (Expired).
+        cache.periodic_tick(&server_ctx).await;
+        cache.periodic_tick(&server_ctx).await;
+        cache.periodic_tick(&server_ctx).await;
+
+        let inner = cache.inner.read();
+        assert!(
+            inner.monitored_items.is_empty(),
+            "Expired subscription monitored items must be purged from SubscriptionCache"
+        );
+        drop(inner);
+
+        // Drain the final BadTimeout status notification so the closed subscription is removed.
+        {
+            let session_subs = cache.get_session_subscriptions(session_id).unwrap();
+            let mut lck = session_subs.lock();
+            let s = lck.get_mut(sub.subscription_id).unwrap();
+            let _ = s.take_notification();
+        }
+        cache.periodic_tick(&server_ctx).await;
+
+        let inner = cache.inner.read();
+        assert!(
+            inner.subscription_to_session.is_empty(),
+            "Removed expired subscriptions must be purged from subscription_to_session"
+        );
+        assert!(inner.session_subscriptions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn periodic_tick_reclaims_expired_subscription_on_closed_session_without_publish() {
+        let info = test_server_info();
+        let cache = Arc::new(SubscriptionCache::new(SubscriptionLimits::default()));
+        let (session_id, req_ctx, server_ctx) = test_request_context(info.clone(), cache.clone());
+
+        let sub = cache
+            .create_subscription(
+                session_id,
+                &CreateSubscriptionRequest {
+                    requested_publishing_interval: 1.0,
+                    requested_lifetime_count: 3,
+                    requested_max_keep_alive_count: 1,
+                    publishing_enabled: true,
+                    ..Default::default()
+                },
+                &req_ctx,
+            )
+            .expect("create_subscription should succeed");
+        assert_eq!(current_subscription_count(&info), 1);
+
+        let node_id = NodeId::new(1, "POINT_DEAD_SESSION");
+        let type_tree = info.type_tree.read();
+        let mut create_item = CreateMonitoredItem::new(
+            MonitoredItemCreateRequest {
+                item_to_monitor: ReadValueId {
+                    node_id,
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                monitoring_mode: MonitoringMode::Reporting,
+                requested_parameters: MonitoringParameters {
+                    client_handle: 1,
+                    sampling_interval: 0.0,
+                    queue_size: 1,
+                    discard_oldest: true,
+                    ..Default::default()
+                },
+            },
+            1,
+            sub.subscription_id,
+            &info,
+            TimestampsToReturn::Both,
+            &*type_tree,
+            None,
+        );
+        create_item.set_status(StatusCode::Good);
+        create_item.set_initial_value(DataValue::new_now(1u32));
+        drop(type_tree);
+
+        cache
+            .create_monitored_items(session_id, sub.subscription_id, &[create_item])
+            .expect("create_monitored_items should succeed");
+
+        // Close the owning session (simulating abnormal client disconnect & session expiry).
+        req_ctx.session.write().close();
+
+        {
+            let session_subs = cache.get_session_subscriptions(session_id).unwrap();
+            let mut lck = session_subs.lock();
+            let s = lck.get_mut(sub.subscription_id).unwrap();
+            s.set_publishing_interval(std::time::Duration::from_millis(0));
+            s.set_max_keep_alive_counter(1);
+            s.set_max_lifetime_counter(1);
+            s.reset_lifetime_counter();
+            s.reset_keep_alive_counter();
+        }
+
+        // Tick 1: Creating -> Normal; Tick 2: Normal -> Late; Tick 3: Late -> Closed (Expired).
+        // Do NOT call take_notification() or send PublishRequest.
+        cache.periodic_tick(&server_ctx).await;
+        cache.periodic_tick(&server_ctx).await;
+        cache.periodic_tick(&server_ctx).await;
+
+        let inner = cache.inner.read();
+        assert!(
+            inner.monitored_items.is_empty(),
+            "Expired subscription monitored items must be purged on closed session"
+        );
+        assert!(
+            inner.subscription_to_session.is_empty(),
+            "Expired subscription mapping must be removed without PublishRequest on closed session"
+        );
+        assert!(
+            inner.session_subscriptions.is_empty(),
+            "SessionSubscriptions must be removed once its expired subscriptions are reclaimed"
+        );
+        assert_eq!(current_subscription_count(&info), 0);
+    }
+
+    #[tokio::test]
+    async fn periodic_tick_reclaims_already_expired_subscription_after_session_closes() {
+        let info = test_server_info();
+        let cache = Arc::new(SubscriptionCache::new(SubscriptionLimits::default()));
+        let (session_id, req_ctx, server_ctx) = test_request_context(info.clone(), cache.clone());
+
+        let sub = cache
+            .create_subscription(
+                session_id,
+                &CreateSubscriptionRequest {
+                    requested_publishing_interval: 1.0,
+                    requested_lifetime_count: 3,
+                    requested_max_keep_alive_count: 1,
+                    publishing_enabled: true,
+                    ..Default::default()
+                },
+                &req_ctx,
+            )
+            .expect("create_subscription should succeed");
+
+        {
+            let session_subs = cache.get_session_subscriptions(session_id).unwrap();
+            let mut lck = session_subs.lock();
+            let s = lck.get_mut(sub.subscription_id).unwrap();
+            s.set_publishing_interval(std::time::Duration::from_millis(0));
+            s.set_max_keep_alive_counter(1);
+            s.set_max_lifetime_counter(1);
+            s.reset_lifetime_counter();
+            s.reset_keep_alive_counter();
+        }
+
+        // Expire subscription while session is still open; BadTimeout notification stays queued.
+        cache.periodic_tick(&server_ctx).await;
+        cache.periodic_tick(&server_ctx).await;
+        cache.periodic_tick(&server_ctx).await;
+        assert_eq!(cache.inner.read().subscription_to_session.len(), 1);
+
+        // Now session closes without ever sending PublishRequest.
+        req_ctx.session.write().close();
+        cache.periodic_tick(&server_ctx).await;
+
+        let inner = cache.inner.read();
+        assert!(inner.subscription_to_session.is_empty());
+        assert!(inner.session_subscriptions.is_empty());
+        assert_eq!(current_subscription_count(&info), 0);
+    }
+
+    #[tokio::test]
+    async fn enqueue_publish_request_updates_current_subscription_count_when_cleaning_expired() {
+        let info = test_server_info();
+        let cache = Arc::new(SubscriptionCache::new(SubscriptionLimits::default()));
+        let (session_id, req_ctx, server_ctx) = test_request_context(info.clone(), cache.clone());
+
+        let sub = cache
+            .create_subscription(
+                session_id,
+                &CreateSubscriptionRequest {
+                    requested_publishing_interval: 1.0,
+                    requested_lifetime_count: 3,
+                    requested_max_keep_alive_count: 1,
+                    publishing_enabled: true,
+                    ..Default::default()
+                },
+                &req_ctx,
+            )
+            .expect("create_subscription should succeed");
+        assert_eq!(current_subscription_count(&info), 1);
+
+        {
+            let session_subs = cache.get_session_subscriptions(session_id).unwrap();
+            let mut lck = session_subs.lock();
+            let s = lck.get_mut(sub.subscription_id).unwrap();
+            s.set_publishing_interval(std::time::Duration::from_millis(0));
+            s.set_max_keep_alive_counter(1);
+            s.set_max_lifetime_counter(1);
+            s.reset_lifetime_counter();
+            s.reset_keep_alive_counter();
+        }
+
+        // Expire subscription while session stays open so BadTimeout notification waits for Publish.
+        cache.periodic_tick(&server_ctx).await;
+        cache.periodic_tick(&server_ctx).await;
+        cache.periodic_tick(&server_ctx).await;
+        assert_eq!(current_subscription_count(&info), 1);
+
+        // Sending a PublishRequest delivers the final StatusChangeNotification and removes the sub.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        cache
+            .enqueue_publish_request(
+                session_id,
+                &chrono::Utc::now(),
+                std::time::Instant::now(),
+                PendingPublish {
+                    response: tx,
+                    request: Box::new(PublishRequest::default()),
+                    ack_results: None,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+                },
+                &info,
+            )
+            .expect("enqueue_publish_request should succeed");
+
+        assert!(rx.await.is_ok());
+        assert!(cache.inner.read().subscription_to_session.is_empty());
+        assert_eq!(current_subscription_count(&info), 0);
     }
 }

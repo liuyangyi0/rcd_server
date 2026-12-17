@@ -9,20 +9,23 @@
 - Node.js 与 npm；
 - 能够按 `go.sum` 和 `web/package-lock.json` 获取依赖，或预先准备好的依赖缓存。
 
-从仓库根目录执行：
+进入 `manager/` 目录后执行：
 
 ```powershell
-.\manager\build.ps1 `
+Set-Location .\manager
+.\build.ps1 `
   -Version '0.1.0' `
   -Commit (git rev-parse --short HEAD) `
   -Output '.\dist\RcdManager.exe'
 ```
 
+> 说明：`build.ps1` 的相对 `-Output` 路径始终相对于 `manager/` 目录（脚本所在目录）解析，而非仓库根目录或当前工作目录；上述命令默认输出到 `manager\dist\RcdManager.exe`。如需输出到其他位置，请传入绝对路径。
+
 `build.ps1` 的流程是固定的：
 
-1. 在 `manager/web` 执行 `npm ci`；
+1. 在 `manager/web` 执行 `npm ci` 与 `npm test -- --run`；
 2. 执行 `npm run build`，生成 `web/dist/index.html` 和带 hash 的静态资源；
-3. 在 Go 模块执行 `go test ./...`；
+3. 在 `CGO_ENABLED=0` 下先执行 `third_party/awcullen-opcua` 的 `go test -count=1 ./ua ./server`，再执行主模块 `go test -count=1 ./...`；
 4. 使用 `-trimpath`、`-s -w` 和版本 ldflags 构建 `cmd/rcd-manager`；
 5. Go 的 `//go:embed dist/*` 将刚生成的前端打进 EXE。
 
@@ -48,14 +51,16 @@ C:\Program Files\RcdManager\RcdManager.exe
 | 上级 Username | `user1` | `RCD_MANAGER_OPC_USERNAME` | `--opc-username` |
 | 上级密码 | `pwd` | `RCD_MANAGER_OPC_PASSWORD` | 无，避免进入命令行/服务配置 |
 | HTTP 监听 | `0.0.0.0:8080` | `RCD_MANAGER_HTTP_LISTEN` | `--http-listen` |
+| HTTP Host 白名单（可选） | 空（允许所有内网 IP/主机名） | `RCD_MANAGER_HTTP_ALLOWED_HOSTS` | `--http-allowed-hosts`（逗号分隔） |
 | 下级操作/方法超时 | 5 s | 无 | `--command-timeout` |
 | `_Send` pending timeout | 30 s | 无 | `--command-pending-timeout` |
 | 优雅关闭超时 | 15 s | 无 | `--shutdown-timeout` |
 | 运维历史保留 | 90 天 | `RCD_MANAGER_AUDIT_RETENTION` | `--audit-retention`（Go duration，如 `2160h`） |
-| 单表历史行数上限 | 100000 | `RCD_MANAGER_MAX_AUDIT_ROWS` | `--max-audit-rows` |
+| 单表历史行数上限 | 100000（最小 1000） | `RCD_MANAGER_MAX_AUDIT_ROWS` | `--max-audit-rows` |
+| 数据更新停滞告警阈值 | `90s`（设为 `0` 禁用） | `RCD_MANAGER_DATA_STALE_THRESHOLD` | `--data-stale-threshold`（Go duration，如 `90s`、`5m`、`0`） |
 | 调试日志 | false | `RCD_MANAGER_DEV` | `--dev` |
 
-默认容量是 20 个下级来源和 10 个上级 OPC Session，当前没有公开 flag 修改这两个限制。
+默认容量是 20 个下级来源和 10 个上级 OPC Session，当前没有公开 flag 修改这两项内置默认值。`DataStaleThreshold`（`--data-stale-threshold` / `RCD_MANAGER_DATA_STALE_THRESHOLD`）控制在线来源 `source.data_stale`（数据更新停滞）告警阈值，采用 Go duration 格式，默认 `90s`；设为 `0` 可禁用 `source.data_stale` 告警（适用于采用 `StatusValue` 订阅语义、稳态无值变化期间长时间空闲无新样本的现场机组）。参数校验要求 `--command-pending-timeout >= --command-timeout`、`--max-audit-rows >= 1000`，且 `--data-stale-threshold` 不得为负数。
 
 `--opc-advertise-host` 必须是上级客户端实际可以解析/访问、并准备写入证书 SAN 的主机名或 IP。监听 `0.0.0.0` 不能直接作为客户端 endpoint host。
 
@@ -84,9 +89,15 @@ setx /M RCD_MANAGER_OPC_ADVERTISE_HOST "manager01.example.local"
    └─ rcd-manager-key.pem
 ```
 
-JSON 日志在 stderr 和文件同时输出。单个日志约 10 MiB 后轮转，保留 5 份备份。
+JSON 日志优先写入文件并尽力镜像到 `stderr`（Windows 服务模式下即使没有有效 `stderr` 句柄也不会阻塞或抑制文件日志）。单个日志超过 10 MiB 时触发轮转，保留最多 5 份备份（`.1` … `.5`）：轮转先把活动日志暂存为 `rcd-manager.log.rotating`，将现有备份依次顺移（`.5 → .6` … `.1 → .2`）并将暂存文件提升为 `.1`，全部成功后才删除溢出的 `.6` 备份；若任一步因 Windows 文件占用（如诊断导出读取日志）失败，已顺移的备份会完整回滚以保护历史备份不丢失，活动日志会重新打开继续追加并在 5 秒冷却后重试轮转。异常退出遗留的 `.rotating` 文件会在下次启动时自动恢复归档。
 
-连接/目录告警、来源状态历史、命令记录和管理审计按保留期限每日清理，并分别限制最大行数；尚未结束的 `Waiting` 命令和未恢复告警不会因行数限制被删除。Web“系统信息与维护”可查看当前 SQLite、日志、磁盘剩余空间及相关上限。
+运维历史在启动时与每 24 小时按保留期限和单表行数上限（`--max-audit-rows`，默认 100000）自动清理：
+
+- `source_events` 与 `management_audit`：清理早于保留期限或超出最新 `MaxAuditRows` 条的旧记录；
+- `command_audit`：仅清理非 `Waiting` 的已结束命令，尚未结束的 `Waiting` 命令不会因期限或行数上限被删除；
+- `alarms`：持久化连接（`source.connection`）、目录（`source.catalog`）、订阅（`source.subscription`）、来源级点位质量异常（`source.point_quality`，`Warning`）与数据更新停滞（`source.data_stale`，`Warning`，默认 `90s` 无新样本，可通过 `--data-stale-threshold` / `RCD_MANAGER_DATA_STALE_THRESHOLD` 调整或设为 `0` 禁用，适用于稳态 `StatusValue` 空闲机组）5 类运维告警，条件解除或来源禁用/删除后自动恢复；历史清理仅对 `Resolved`（已恢复）告警按保留期限和最多 `MaxAuditRows` 条上限执行，所有 `Open`（未恢复）告警无条件保留且不占用已恢复告警的行数上限。
+
+Web“系统维护”（`/settings`）可查看当前 SQLite、日志、磁盘剩余空间及相关上限。
 
 服务账户必须对数据目录有读取、创建、修改和删除权限。PKI 私钥、SQLite 文件和日志均不应对普通域用户开放。
 
@@ -107,8 +118,8 @@ Set-Location 'C:\Program Files\RcdManager'
 - 服务名：`RcdManager`；
 - 显示名：`RCD OPC Manager`；
 - 启动类型：Automatic，Delayed Auto Start；
-- 安装参数被保存为 EXE 的 `run ...` 参数；
-- 停止和系统关机都会触发同一优雅关闭流程。
+- 安装参数只把 `--data-dir`（绝对路径）和显式传入的命令行 flag 写入服务的 `run ...` 参数，未显式传参的项会继续读取系统环境变量（例如 `RCD_MANAGER_OPC_ADVERTISE_HOST`）；
+- 服务在数据库、PKI、初始目录对账以及 HTTP 与上级 OPC UA 监听端口全部绑定就绪前保持 `StartPending`，随后才上报 `Running`；停止、系统关机与 `PreShutdown` 都会触发同一优雅关闭流程。
 
 常用操作：
 
@@ -180,4 +191,6 @@ Set-Location 'C:\Program Files\RcdManager'
 
 如果在服务运行时做文件级备份，必须同时正确处理 SQLite WAL/SHM；优先停服备份，或使用支持 SQLite online backup 的工具。
 
-Web 和 `GET /api/v1/configuration` 可随时导出不含密码的配置 JSON。该文件可在任意管理器预检，但只允许实际导入到空配置实例；它适合重建组/来源拓扑，不能替代包含目录缓存、审计、DPAPI 密文和 PKI 的完整停服备份。`GET /api/v1/diagnostics` 只包含运行摘要、脱敏配置、近期告警/审计和最多 2 MiB 日志尾部，不包含数据库或密码。
+升级 EXE 后首次启动时，管理程序除了按 `PRAGMA user_version` 顺序应用版本迁移外，还会对 `command_audit` 执行幂等列检查，自动补齐 `payload_preview`、`response`、`client_name`、`remote_address` 四个命令遥测列，无需手工迁移数据库。
+
+Web“系统维护”（`/settings`）和 `GET /api/v1/configuration` 可随时导出不含密码的配置 JSON。预检与恢复导入通过 REST 接口 `POST /api/v1/configuration/import` 执行（Web 控制台不再提供在线导入表单）；该文件可在任意管理器执行预检（`dry_run=true`），但只允许实际导入到空配置实例。它适合重建组/来源拓扑，不能替代包含目录缓存、审计、DPAPI 密文和 PKI 的完整停服备份。`GET /api/v1/diagnostics` 只包含运行摘要、脱敏配置、近期告警/审计和最多 2 MiB 日志尾部，不包含数据库或密码。

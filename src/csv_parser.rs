@@ -13,6 +13,8 @@ use log::warn;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::calc_engine::config::normalize_data_type;
+
 // ============================================================
 //  错误类型
 // ============================================================
@@ -39,6 +41,29 @@ pub enum CsvParseError {
         value: String,
         reason: String,
     },
+
+    #[error("CSV 第 {row} 行数据点字段 '{field}' 非法 (值=\"{value}\"): {reason}")]
+    InvalidRecord {
+        row: usize,
+        field: &'static str,
+        value: String,
+        reason: String,
+    },
+}
+
+fn parse_is_special(headers: &[String]) -> Result<bool, CsvParseError> {
+    let raw = headers.get(2).map(|s| s.trim()).unwrap_or("");
+    if raw.is_empty() || raw.eq_ignore_ascii_case("false") || raw == "0" {
+        Ok(false)
+    } else if raw.eq_ignore_ascii_case("true") || raw == "1" {
+        Ok(true)
+    } else {
+        Err(CsvParseError::BadHeaderValue {
+            field: "is_special",
+            value: raw.to_string(),
+            reason: "期望 true/false/1/0".to_string(),
+        })
+    }
 }
 
 /// 解析 CSV 头区域的必填数值字段；缺失或不合法时返回带字段名的错误。
@@ -82,9 +107,10 @@ impl FromStr for BitIndex {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some(dot_pos) = s.find('.') {
-            let start = s[..dot_pos].parse::<u32>().map_err(|e| e.to_string())?;
-            let end = s[dot_pos + 1..].parse::<u32>().map_err(|e| e.to_string())?;
+        let s = s.trim();
+        if let Some((start_str, end_str)) = s.split_once('.') {
+            let start = start_str.trim().parse::<u32>().map_err(|e| e.to_string())?;
+            let end = end_str.trim().parse::<u32>().map_err(|e| e.to_string())?;
             Ok(BitIndex::Range(start..=end))
         } else {
             let index = s.parse::<u32>().map_err(|e| e.to_string())?;
@@ -250,6 +276,7 @@ pub fn parse_csv<P: AsRef<Path>>(file_path: P) -> Result<(Config, Vec<Record>), 
     let mut rdr = ReaderBuilder::new()
         .delimiter(b',')
         .has_headers(false)
+        .flexible(true)
         .from_reader(file);
 
     // 读取前 7 行配置头
@@ -271,32 +298,94 @@ pub fn parse_csv<P: AsRef<Path>>(file_path: P) -> Result<(Config, Vec<Record>), 
             row: 1,
         })?;
 
+    let baud_rate: u32 = parse_required(&headers, 1, "baud_rate")?;
+    if baud_rate == 0 {
+        return Err(CsvParseError::BadHeaderValue {
+            field: "baud_rate",
+            value: "0".to_string(),
+            reason: "波特率必须大于 0".to_string(),
+        });
+    }
+
+    let is_special = parse_is_special(&headers)?;
+    let com_index: u8 = parse_required(&headers, 3, "com_index")?;
+    let device_id: u8 = parse_required(&headers, 4, "device_id")?;
+    let data_len: u8 = parse_required(&headers, 5, "data_len")?;
+    if data_len == 0 {
+        return Err(CsvParseError::BadHeaderValue {
+            field: "data_len",
+            value: "0".to_string(),
+            reason: "状态数据长度必须大于 0".to_string(),
+        });
+    }
+
     let config = Config {
         com,
-        baud_rate: parse_required(&headers, 1, "baud_rate")?,
-        is_special: headers
-            .get(2)
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(false),
-        com_index: parse_required(&headers, 3, "com_index")?,
-        device_id: parse_required(&headers, 4, "device_id")?,
-        data_len: parse_required(&headers, 5, "data_len")?,
+        baud_rate,
+        is_special,
+        com_index,
+        device_id,
+        data_len,
         kks_prefix: headers.get(6).cloned().unwrap_or_default(),
     };
 
-    // 跳过表头分隔行
-    rdr.records().next();
+    // 显式读取并校验第 8 行数据表头行（不静默吞错或允许缺失）
+    let column_header = rdr.records().next().ok_or(CsvParseError::MissingHeader {
+        field: "record_header",
+        row: 8,
+    })??;
+    let first_col = column_header.get(0).map(|s| s.trim()).unwrap_or("");
+    if !first_col.eq_ignore_ascii_case("kks") {
+        return Err(CsvParseError::BadHeaderValue {
+            field: "record_header",
+            value: first_col.to_string(),
+            reason: "第 8 行数据表头首列应为 KKS".to_string(),
+        });
+    }
 
-    // 读取数据记录并拼接 KKS 前缀
+    // 读取数据记录并校验/拼接 KKS 前缀
     let mut records = Vec::new();
     for (offset, result) in rdr.deserialize().enumerate() {
+        let row = offset + 9;
         let mut record: Record = result?;
-        record.kks = format!("{}{}", config.kks_prefix, record.kks);
+        let trimmed_kks = record.kks.trim();
+        if trimmed_kks.is_empty() {
+            return Err(CsvParseError::InvalidRecord {
+                row,
+                field: "kks",
+                value: record.kks,
+                reason: "数据点 KKS 不能为空".to_string(),
+            });
+        }
+        record.kks = format!("{}{}", config.kks_prefix, trimmed_kks);
+
+        let trimmed_type = record.type_.trim();
+        if normalize_data_type(trimmed_type).is_none() {
+            return Err(CsvParseError::InvalidRecord {
+                row,
+                field: "type_",
+                value: record.type_,
+                reason: "未知数据类型，仅支持 uint/u32/uint32、bool/boolean、float/f32、double/f64"
+                    .to_string(),
+            });
+        }
+        record.type_ = trimmed_type.to_string();
+
+        if record.byte_order != 0 && record.byte_order != 1 {
+            warn!(
+                "CSV 数据点 byte_order (LH) 超出 {{0, 1}}: 文件={}, 行={}, KKS={}, lh={}（运行期将按非大端处理）",
+                path_ref.display(),
+                row,
+                record.kks,
+                record.byte_order,
+            );
+        }
+
         if let Some(reason) = record_bounds_error(&record, config.data_len as usize) {
             warn!(
                 "CSV 数据点配置越界: 文件={}, 行={}, KKS={}, data_len={}, 原因={}",
                 path_ref.display(),
-                offset + 9,
+                row,
                 record.kks,
                 config.data_len,
                 reason,
@@ -402,5 +491,166 @@ kks,type_,f_type,byte_index,bit_index,def,max,min,lh
         assert!(record_bounds_error(&test_record(1, BitIndex::Single(8)), 1).is_some());
         assert!(record_bounds_error(&test_record(1, BitIndex::Range(0..=8)), 1).is_some());
         assert!(record_bounds_error(&test_record(1, BitIndex::Range(0..=32)), 8).is_some());
+    }
+
+    #[test]
+    fn parse_is_special_case_insensitive_and_rejects_invalid() {
+        for (raw, expected) in [
+            ("TRUE", true),
+            ("true", true),
+            (" 1 ", true),
+            ("FALSE", false),
+            ("false", false),
+            ("0", false),
+            ("", false),
+        ] {
+            let content =
+                VALID_HEADERS.replacen("is_special,false,", &format!("is_special,{raw},"), 1);
+            let (_d, p) = write_tmp(&content);
+            let (cfg, _) = parse_csv(&p).unwrap_or_else(|e| panic!("raw={raw:?} failed: {e}"));
+            assert_eq!(cfg.is_special, expected, "raw={raw:?}");
+        }
+
+        for bad in ["yes", "tru", "2"] {
+            let content =
+                VALID_HEADERS.replacen("is_special,false,", &format!("is_special,{bad},"), 1);
+            let (_d, p) = write_tmp(&content);
+            let err = parse_csv(&p).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CsvParseError::BadHeaderValue {
+                        field: "is_special",
+                        ..
+                    }
+                ),
+                "bad={bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_flexible_unpadded_metadata_rows_and_trimmed_bit_index() {
+        let content = "\
+com,COM3
+baud_rate,9600
+is_special,TRUE
+com_index,1
+device_id,2
+data_len,8
+kks_prefix,PX_
+KKS,Type,F_Type,byte_index,bit_index,Def,Max,Min,LH
+P1, UINT32 ,I,1, 0 . 15 ,0,65535,0,1
+P2,boolean,I,3, 7 ,0,1,0,2
+";
+        let (_d, p) = write_tmp(content);
+        let (cfg, recs) = parse_csv(&p).unwrap();
+        assert!(cfg.is_special);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].kks, "PX_P1");
+        assert_eq!(recs[0].type_, "UINT32");
+        assert!(matches!(recs[0].bit_index, BitIndex::Range(ref r) if *r == (0..=15)));
+        assert_eq!(recs[1].kks, "PX_P2");
+        assert_eq!(recs[1].type_, "boolean");
+        assert!(matches!(recs[1].bit_index, BitIndex::Single(7)));
+        assert_eq!(recs[1].byte_order, 2);
+    }
+
+    #[test]
+    fn reject_missing_or_malformed_row8_header() {
+        let missing_row8 = "\
+com,COM3
+baud_rate,9600
+is_special,false
+com_index,1
+device_id,2
+data_len,8
+kks_prefix,PX_
+";
+        let (_d1, p1) = write_tmp(missing_row8);
+        assert!(matches!(
+            parse_csv(&p1).unwrap_err(),
+            CsvParseError::MissingHeader {
+                field: "record_header",
+                row: 8
+            }
+        ));
+
+        let bad_row8 =
+            format!("{missing_row8}NOT_KKS,type_,f_type,byte_index,bit_index,def,max,min,lh\n");
+        let (_d2, p2) = write_tmp(&bad_row8);
+        assert!(matches!(
+            parse_csv(&p2).unwrap_err(),
+            CsvParseError::BadHeaderValue {
+                field: "record_header",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reject_zero_baud_rate_zero_data_len_empty_kks_and_unknown_type() {
+        let zero_baud = VALID_HEADERS.replacen("baud_rate,9600,", "baud_rate,0,", 1);
+        let (_d1, p1) = write_tmp(&zero_baud);
+        assert!(matches!(
+            parse_csv(&p1).unwrap_err(),
+            CsvParseError::BadHeaderValue {
+                field: "baud_rate",
+                ..
+            }
+        ));
+
+        let zero_len = VALID_HEADERS.replacen("data_len,8,", "data_len,0,", 1);
+        let (_d2, p2) = write_tmp(&zero_len);
+        assert!(matches!(
+            parse_csv(&p2).unwrap_err(),
+            CsvParseError::BadHeaderValue {
+                field: "data_len",
+                ..
+            }
+        ));
+
+        let empty_kks = format!("{VALID_HEADERS}   ,uint,I,1,0,0,1,0,1\n");
+        let (_d3, p3) = write_tmp(&empty_kks);
+        assert!(matches!(
+            parse_csv(&p3).unwrap_err(),
+            CsvParseError::InvalidRecord {
+                row: 9,
+                field: "kks",
+                ..
+            }
+        ));
+
+        let bad_type = format!("{VALID_HEADERS}P1,int32_typo,I,1,0,0,1,0,1\n");
+        let (_d4, p4) = write_tmp(&bad_type);
+        assert!(matches!(
+            parse_csv(&p4).unwrap_err(),
+            CsvParseError::InvalidRecord {
+                row: 9,
+                field: "type_",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_all_repo_production_csv_configs_without_error() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("rcd")
+            .join("config");
+        if !dir.is_dir() {
+            return;
+        }
+        let files = crate::file_scanner::read_and_process_files(&dir, r"^rcd.*\.csv$")
+            .expect("扫描 rcd/config");
+        assert!(!files.is_empty(), "期望找到生产 CSV 配置");
+        for path in files {
+            let (cfg, recs) =
+                parse_csv(&path).unwrap_or_else(|e| panic!("生产 CSV {:?} 解析失败: {}", path, e));
+            assert!(!cfg.com.is_empty());
+            assert!(cfg.baud_rate > 0);
+            assert!(cfg.data_len > 0);
+            assert!(!recs.is_empty(), "生产 CSV {:?} 不应为空记录", path);
+        }
     }
 }

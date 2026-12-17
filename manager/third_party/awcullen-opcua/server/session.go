@@ -9,11 +9,14 @@ import (
 	"github.com/awcullen/opcua/ua"
 )
 
+const maxUnactivatedSessionTimeout float64 = 30 * 1000
+
 type publishOp struct {
-	ch        *serverSecureChannel
-	requestId uint32
-	req       *ua.PublishRequest
-	results   []ua.StatusCode
+	ch         *serverSecureChannel
+	requestId  uint32
+	req        *ua.PublishRequest
+	results    []ua.StatusCode
+	receivedAt time.Time
 }
 
 type stateChangeOp struct {
@@ -41,6 +44,9 @@ type Session struct {
 	securityMode                            ua.MessageSecurityMode
 	securityPolicyURI                       string
 	clientCertificate                       ua.ByteString
+	activated                               bool
+	initialSecurityPolicyURI                string
+	initialSecurityMode                     ua.MessageSecurityMode
 	browseCPs                               map[uint32]browseCP
 	lastBrowseCP                            uint32
 	maxBrowseContinuationPoints             int
@@ -127,6 +133,7 @@ func NewSession(server *Server, sessionId ua.NodeID, sessionName string, authent
 		sessionNonce:                 sessionNonce,
 		securityMode:                 ua.MessageSecurityModeNone,
 		securityPolicyURI:            ua.SecurityPolicyURINone,
+		clientCertificate:            clientCertificate,
 		lastAccess:                   time.Now(),
 		publishRequests:              make(chan *publishOp, 64),
 		stateChanges:                 make(chan *stateChangeOp, 64),
@@ -147,19 +154,53 @@ func NewSession(server *Server, sessionId ua.NodeID, sessionName string, authent
 func (s *Session) IsExpired() bool {
 	s.RLock()
 	defer s.RUnlock()
-	return time.Since(s.lastAccess).Milliseconds() > int64(s.timeout)
+	effectiveTimeout := s.timeout
+	if !s.activated && effectiveTimeout > maxUnactivatedSessionTimeout {
+		effectiveTimeout = maxUnactivatedSessionTimeout
+	}
+	return time.Since(s.lastAccess).Milliseconds() > int64(effectiveTimeout)
+}
+
+func (s *Session) Activated() bool {
+	s.RLock()
+	defer s.RUnlock()
+	return s.activated
+}
+
+func (s *Session) SetActivated(value bool) {
+	s.Lock()
+	defer s.Unlock()
+	s.activated = value
+}
+
+func (s *Session) InitialSecurity() (string, ua.MessageSecurityMode) {
+	s.RLock()
+	defer s.RUnlock()
+	return s.initialSecurityPolicyURI, s.initialSecurityMode
+}
+
+func (s *Session) SetInitialSecurity(policyURI string, mode ua.MessageSecurityMode) {
+	s.Lock()
+	defer s.Unlock()
+	s.initialSecurityPolicyURI = policyURI
+	s.initialSecurityMode = mode
+	s.securityPolicyURI = policyURI
+	s.securityMode = mode
 }
 
 func (s *Session) delete() {
 	s.Lock()
 	defer s.Unlock()
 	s.deleted = true
+	s.activated = false
 	//s.sessionId = nil  // need to keep to look up diagnostics node
 	s.authenticationToken = nil
 	s.userIdentity = nil
 	s.channelId = 0
 	s.securityMode = ua.MessageSecurityModeNone
 	s.securityPolicyURI = ua.SecurityPolicyURINone
+	s.initialSecurityMode = ua.MessageSecurityModeNone
+	s.initialSecurityPolicyURI = ""
 	s.sessionNonce = ua.ByteString("")
 	s.clientCertificate = ua.ByteString("")
 	// publishRequests is immutable for the lifetime of the Session. Closing it
@@ -210,6 +251,10 @@ func (s *Session) UserIdentity() any {
 func (s *Session) SetUserIdentity(value any) {
 	s.Lock()
 	defer s.Unlock()
+	s.setUserIdentityLocked(value)
+}
+
+func (s *Session) setUserIdentityLocked(value any) {
 	s.userIdentity = value
 	// update diagnostics
 	switch ui := s.userIdentity.(type) {
@@ -227,6 +272,49 @@ func (s *Session) SetUserIdentity(value any) {
 		s.authenticationMechanism = "Anonymous"
 	}
 	s.clientUserIdHistory = append(s.clientUserIdHistory, s.clientUserIdOfSession)
+}
+
+// activate atomically commits session activation state under s.Lock().
+// If the session was already deleted/evicted, it returns ok=false without
+// mutating state so zombie activations and inverted lifecycle events cannot occur.
+func (s *Session) activate(
+	userIdentity any,
+	sessionNonce ua.ByteString,
+	channelID uint32,
+	remoteAddress string,
+	securityMode ua.MessageSecurityMode,
+	securityPolicyURI string,
+	localeIDs []string,
+) (oldChannelID uint32, snap SessionSnapshot, ok bool) {
+	s.Lock()
+	defer s.Unlock()
+	if s.deleted {
+		return 0, SessionSnapshot{}, false
+	}
+	oldChannelID = s.channelId
+	s.setUserIdentityLocked(userIdentity)
+	s.sessionNonce = sessionNonce
+	s.channelId = channelID
+	s.remoteAddress = remoteAddress
+	s.securityMode = securityMode
+	s.securityPolicyURI = securityPolicyURI
+	s.localeIds = append([]string(nil), localeIDs...)
+	s.activated = true
+	s.lastAccess = time.Now()
+	snap = SessionSnapshot{
+		SessionID:            s.sessionId,
+		SessionName:          s.sessionName,
+		ClientApplicationURI: s.clientDescription.ApplicationURI,
+		EndpointURL:          s.endpointURL,
+		RemoteAddress:        s.remoteAddress,
+		SecureChannelID:      s.channelId,
+		SecurityMode:         s.securityMode,
+		SecurityPolicyURI:    s.securityPolicyURI,
+		CreatedAt:            s.timeCreated,
+		LastAccess:           s.lastAccess,
+		Timeout:              s.timeout,
+	}
+	return oldChannelID, snap, true
 }
 
 func (s *Session) SessionNonce() ua.ByteString {
@@ -341,6 +429,30 @@ func (s *Session) SetSecureChannelId(value uint32) {
 	s.channelId = value
 }
 
+// detachChannel atomically clears s.channelId when the session is live and
+// currently bound to channelID, returning the post-detach snapshot.
+func (s *Session) detachChannel(channelID uint32) (SessionSnapshot, bool) {
+	s.Lock()
+	defer s.Unlock()
+	if s.deleted || s.channelId != channelID {
+		return SessionSnapshot{}, false
+	}
+	s.channelId = 0
+	return SessionSnapshot{
+		SessionID:            s.sessionId,
+		SessionName:          s.sessionName,
+		ClientApplicationURI: s.clientDescription.ApplicationURI,
+		EndpointURL:          s.endpointURL,
+		RemoteAddress:        s.remoteAddress,
+		SecureChannelID:      s.channelId,
+		SecurityMode:         s.securityMode,
+		SecurityPolicyURI:    s.securityPolicyURI,
+		CreatedAt:            s.timeCreated,
+		LastAccess:           s.lastAccess,
+		Timeout:              s.timeout,
+	}, true
+}
+
 func (s *Session) SetRemoteAddress(value string) {
 	s.Lock()
 	defer s.Unlock()
@@ -386,7 +498,13 @@ func (s *Session) addPublishRequest(ch *serverSecureChannel, requestid uint32, r
 			return ua.BadSessionClosed
 		}
 		select {
-		case s.publishRequests <- &publishOp{ch, requestid, req, results}:
+		case s.publishRequests <- &publishOp{
+			ch:         ch,
+			requestId:  requestid,
+			req:        req,
+			results:    results,
+			receivedAt: time.Now(),
+		}:
 			s.Unlock()
 			return nil
 		default:
@@ -430,20 +548,24 @@ func (s *Session) removePublishRequest() (*serverSecureChannel, uint32, *ua.Publ
 			req := op.req
 			rid := op.requestId
 			results := op.results
-			// check if expired
-			if time.Now().After(req.RequestHeader.Timestamp.Add(time.Duration(req.RequestHeader.TimeoutHint) * time.Millisecond)) {
-				err := ch.Write(
-					&ua.ServiceFault{
-						ResponseHeader: ua.ResponseHeader{
-							Timestamp:     time.Now(),
-							RequestHandle: req.RequestHandle,
-							ServiceResult: ua.BadTimeout,
+			// Check expiration using server-side receivedAt (not untrusted client Timestamp).
+			// Per OPC UA Part 4, TimeoutHint == 0 indicates no timeout hint.
+			if req != nil && req.RequestHeader.TimeoutHint > 0 && !op.receivedAt.IsZero() &&
+				time.Since(op.receivedAt) > time.Duration(req.RequestHeader.TimeoutHint)*time.Millisecond {
+				if ch != nil {
+					err := ch.Write(
+						&ua.ServiceFault{
+							ResponseHeader: ua.ResponseHeader{
+								Timestamp:     time.Now(),
+								RequestHandle: req.RequestHandle,
+								ServiceResult: ua.BadTimeout,
+							},
 						},
-					},
-					rid,
-				)
-				if err != nil {
-					return nil, 0, nil, nil, false, err
+						rid,
+					)
+					if err != nil {
+						return nil, 0, nil, nil, false, err
+					}
 				}
 				continue
 			}
@@ -472,7 +594,7 @@ func (s *Session) addBrowseContinuationPoint(data []ua.ReferenceDescription, max
 }
 
 func (s *Session) removeBrowseContinuationPoint(cp []byte) ([]ua.ReferenceDescription, int, bool) {
-	if cp == nil {
+	if len(cp) != 4 {
 		return nil, 0, false
 	}
 	s.Lock()

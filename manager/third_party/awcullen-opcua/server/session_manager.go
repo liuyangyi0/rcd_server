@@ -10,6 +10,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const unactivatedEvictGrace = 5 * time.Second
+
 // SessionManager manages the sessions for a server.
 type SessionManager struct {
 	sync.RWMutex
@@ -49,13 +51,43 @@ func (m *SessionManager) Get(authenticationToken ua.NodeID) (*Session, bool) {
 
 // Add a session to the server.
 func (m *SessionManager) Add(s *Session) error {
+	var evicted *Session
+	var evictedSnapshot SessionSnapshot
 	m.Lock()
 	if m.maxSessionCount > 0 && len(m.sessionsByToken) >= m.maxSessionCount {
-		m.Unlock()
-		return ua.BadTooManySessions
+		var oldestKey ua.NodeID
+		var oldestTime time.Time
+		now := time.Now()
+		for k, existing := range m.sessionsByToken {
+			if existing.Activated() {
+				continue
+			}
+			existing.RLock()
+			created := existing.timeCreated
+			existing.RUnlock()
+			if !existing.IsExpired() && now.Sub(created) < unactivatedEvictGrace {
+				continue
+			}
+			if evicted == nil || created.Before(oldestTime) {
+				evicted = existing
+				oldestKey = k
+				oldestTime = created
+			}
+		}
+		if evicted == nil {
+			m.Unlock()
+			return ua.BadTooManySessions
+		}
+		evictedSnapshot = snapshotSession(evicted)
+		delete(m.sessionsByToken, oldestKey)
+		if m.server != nil && m.server.serverDiagnostics {
+			m.removeDiagnosticsNode(evicted)
+		}
+		evicted.delete()
 	}
-	m.sessionsByToken[s.authenticationToken] = s
-	if m.server.serverDiagnostics {
+	m.sessionsByToken[s.AuthenticationToken()] = s
+	createdSnapshot := snapshotSession(s)
+	if m.server != nil && m.server.serverDiagnostics {
 		m.addDiagnosticsNode(s)
 		m.server.Lock()
 		atomic.AddUint32(&m.server.serverDiagnosticsSummary.CumulatedSessionCount, 1)
@@ -63,9 +95,18 @@ func (m *SessionManager) Add(s *Session) error {
 		m.server.Unlock()
 	}
 	m.Unlock()
+	if evicted != nil {
+		m.deleteSessionSubscriptions(evicted)
+		m.server.emitSessionEvent(SessionEvent{
+			Kind:       SessionClosed,
+			Reason:     SessionCloseReasonTimeout,
+			Session:    evictedSnapshot,
+			OccurredAt: time.Now(),
+		})
+	}
 	m.server.emitSessionEvent(SessionEvent{
 		Kind:       SessionCreated,
-		Session:    snapshotSession(s),
+		Session:    createdSnapshot,
 		OccurredAt: time.Now(),
 	})
 	return nil
@@ -79,12 +120,17 @@ func (m *SessionManager) Delete(s *Session) {
 // DeleteWithReason removes a session and emits one terminal lifecycle event.
 func (m *SessionManager) DeleteWithReason(s *Session, reason SessionCloseReason) {
 	m.Lock()
-	if _, exists := m.sessionsByToken[s.authenticationToken]; !exists {
+	token := s.AuthenticationToken()
+	if token == nil {
+		m.Unlock()
+		return
+	}
+	if _, exists := m.sessionsByToken[token]; !exists {
 		m.Unlock()
 		return
 	}
 	snapshot := snapshotSession(s)
-	delete(m.sessionsByToken, s.authenticationToken)
+	delete(m.sessionsByToken, token)
 	if m.server.serverDiagnostics {
 		m.removeDiagnosticsNode(s)
 		m.server.Lock()
@@ -93,12 +139,27 @@ func (m *SessionManager) DeleteWithReason(s *Session, reason SessionCloseReason)
 	}
 	s.delete()
 	m.Unlock()
+	m.deleteSessionSubscriptions(s)
 	m.server.emitSessionEvent(SessionEvent{
 		Kind:       SessionClosed,
 		Reason:     reason,
 		Session:    snapshot,
 		OccurredAt: time.Now(),
 	})
+}
+
+func (m *SessionManager) deleteSessionSubscriptions(s *Session) {
+	if m.server == nil {
+		return
+	}
+	sm := m.server.SubscriptionManager()
+	if sm == nil {
+		return
+	}
+	for _, sub := range sm.GetBySession(s) {
+		sm.Delete(sub)
+		sub.Delete()
+	}
 }
 
 // Len returns the number of sessions.
@@ -109,11 +170,15 @@ func (m *SessionManager) Len() int {
 }
 
 func (m *SessionManager) checkForExpiredSessions() {
+	type expiredSession struct {
+		session  *Session
+		snapshot SessionSnapshot
+	}
 	m.Lock()
-	closed := make([]SessionSnapshot, 0)
+	expired := make([]expiredSession, 0)
 	for k, s := range m.sessionsByToken {
 		if s.IsExpired() {
-			closed = append(closed, snapshotSession(s))
+			expired = append(expired, expiredSession{session: s, snapshot: snapshotSession(s)})
 			delete(m.sessionsByToken, k)
 			if m.server.serverDiagnostics {
 				m.removeDiagnosticsNode(s)
@@ -126,11 +191,12 @@ func (m *SessionManager) checkForExpiredSessions() {
 		}
 	}
 	m.Unlock()
-	for _, snapshot := range closed {
+	for _, item := range expired {
+		m.deleteSessionSubscriptions(item.session)
 		m.server.emitSessionEvent(SessionEvent{
 			Kind:       SessionClosed,
 			Reason:     SessionCloseReasonTimeout,
-			Session:    snapshot,
+			Session:    item.snapshot,
 			OccurredAt: time.Now(),
 		})
 	}
@@ -165,16 +231,15 @@ func (m *SessionManager) DetachChannel(channelID uint32) {
 	if channelID == 0 {
 		return
 	}
-	m.RLock()
-	sessions := make([]*Session, 0)
+	m.Lock()
+	snapshots := make([]SessionSnapshot, 0)
 	for _, s := range m.sessionsByToken {
-		if s.SecureChannelId() == channelID {
-			sessions = append(sessions, s)
+		if snapshot, detached := s.detachChannel(channelID); detached {
+			snapshots = append(snapshots, snapshot)
 		}
 	}
-	m.RUnlock()
-	for _, s := range sessions {
-		snapshot := snapshotSession(s)
+	m.Unlock()
+	for _, snapshot := range snapshots {
 		m.server.emitSessionEvent(SessionEvent{
 			Kind:         SessionDetached,
 			Session:      snapshot,

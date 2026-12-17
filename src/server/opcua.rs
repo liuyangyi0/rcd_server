@@ -16,14 +16,27 @@ pub const OPCUA_MIN_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 pub const OPCUA_MIN_MAX_CHUNK_COUNT: usize = 256;
 /// 串口事件已经完成采样，允许客户端请求零采样间隔。
 const OPCUA_MIN_SAMPLING_INTERVAL_MS: f64 = 0.0;
+/// 订阅最大存活周期计数（250 ms 发布周期下约 5 分钟），防止异常断连客户端的订阅长期滞留。
+const OPCUA_MAX_LIFETIME_COUNT: u32 = 1_200;
+/// 订阅最大 KeepAlive 计数（满足 OPC UA `lifetime >= 3 * keep_alive` 约束）。
+const OPCUA_MAX_KEEP_ALIVE_COUNT: u32 = OPCUA_MAX_LIFETIME_COUNT / 3;
 /// OPC 写命令日志最多展示的字符数，避免异常大输入阻塞控制台和日志文件。
 const OPC_WRITE_LOG_PREVIEW_CHARS: usize = 256;
 /// `_Send` 节点启动时的非空字符串值，兼容按当前值推断点类型的 OPC 客户端。
 const SEND_NODE_IDLE_VALUE: &str = "IDLE";
+/// 每个串口命令通道的最大排队深度，防止高频 `_SendCommand` 无界堆积。
+pub const MAX_COMMAND_QUEUE_DEPTH: usize = 64;
+/// 串口轮询在最坏情况下正在进行的单设备请求+一次补发尝试次数。
+const IN_FLIGHT_POLL_ATTEMPTS: u64 = 2;
+/// OPC UA 服务器优雅关闭等待上限（略大于 async-opcua-server 5 秒连接收尾宽限期）。
+const OPCUA_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+/// 十六进制命令原始字符串字符数硬上限（在分配前快速拒绝超大输入）。
+const MAX_HEX_INPUT_CHARS: usize = MAX_CUSTOM_COMMAND_LEN * 4;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,8 +55,9 @@ use crate::model::{
     SystemState, Value,
 };
 use crate::protocol::hex_str_to_bytes;
-use crate::runtime_cache::LatestStatusCache;
-use crate::serial::port_config::SerialPortConfig;
+use crate::runtime_cache::{LatestStatusCache, SequencedStatus};
+use crate::serial::manager::MAX_CUSTOM_COMMAND_LEN;
+use crate::serial::port_config::{zero_values_for_records, SerialPortConfig};
 
 // OPC UA 相关导入
 use opcua::nodes::AccessLevel;
@@ -85,14 +99,38 @@ fn expected_type_from_str(s: &str) -> ExpectedType {
     }
 }
 
-/// 根据期望类型返回 OPC UA 数据类型 NodeId 与初始值。
-fn datatype_and_initial(expected: ExpectedType) -> (NodeId, Variant) {
+/// 根据期望类型返回 OPC UA 数据类型 NodeId。
+fn datatype_node_id(expected: ExpectedType) -> NodeId {
     match expected {
-        ExpectedType::UInt32 => (NodeId::from(DataTypeId::UInt32), Variant::UInt32(0)),
-        ExpectedType::Bool => (NodeId::from(DataTypeId::Boolean), Variant::Boolean(false)),
-        ExpectedType::Float32 => (NodeId::from(DataTypeId::Float), Variant::Float(0.0)),
-        ExpectedType::Float64 => (NodeId::from(DataTypeId::Double), Variant::Double(0.0)),
+        ExpectedType::UInt32 => NodeId::from(DataTypeId::UInt32),
+        ExpectedType::Bool => NodeId::from(DataTypeId::Boolean),
+        ExpectedType::Float32 => NodeId::from(DataTypeId::Float),
+        ExpectedType::Float64 => NodeId::from(DataTypeId::Double),
     }
+}
+
+/// 创建初始状态直接为 `BadWaitingForInitialData` 的设备/计算变量节点，
+/// 避免客户端在启动预热完成前读到伪造的 `0 + Good`。
+fn new_waiting_variable(
+    node_id: &NodeId,
+    ns: u16,
+    browse_name: &str,
+    expected: ExpectedType,
+) -> Variable {
+    let mut variable = Variable::new_data_value(
+        node_id,
+        QualifiedName::new(ns, browse_name),
+        browse_name,
+        datatype_node_id(expected),
+        Some(-1),
+        None,
+        Variant::Empty,
+    );
+    variable.set_data_value(pushed_data_value(
+        Variant::Empty,
+        StatusCode::BadWaitingForInitialData,
+    ));
+    variable
 }
 
 /// 将 `model::Value` 映射为 OPC UA `Variant`。
@@ -137,7 +175,8 @@ fn pushed_data_value(value: Variant, status: StatusCode) -> DataValue {
 }
 
 pub fn command_pending_timeout(timeout_ms: u64, command_retry_count: u32) -> Duration {
-    let attempts = u64::from(command_retry_count.max(1));
+    // 除命令自身重试窗口外，额外计入串口线程正在执行的单设备轮询及其一次补发开销（2 * timeout_ms）。
+    let attempts = u64::from(command_retry_count.max(1)).saturating_add(IN_FLIGHT_POLL_ATTEMPTS);
     let timeout = timeout_ms.saturating_mul(attempts).saturating_add(2_000);
     Duration::from_millis(timeout.max(5_000))
 }
@@ -204,6 +243,8 @@ fn configure_opcua_limits(builder: &mut ServerBuilder, total_variables: usize) -
     // 串口采集已经决定了数据产生频率；不再由 OPC UA 层追加默认 100 ms
     // 的二次采样延迟。Publishing Interval 保持库原有约束。
     limits.subscriptions.min_sampling_interval_ms = OPCUA_MIN_SAMPLING_INTERVAL_MS;
+    limits.subscriptions.max_keep_alive_count = OPCUA_MAX_KEEP_ALIVE_COUNT;
+    limits.subscriptions.max_lifetime_count = OPCUA_MAX_LIFETIME_COUNT;
     limits.max_message_size = message_size;
     limits.max_chunk_count = OPCUA_MIN_MAX_CHUNK_COUNT;
 
@@ -276,31 +317,21 @@ fn build_incremental_updates<'a>(
     updates
 }
 
-fn build_full_sync_updates<'a>(
-    statuses: &[DeviceStatus],
-    kks_node_map: &'a HashMap<String, NodeId>,
-    calc_runner: &mut CalcRunner,
-    unavailable_status: StatusCode,
-) -> Vec<OpcuaValueUpdate<'a>> {
-    if statuses.is_empty() {
-        return Vec::new();
-    }
+type DeviceStatusKey = (String, u8);
 
-    let value_count = statuses.iter().map(|s| s.value.len()).sum();
-    let mut updates = Vec::with_capacity(value_count);
-    for status in statuses {
-        collect_device_updates(status, kks_node_map, &mut updates, unavailable_status);
-    }
-    collect_calc_updates(
-        calc_runner.rebuild_from_statuses_with_quality(statuses),
-        kks_node_map,
-        &mut updates,
-        unavailable_status,
-    );
-    updates
+/// 解析 PKI 目录路径：默认位于可执行文件同级的 `pki` 目录。
+#[cfg(test)]
+fn pki_dir_for_exe(exe: &std::path::Path) -> PathBuf {
+    exe.parent()
+        .map(|p| p.join("pki"))
+        .unwrap_or_else(|| PathBuf::from("./pki"))
 }
 
-type DeviceStatusKey = (String, u8);
+fn resolve_pki_dir() -> PathBuf {
+    crate::config::runtime_base_dir()
+        .map(|base| base.join("pki"))
+        .unwrap_or_else(|_| PathBuf::from("./pki"))
+}
 
 /// 以配置中的全部设备为基线，再覆盖已有缓存，保证部分缓存不会让其余节点继续
 /// 保持构造时的 `0 + Good`。
@@ -333,6 +364,10 @@ fn build_initial_sync_updates<'a>(
     kks_node_map: &'a HashMap<String, NodeId>,
     calc_runner: &mut CalcRunner,
 ) -> Vec<OpcuaValueUpdate<'a>> {
+    if statuses.is_empty() {
+        return Vec::new();
+    }
+
     let value_count = statuses.iter().map(|status| status.value.len()).sum();
     let mut updates = Vec::with_capacity(value_count);
     for status in statuses {
@@ -367,6 +402,41 @@ fn discard_pending_broadcasts<T: Clone>(receiver: &mut tokio::sync::broadcast::R
     *receiver = receiver.resubscribe();
 }
 
+/// 记录快照中每台设备已应用的最新序号，用于过滤快照之后才从广播通道到达的更旧状态。
+fn record_snapshot_seqs(
+    last_applied_seq: &mut HashMap<DeviceStatusKey, u64>,
+    entries: &[SequencedStatus],
+) {
+    for entry in entries {
+        if entry.seq == 0 {
+            continue;
+        }
+        let key = (entry.status.com.clone(), entry.status.device_id);
+        last_applied_seq
+            .entry(key)
+            .and_modify(|prev| *prev = (*prev).max(entry.seq))
+            .or_insert(entry.seq);
+    }
+}
+
+/// 判断一条广播状态是否比已应用状态更新；若序号不大于已应用序号则忽略，避免 `V2 -> V1 -> V2` 抖动。
+fn accept_broadcast_status(
+    last_applied_seq: &mut HashMap<DeviceStatusKey, u64>,
+    entry: &SequencedStatus,
+) -> bool {
+    if entry.seq == 0 {
+        return true;
+    }
+    let key = (entry.status.com.clone(), entry.status.device_id);
+    if let Some(&last_seq) = last_applied_seq.get(&key) {
+        if entry.seq <= last_seq {
+            return false;
+        }
+    }
+    last_applied_seq.insert(key, entry.seq);
+    true
+}
+
 fn build_config_zero_statuses(serial_ports: &[SerialPortConfig]) -> Vec<DeviceStatus> {
     let mut statuses = Vec::new();
     for port in serial_ports {
@@ -378,7 +448,7 @@ fn build_config_zero_statuses(serial_ports: &[SerialPortConfig]) -> Vec<DeviceSt
                 com: port.port_number.clone(),
                 com_status: false,
                 device_status: false,
-                value: crate::protocol::parse_status(&zero_data, &device.records),
+                value: zero_values_for_records(&device.records),
                 raw_data: zero_data,
             });
         }
@@ -402,9 +472,9 @@ fn build_config_zero_statuses(serial_ports: &[SerialPortConfig]) -> Vec<DeviceSt
 pub async fn run_opcua_server(
     serial_ports: Vec<SerialPortConfig>,
     broadcaster: Broadcaster,
-    _system_state: SystemState,
-    _system_record: Arc<Mutex<BoundedVecDeque<String>>>,
-    txs: Vec<mpsc::Sender<Command>>,
+    system_state: SystemState,
+    system_record: Arc<Mutex<BoundedVecDeque<String>>>,
+    txs: Vec<mpsc::SyncSender<Command>>,
     ack_status_rx: mpsc::Receiver<CommandAckUpdate>,
     command_pending_timeout: Duration,
     advertised_host: String,
@@ -426,7 +496,7 @@ pub async fn run_opcua_server(
         .application_name("Serial OPC UA Server")
         .application_uri("urn:SerialServer:rcd_server")
         .product_uri("urn:SerialServer")
-        .pki_dir("./pki")
+        .pki_dir(resolve_pki_dir())
         .create_sample_keypair(true)
         .add_user_token("user1", ServerUserToken::user_pass("user1", "pwd"))
         .add_endpoint(
@@ -516,19 +586,27 @@ pub async fn run_opcua_server(
     let next_ack_id = Arc::new(AtomicU64::new(1));
     let (local_ack_status_tx, local_ack_status_rx) = mpsc::channel::<CommandAckUpdate>();
     let send_write_context = SendNodeWriteContext {
-        system_record: _system_record.clone(),
+        system_record: system_record.clone(),
         pending_commands: pending_commands.clone(),
         local_ack_status_tx,
         command_pending_timeout,
     };
-    let tx_by_com: HashMap<String, mpsc::Sender<Command>> = serial_ports
+    let tx_by_com: HashMap<String, mpsc::SyncSender<Command>> = serial_ports
         .iter()
         .zip(txs.iter())
         .map(|(port, tx)| (port.port_number.clone(), tx.clone()))
         .collect();
 
     // ---- 注册 Method 回调 ----
-    register_send_methods(&node_manager, ns, &serial_ports, &txs)?;
+    register_send_methods(
+        &node_manager,
+        ns,
+        &serial_ports,
+        &txs,
+        &system_state,
+        &system_record,
+        &pending_commands,
+    )?;
     register_send_node_write_callbacks(
         &node_manager,
         &send_node_ids,
@@ -538,10 +616,13 @@ pub async fn run_opcua_server(
     );
 
     let mut calc_runner = CalcRunner::new(calc_engine.clone());
+    let mut last_applied_seq = HashMap::<DeviceStatusKey, u64>::new();
     // 节点创建期间的状态已经进入最新值缓存。先丢弃这段时间排队的广播，再读取快照，
-    // 避免快照应用后继续消费更旧的状态而造成数值回滚。
+    // 并记录每台设备已应用的最大序号，避免快照之后再消费更旧的并发广播造成状态回滚。
     discard_pending_broadcasts(&mut rx_opcua);
-    let cached_statuses = latest_status_cache.snapshot_statuses();
+    let cached_entries = latest_status_cache.snapshot_sequenced_statuses();
+    record_snapshot_seqs(&mut last_applied_seq, &cached_entries);
+    let cached_statuses: Vec<DeviceStatus> = cached_entries.into_iter().map(|e| e.status).collect();
     let cached_status_count = cached_statuses.len();
     let (initial_statuses, cached_initial_keys) =
         merge_initial_statuses(&serial_ports, cached_statuses);
@@ -574,9 +655,9 @@ pub async fn run_opcua_server(
     let kks_map = kks_node_map.clone();
     let latest_cache_update = latest_status_cache.clone();
     let cancel_update = cancel.clone();
-    let mut task_update = tokio::spawn(async move {
+    let task_update = tokio::spawn(async move {
         loop {
-            let status = tokio::select! {
+            let entry = tokio::select! {
                 biased;
                 _ = cancel_update.cancelled() => return Ok::<(), String>(()),
                 res = rx_opcua.recv() => match res {
@@ -584,20 +665,31 @@ pub async fn run_opcua_server(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         warn!("[OPC UA] 广播订阅落后 {} 条，已丢帧", n);
                         // Lagged 会把游标留在通道中仍保留的最旧消息处。先切到尾部，
-                        // 再以缓存快照恢复，防止下一轮重新播放快照之前的旧状态。
+                        // 再以配置基线 + 缓存快照恢复，并刷新已应用序号防止并发旧帧回滚。
                         discard_pending_broadcasts(&mut rx_opcua);
-                        let statuses = latest_cache_update.snapshot_statuses();
-                        let updates = build_full_sync_updates(
-                            &statuses,
+                        let cached_entries = latest_cache_update.snapshot_sequenced_statuses();
+                        record_snapshot_seqs(&mut last_applied_seq, &cached_entries);
+                        let cached_statuses: Vec<DeviceStatus> =
+                            cached_entries.into_iter().map(|e| e.status).collect();
+                        let cached_status_count = cached_statuses.len();
+                        let (merged_statuses, cached_keys) =
+                            merge_initial_statuses(&serial_ports, cached_statuses);
+                        let updates = build_initial_sync_updates(
+                            &merged_statuses,
+                            &cached_keys,
                             &kks_map,
                             &mut calc_runner,
-                            StatusCode::BadNoCommunication,
                         );
                         if !updates.is_empty() {
                             if let Err(e) = nm_update.set_values(&subs_update, updates.into_iter()) {
                                 return Err(format!("OPC UA 全量重同步失败: {e:?}"));
                             } else {
-                                info!("[OPC UA] 已从最新值缓存完成全量重同步: {} 条设备状态", statuses.len());
+                                info!(
+                                    "[OPC UA] 已从最新值缓存完成全量重同步: configured_devices={} cached_devices={} waiting_devices={}",
+                                    merged_statuses.len(),
+                                    cached_status_count,
+                                    merged_statuses.len().saturating_sub(cached_keys.len()),
+                                );
                             }
                         }
                         continue;
@@ -608,7 +700,11 @@ pub async fn run_opcua_server(
                 }
             };
 
-            let updates = build_incremental_updates(&status, &kks_map, &mut calc_runner);
+            if !accept_broadcast_status(&mut last_applied_seq, &entry) {
+                continue;
+            }
+
+            let updates = build_incremental_updates(&entry.status, &kks_map, &mut calc_runner);
 
             // 批量写入所有变量（设备 + 计算），只获取一次写锁。
             if !updates.is_empty() {
@@ -625,7 +721,7 @@ pub async fn run_opcua_server(
     let pending_ack = pending_commands.clone();
     let cancel_ack = cancel.clone();
 
-    let mut task_ack = tokio::spawn(async move {
+    let task_ack = tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
@@ -647,43 +743,107 @@ pub async fn run_opcua_server(
         }
     });
 
-    // 外部取消信号 → OPC UA 服务器自身取消（Ctrl+C 已在 main 注册）
-    {
-        let handle_c = handle.clone();
-        let cancel_bridge = cancel.clone();
-        tokio::spawn(async move {
-            cancel_bridge.cancelled().await;
-            handle_c.cancel();
-        });
-    }
+    drive_opcua_tasks(
+        server.run_with(listener),
+        task_update,
+        task_ack,
+        &cancel,
+        || handle.cancel(),
+        OPCUA_SERVER_SHUTDOWN_TIMEOUT,
+    )
+    .await
+}
 
+/// 协调 OPC UA 主服务器 future 与后台任务的运行及优雅关闭。
+///
+/// 当收到外部 `cancel` 信号时，即使 `task_update` / `task_ack` 立即返回 `Ok(())`，
+/// 也不会提前 drop `server_fut`，而是触发 `on_cancel_server()` 并等待服务器在有限宽限期内
+/// 完成客户端连接收尾，避免粗暴断开已连接客户端。
+async fn drive_opcua_tasks<F>(
+    server_fut: F,
+    mut task_update: tokio::task::JoinHandle<Result<(), String>>,
+    mut task_ack: tokio::task::JoinHandle<Result<(), String>>,
+    cancel: &CancellationToken,
+    on_cancel_server: impl Fn(),
+    shutdown_timeout: Duration,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    tokio::pin!(server_fut);
+    let shutdown_sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(shutdown_sleep);
+
+    let mut shutting_down = false;
+    let mut server_result: Option<io::Result<()>> = None;
+    let mut task_error: Option<io::Error> = None;
     let mut update_task_completed = false;
     let mut ack_task_completed = false;
-    let result = tokio::select! {
-        server_result = server.run_with(listener) => {
-            server_result.map_err(|e| io::Error::other(format!("OPC UA 服务器错误: {e}")))
-        }
-        update_result = &mut task_update => {
-            update_task_completed = true;
-            if cancel.is_cancelled() && matches!(&update_result, Ok(Ok(()))) {
-                Ok(())
-            } else {
-                Err(background_task_error("value_update", update_result))
-            }
-        }
-        ack_result = &mut task_ack => {
-            ack_task_completed = true;
-            if cancel.is_cancelled() && matches!(&ack_result, Ok(Ok(()))) {
-                Ok(())
-            } else {
-                Err(background_task_error("command_ack", ack_result))
-            }
-        }
-    };
 
-    // 服务器退出后，确保取消信号触发 + 等待子任务收尾
+    if cancel.is_cancelled() {
+        shutting_down = true;
+        on_cancel_server();
+        shutdown_sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + shutdown_timeout);
+    }
+
+    loop {
+        tokio::select! {
+            res = &mut server_fut => {
+                server_result = Some(res.map_err(|e| io::Error::other(format!("OPC UA 服务器错误: {e}"))));
+                break;
+            }
+            _ = cancel.cancelled(), if !shutting_down => {
+                shutting_down = true;
+                on_cancel_server();
+                shutdown_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + shutdown_timeout);
+            }
+            _ = &mut shutdown_sleep, if shutting_down => {
+                warn!(
+                    "[OPC UA] 服务器优雅关闭超过 {:?}，结束等待",
+                    shutdown_timeout
+                );
+                break;
+            }
+            update_result = &mut task_update, if !update_task_completed => {
+                update_task_completed = true;
+                if !(cancel.is_cancelled() && matches!(&update_result, Ok(Ok(())))) {
+                    task_error
+                        .get_or_insert_with(|| background_task_error("value_update", update_result));
+                    cancel.cancel();
+                }
+                if cancel.is_cancelled() && !shutting_down {
+                    shutting_down = true;
+                    on_cancel_server();
+                    shutdown_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + shutdown_timeout);
+                }
+            }
+            ack_result = &mut task_ack, if !ack_task_completed => {
+                ack_task_completed = true;
+                if !(cancel.is_cancelled() && matches!(&ack_result, Ok(Ok(())))) {
+                    task_error
+                        .get_or_insert_with(|| background_task_error("command_ack", ack_result));
+                    cancel.cancel();
+                }
+                if cancel.is_cancelled() && !shutting_down {
+                    shutting_down = true;
+                    on_cancel_server();
+                    shutdown_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + shutdown_timeout);
+                }
+            }
+        }
+    }
+
+    // 服务器退出后，确保取消信号触发 + 等待尚未结束的后台子任务收尾
     cancel.cancel();
-    handle.cancel();
+    on_cancel_server();
     if !update_task_completed {
         log_background_task_shutdown("value_update", task_update.await);
     }
@@ -691,7 +851,11 @@ pub async fn run_opcua_server(
         log_background_task_shutdown("command_ack", task_ack.await);
     }
 
-    result
+    if let Some(err) = task_error {
+        Err(err)
+    } else {
+        server_result.unwrap_or(Ok(()))
+    }
 }
 
 fn log_background_task_shutdown(
@@ -1088,16 +1252,7 @@ fn create_opcua_nodes(
                 let browse_name = record.kks.clone();
                 let node_id = NodeId::new(ns, browse_name.clone());
                 let expected = expected_type_from_str(&record.type_);
-                let (dt, init) = datatype_and_initial(expected);
-                variables.push(Variable::new_data_value(
-                    &node_id,
-                    QualifiedName::new(ns, browse_name.clone()),
-                    &browse_name,
-                    dt,
-                    Some(-1),
-                    None,
-                    init,
-                ));
+                variables.push(new_waiting_variable(&node_id, ns, &browse_name, expected));
                 variable_names.push(browse_name.clone());
                 variable_node_ids.push(node_id.clone());
                 kks_node_map.insert(browse_name, node_id);
@@ -1125,16 +1280,7 @@ fn create_opcua_nodes(
     for (kks_calc, data_type) in calc_engine.output_definitions() {
         let node_id = NodeId::new(ns, kks_calc.to_string());
         let expected = expected_type_from_str(data_type);
-        let (dt, init) = datatype_and_initial(expected);
-        variables.push(Variable::new_data_value(
-            &node_id,
-            QualifiedName::new(ns, kks_calc),
-            kks_calc,
-            dt,
-            Some(-1),
-            None,
-            init,
-        ));
+        variables.push(new_waiting_variable(&node_id, ns, kks_calc, expected));
         variable_names.push(kks_calc.to_string());
         variable_node_ids.push(node_id.clone());
         kks_node_map.insert(kks_calc.to_string(), node_id);
@@ -1197,7 +1343,10 @@ fn register_send_methods(
     node_manager: &Arc<SimpleNodeManager>,
     ns: u16,
     serial_ports: &[SerialPortConfig],
-    txs: &[mpsc::Sender<Command>],
+    txs: &[mpsc::SyncSender<Command>],
+    system_state: &SystemState,
+    system_record: &Arc<Mutex<BoundedVecDeque<String>>>,
+    pending_commands: &Arc<Mutex<HashMap<String, PendingCommand>>>,
 ) -> io::Result<()> {
     if serial_ports.len() != txs.len() {
         return Err(io::Error::new(
@@ -1282,35 +1431,100 @@ fn register_send_methods(
 
         let com = port.port_number.clone();
         let tx = txs[idx].clone();
+        let system_state = system_state.clone();
+        let system_record = system_record.clone();
+        let pending_commands = pending_commands.clone();
 
         node_manager
             .inner()
             .add_method_callback(fn_node_id, move |args| {
-                let Some(Variant::String(ref hex_ua)) = args.first() else {
-                    return Err(StatusCode::BadTypeMismatch);
-                };
-                let hex_str = hex_ua.as_ref().trim();
-                if hex_str.is_empty() {
-                    return Err(StatusCode::BadInvalidArgument);
-                }
-
-                match forward_hex_command(hex_str, &com, &tx, false) {
-                    Ok(msg) => Ok(vec![Variant::String(UAString::from(msg))]),
-                    Err(msg) => {
-                        warn!("Method 调用失败: {}", msg);
-                        Ok(vec![Variant::String(UAString::from(msg))])
-                    }
-                }
+                handle_send_command_method(
+                    args,
+                    &com,
+                    &tx,
+                    &system_state,
+                    &system_record,
+                    &pending_commands,
+                )
             });
     }
 
     Ok(())
 }
 
+fn handle_send_command_method(
+    args: &[Variant],
+    com: &str,
+    tx: &mpsc::SyncSender<Command>,
+    system_state: &SystemState,
+    system_record: &Arc<Mutex<BoundedVecDeque<String>>>,
+    pending_commands: &Arc<Mutex<HashMap<String, PendingCommand>>>,
+) -> Result<Vec<Variant>, StatusCode> {
+    let Some(Variant::String(ref hex_ua)) = args.first() else {
+        return Err(StatusCode::BadTypeMismatch);
+    };
+    let hex_str = hex_ua.as_ref().trim();
+    if hex_str.is_empty() {
+        return Err(StatusCode::BadInvalidArgument);
+    }
+    if !system_state.is_port_enabled(com) {
+        warn!("Method 调用失败: 串口 {} 已禁用", com);
+        return Err(StatusCode::BadResourceUnavailable);
+    }
+
+    let (preview, truncated) = opc_write_log_preview(hex_str);
+    let suffix = if truncated { "…(已截断)" } else { "" };
+
+    let msg = {
+        let pending = pending_commands.lock().unwrap_or_else(|e| {
+            warn!("命令 pending 状态锁中毒，恢复: {}", e);
+            e.into_inner()
+        });
+        if pending.contains_key(com) {
+            warn!(
+                "Method 调用失败: 串口 {} 上一条 ACK 命令仍在等待设备回复，拒绝并发下发",
+                com
+            );
+            return Err(StatusCode::BadResourceUnavailable);
+        }
+
+        match forward_hex_command(hex_str, com, tx, false) {
+            Ok(msg) => msg,
+            Err(ForwardHexError::InvalidArgument(msg)) => {
+                warn!("Method 调用失败: {}", msg);
+                return Err(StatusCode::BadInvalidArgument);
+            }
+            Err(ForwardHexError::TooManyOperations(msg)) => {
+                warn!("Method 调用失败: {}", msg);
+                return Err(StatusCode::BadTooManyOperations);
+            }
+            Err(ForwardHexError::ResourceUnavailable(msg)) => {
+                warn!("Method 调用失败: {}", msg);
+                return Err(StatusCode::BadResourceUnavailable);
+            }
+        }
+    };
+
+    let local = chrono::Local::now();
+    let mut record = system_record.lock().unwrap_or_else(|e| {
+        warn!("系统操作记录锁中毒，恢复: {}", e);
+        e.into_inner()
+    });
+    record.push_back(format!(
+        "时间: {} 串口: {} 数据: {}{}",
+        local.format("%Y-%m-%d %H:%M:%S"),
+        com,
+        preview,
+        suffix,
+    ));
+
+    Ok(vec![Variant::String(UAString::from(msg))])
+}
+
 fn register_send_node_write_callbacks(
     node_manager: &Arc<SimpleNodeManager>,
     send_node_ids: &[(String, NodeId)],
-    tx_by_com: &HashMap<String, mpsc::Sender<Command>>,
+    tx_by_com: &HashMap<String, mpsc::SyncSender<Command>>,
     context: SendNodeWriteContext,
     next_ack_id: Arc<AtomicU64>,
 ) {
@@ -1347,7 +1561,8 @@ fn register_send_node_write_callbacks(
                     );
                 }
 
-                let status = handle_send_node_write(data_value, &com, &tx, &context, ack_id);
+                let status =
+                    handle_send_node_write(data_value, range, &com, &tx, &context, ack_id);
                 debug!(
                     "[OPC 写诊断] 处理完成: 串口={}, NodeId={}, ack_id={}, 返回状态={:?}",
                     com, callback_node_id, ack_id, status
@@ -1359,11 +1574,26 @@ fn register_send_node_write_callbacks(
 
 fn handle_send_node_write(
     data_value: DataValue,
+    range: &NumericRange,
     com: &str,
-    tx: &mpsc::Sender<Command>,
+    tx: &mpsc::SyncSender<Command>,
     context: &SendNodeWriteContext,
     ack_id: u64,
 ) -> StatusCode {
+    if !matches!(range, NumericRange::None) {
+        log_opc_write_warn(format!(
+            "[OPC 写诊断] 拒绝写入: 串口={}, 原因=不支持带 IndexRange 的部分写入 ({:?})",
+            com, range
+        ));
+        return StatusCode::BadWriteNotSupported;
+    }
+    if let Some(status) = data_value.status.filter(|s| !s.is_good()) {
+        log_opc_write_warn(format!(
+            "[OPC 写诊断] 拒绝写入: 串口={}, 原因=不支持写入非 Good 状态码 ({:?})",
+            com, status
+        ));
+        return StatusCode::BadWriteNotSupported;
+    }
     let Some(value) = data_value.value else {
         log_opc_write_warn(format!(
             "[OPC 写诊断] 拒绝写入: 串口={}, 原因=未携带 Value",
@@ -1419,14 +1649,33 @@ fn handle_send_node_write(
 
     let deadline = Instant::now() + context.command_pending_timeout;
     cmd.expires_at = Some(deadline);
-    if let Err(e) = tx.send(cmd) {
-        log_opc_write_warn(format!(
-            "[OPC 写诊断] 拒绝写入: 串口={}, 原因=命令通道不可用, 错误={:?}",
-            com, e
-        ));
-        return StatusCode::BadResourceUnavailable;
-    }
     pending.insert(com.to_string(), PendingCommand { ack_id, deadline });
+    if let Err(e) = context.local_ack_status_tx.send(CommandAckUpdate {
+        com: com.to_string(),
+        ack_id: Some(ack_id),
+        status: CommandAckStatus::Waiting,
+    }) {
+        warn!("本地 ACK 等待状态入队失败: 串口={}, 错误={:?}", com, e);
+    }
+    if let Err(e) = tx.try_send(cmd) {
+        pending.remove(com);
+        return match e {
+            mpsc::TrySendError::Full(_) => {
+                log_opc_write_warn(format!(
+                    "[OPC 写诊断] 拒绝写入: 串口={}, 原因=命令队列已满（上限 {} 条）",
+                    com, MAX_COMMAND_QUEUE_DEPTH
+                ));
+                StatusCode::BadTooManyOperations
+            }
+            mpsc::TrySendError::Disconnected(_) => {
+                log_opc_write_warn(format!(
+                    "[OPC 写诊断] 拒绝写入: 串口={}, 原因=命令通道不可用",
+                    com
+                ));
+                StatusCode::BadResourceUnavailable
+            }
+        };
+    }
     drop(pending);
 
     log_opc_write_info(format!(
@@ -1438,24 +1687,17 @@ fn handle_send_node_write(
         suffix,
     ));
 
-    if let Err(e) = context.local_ack_status_tx.send(CommandAckUpdate {
-        com: com.to_string(),
-        ack_id: Some(ack_id),
-        status: CommandAckStatus::Waiting,
-    }) {
-        warn!("本地 ACK 等待状态入队失败: 串口={}, 错误={:?}", com, e);
-    }
-
     let local = chrono::Local::now();
     let mut record = context.system_record.lock().unwrap_or_else(|e| {
         warn!("系统操作记录锁中毒，恢复: {}", e);
         e.into_inner()
     });
     record.push_back(format!(
-        "时间: {} 串口: {} 数据: {}",
+        "时间: {} 串口: {} 数据: {}{}",
         local.format("%Y-%m-%d %H:%M:%S"),
         com,
-        hex_str,
+        preview,
+        suffix,
     ));
 
     StatusCode::Good
@@ -1521,13 +1763,34 @@ fn build_hex_command(
     with_ack: bool,
     ack_id: Option<u64>,
 ) -> Result<Command, String> {
+    if hex_str.len() > MAX_HEX_INPUT_CHARS {
+        return Err(format!(
+            "十六进制输入过长（{} 字符，上限 {} 字符）",
+            hex_str.len(),
+            MAX_HEX_INPUT_CHARS
+        ));
+    }
     let cleaned: String = hex_str
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
+    let max_payload_bytes = MAX_CUSTOM_COMMAND_LEN.saturating_sub(1);
+    if cleaned.len() > max_payload_bytes * 2 {
+        return Err(format!(
+            "十六进制命令长度超过上限（含校验最多 {} 字节）",
+            MAX_CUSTOM_COMMAND_LEN
+        ));
+    }
     let mut bytes = hex_str_to_bytes(&cleaned).map_err(|e| format!("十六进制解析失败: {}", e))?;
     if bytes.len() < 2 {
         return Err("十六进制长度过短（至少需 2 字节）".to_string());
+    }
+    if bytes.len() + 1 > MAX_CUSTOM_COMMAND_LEN {
+        return Err(format!(
+            "十六进制命令长度超过上限（{} 字节，上限 {} 字节）",
+            bytes.len() + 1,
+            MAX_CUSTOM_COMMAND_LEN
+        ));
     }
     bytes.push(get_sum(&bytes));
     let device_id = bytes[0] as u32;
@@ -1547,25 +1810,39 @@ fn build_hex_command(
     })
 }
 
+enum ForwardHexError {
+    InvalidArgument(String),
+    TooManyOperations(String),
+    ResourceUnavailable(String),
+}
+
 /// 解析十六进制字符串并转发到串口线程（同步，供 Method 回调共用）。
 fn forward_hex_command(
     hex_str: &str,
     com: &str,
-    tx: &mpsc::Sender<Command>,
+    tx: &mpsc::SyncSender<Command>,
     with_ack: bool,
-) -> Result<String, String> {
-    let cmd = build_hex_command(hex_str, com, with_ack, None)?;
+) -> Result<String, ForwardHexError> {
+    let cmd = build_hex_command(hex_str, com, with_ack, None)
+        .map_err(ForwardHexError::InvalidArgument)?;
     let device_id = match &cmd.command {
         CommandType::SendData(data) | CommandType::SendDataWithAck(data) => data.device_id,
         CommandType::PortStatus(_) | CommandType::DeviceSetting(_) => 0,
     };
-    tx.send(cmd)
-        .map_err(|e| format!("转发命令到串口失败: {:?}", e))?;
+    tx.try_send(cmd).map_err(|e| match e {
+        mpsc::TrySendError::Full(_) => ForwardHexError::TooManyOperations(format!(
+            "串口 {} 命令队列已满（上限 {} 条）",
+            com, MAX_COMMAND_QUEUE_DEPTH
+        )),
+        mpsc::TrySendError::Disconnected(_) => {
+            ForwardHexError::ResourceUnavailable(format!("转发命令到串口 {} 失败: 通道已关闭", com))
+        }
+    })?;
     Ok(format!("已发送到 {} 设备 {}", com, device_id))
 }
 
 fn is_send_node_idle_or_status(value: &str) -> bool {
-    matches!(value, "" | SEND_NODE_IDLE_VALUE | "0" | "1" | "2" | "3")
+    matches!(value, "" | "0" | "1" | "2" | "3") || value.eq_ignore_ascii_case(SEND_NODE_IDLE_VALUE)
 }
 
 fn drain_command_ack_updates(
@@ -1576,43 +1853,38 @@ fn drain_command_ack_updates(
     subscriptions: &Arc<SubscriptionCache>,
     send_node_ids: &[(String, NodeId)],
 ) {
-    while let Ok(update) = ack_status_rx.try_recv() {
-        process_command_ack_update(
-            update,
-            pending_commands,
-            node_manager,
-            subscriptions,
-            send_node_ids,
-        );
-    }
-    while let Ok(update) = local_ack_status_rx.try_recv() {
-        process_command_ack_update(
-            update,
-            pending_commands,
-            node_manager,
-            subscriptions,
-            send_node_ids,
-        );
-    }
+    drain_command_ack_updates_with(
+        ack_status_rx,
+        local_ack_status_rx,
+        pending_commands,
+        |update| write_send_status(node_manager, subscriptions, send_node_ids, update),
+    );
 }
 
-fn process_command_ack_update(
-    update: CommandAckUpdate,
+/// 先排空本地入队生成的 `Waiting` 状态，再排空串口工作线程回报的终态/进展。
+///
+/// 若命令在同一个 50 ms 轮询周期内迅速失败，先处理 `local_ack_status_rx` 可确保
+/// 节点按 `"3" -> "2" -> "3"` 顺序变化，不会因先清除 `pending_commands` 而丢失 `"2"`
+/// 导致 OPC UA 订阅对 `"3" -> "3"` 去重。
+fn drain_command_ack_updates_with(
+    ack_status_rx: &mpsc::Receiver<CommandAckUpdate>,
+    local_ack_status_rx: &mpsc::Receiver<CommandAckUpdate>,
     pending_commands: &Arc<Mutex<HashMap<String, PendingCommand>>>,
-    node_manager: &Arc<SimpleNodeManager>,
-    subscriptions: &Arc<SubscriptionCache>,
-    send_node_ids: &[(String, NodeId)],
+    mut on_update: impl FnMut(&CommandAckUpdate),
 ) {
-    let should_write = {
-        let mut pending = pending_commands.lock().unwrap_or_else(|e| {
-            warn!("命令 pending 状态锁中毒，恢复: {}", e);
-            e.into_inner()
-        });
-        apply_ack_pending_state(&mut pending, &update)
-    };
-
-    if should_write {
-        write_send_status(node_manager, subscriptions, send_node_ids, &update);
+    for rx in [local_ack_status_rx, ack_status_rx] {
+        while let Ok(update) = rx.try_recv() {
+            let should_write = {
+                let mut pending = pending_commands.lock().unwrap_or_else(|e| {
+                    warn!("命令 pending 状态锁中毒，恢复: {}", e);
+                    e.into_inner()
+                });
+                apply_ack_pending_state(&mut pending, &update)
+            };
+            if should_write {
+                on_update(&update);
+            }
+        }
     }
 }
 
@@ -2204,14 +2476,15 @@ mod tests {
         let mut kks_node_map = HashMap::new();
         kks_node_map.insert("always_one".to_string(), NodeId::new(1, "always_one"));
 
-        let updates = build_full_sync_updates(
-            &[],
-            &kks_node_map,
-            &mut runner,
-            StatusCode::BadNoCommunication,
-        );
+        let updates = build_initial_sync_updates(&[], &HashSet::new(), &kks_node_map, &mut runner);
 
         assert!(updates.is_empty());
+    }
+
+    #[test]
+    fn pki_dir_is_resolved_relative_to_executable() {
+        let exe = PathBuf::from(r"C:\deploy\rcd_server.exe");
+        assert_eq!(pki_dir_for_exe(&exe), PathBuf::from(r"C:\deploy\pki"));
     }
 
     #[test]
@@ -2438,7 +2711,7 @@ mod tests {
 
     #[test]
     fn send_node_write_enqueues_ack_command_and_checksum() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
         let (local_tx, local_rx) = mpsc::channel();
         let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
         let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
@@ -2449,7 +2722,14 @@ mod tests {
             command_pending_timeout: Duration::from_secs(5),
         };
 
-        let status = handle_send_node_write(data_value_string("01 02"), "COM1", &tx, &context, 42);
+        let status = handle_send_node_write(
+            data_value_string("01 02"),
+            &NumericRange::None,
+            "COM1",
+            &tx,
+            &context,
+            42,
+        );
 
         assert_eq!(status, StatusCode::Good);
         let cmd = rx.try_recv().expect("命令应进入串口队列");
@@ -2472,7 +2752,7 @@ mod tests {
 
     #[test]
     fn send_node_write_ignores_idle_and_status_values() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
         let (local_tx, local_rx) = mpsc::channel();
         let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
         let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
@@ -2484,8 +2764,14 @@ mod tests {
         };
 
         for value in [SEND_NODE_IDLE_VALUE, "", "0", "1", "2", "3"] {
-            let status =
-                handle_send_node_write(data_value_string(value), "COM1", &tx, &context, 42);
+            let status = handle_send_node_write(
+                data_value_string(value),
+                &NumericRange::None,
+                "COM1",
+                &tx,
+                &context,
+                42,
+            );
             assert_eq!(status, StatusCode::Good);
         }
 
@@ -2497,7 +2783,7 @@ mod tests {
 
     #[test]
     fn send_node_write_rejects_bad_values() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
         let (local_tx, local_rx) = mpsc::channel();
         let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
         let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
@@ -2511,6 +2797,7 @@ mod tests {
         assert_eq!(
             handle_send_node_write(
                 DataValue::new_now(Variant::UInt32(1)),
+                &NumericRange::None,
                 "COM1",
                 &tx,
                 &context,
@@ -2519,12 +2806,50 @@ mod tests {
             StatusCode::BadTypeMismatch
         );
         assert_eq!(
-            handle_send_node_write(data_value_string("GG"), "COM1", &tx, &context, 42,),
+            handle_send_node_write(
+                data_value_string("GG"),
+                &NumericRange::None,
+                "COM1",
+                &tx,
+                &context,
+                42,
+            ),
             StatusCode::BadInvalidArgument
         );
         assert_eq!(
-            handle_send_node_write(data_value_string("01"), "COM1", &tx, &context, 42,),
+            handle_send_node_write(
+                data_value_string("01"),
+                &NumericRange::None,
+                "COM1",
+                &tx,
+                &context,
+                42,
+            ),
             StatusCode::BadInvalidArgument
+        );
+        assert_eq!(
+            handle_send_node_write(
+                data_value_string("01 02"),
+                &NumericRange::Index(0),
+                "COM1",
+                &tx,
+                &context,
+                42,
+            ),
+            StatusCode::BadWriteNotSupported
+        );
+        let mut bad_status_value = data_value_string("01 02");
+        bad_status_value.status = Some(StatusCode::BadSensorFailure);
+        assert_eq!(
+            handle_send_node_write(
+                bad_status_value,
+                &NumericRange::None,
+                "COM1",
+                &tx,
+                &context,
+                42,
+            ),
+            StatusCode::BadWriteNotSupported
         );
 
         assert!(rx.try_recv().is_err());
@@ -2533,8 +2858,78 @@ mod tests {
     }
 
     #[test]
+    fn send_node_write_bounds_system_record_entry() {
+        let (tx, _rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
+        let (local_tx, _local_rx) = mpsc::channel();
+        let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
+        let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
+        let context = SendNodeWriteContext {
+            system_record: system_record.clone(),
+            pending_commands: pending,
+            local_ack_status_tx: local_tx,
+            command_pending_timeout: Duration::from_secs(5),
+        };
+        let huge_hex = "01".repeat(OPC_WRITE_LOG_PREVIEW_CHARS);
+
+        let status = handle_send_node_write(
+            data_value_string(&huge_hex),
+            &NumericRange::None,
+            "COM1",
+            &tx,
+            &context,
+            99,
+        );
+
+        assert_eq!(status, StatusCode::Good);
+        let records = system_record.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let entry = &records[0];
+        assert!(entry.contains("…(已截断)"));
+        assert!(entry.len() < huge_hex.len());
+    }
+
+    #[test]
+    fn drain_command_ack_updates_emits_waiting_before_fast_failure() {
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let (local_tx, local_rx) = mpsc::channel();
+        let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
+        pending.lock().unwrap().insert(
+            "COM1".into(),
+            PendingCommand {
+                ack_id: 7,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        );
+
+        // 模拟同一 50ms 周期内：OPC 写回调先入队 local Waiting("2")，
+        // 串口 worker 随后立刻拒绝命令并回报 Failed("3")。
+        local_tx
+            .send(CommandAckUpdate {
+                com: "COM1".into(),
+                ack_id: Some(7),
+                status: CommandAckStatus::Waiting,
+            })
+            .unwrap();
+        worker_tx
+            .send(CommandAckUpdate {
+                com: "COM1".into(),
+                ack_id: Some(7),
+                status: CommandAckStatus::Failed,
+            })
+            .unwrap();
+
+        let mut emitted = Vec::new();
+        drain_command_ack_updates_with(&worker_rx, &local_rx, &pending, |update| {
+            emitted.push(send_status_value(update.status));
+        });
+
+        assert_eq!(emitted, vec!["2", "3"]);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn send_node_write_rejects_duplicate_until_terminal_ack() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
         let (local_tx, _local_rx) = mpsc::channel();
         let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
         let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
@@ -2553,7 +2948,14 @@ mod tests {
         );
 
         assert_eq!(
-            handle_send_node_write(data_value_string("01 02"), "COM1", &tx, &context, 42,),
+            handle_send_node_write(
+                data_value_string("01 02"),
+                &NumericRange::None,
+                "COM1",
+                &tx,
+                &context,
+                42,
+            ),
             StatusCode::BadWaitingForResponse
         );
         assert!(rx.try_recv().is_err());
@@ -2568,7 +2970,14 @@ mod tests {
         );
 
         assert_eq!(
-            handle_send_node_write(data_value_string("01 02"), "COM1", &tx, &context, 42,),
+            handle_send_node_write(
+                data_value_string("01 02"),
+                &NumericRange::None,
+                "COM1",
+                &tx,
+                &context,
+                42,
+            ),
             StatusCode::Good
         );
         assert!(rx.try_recv().is_ok());
@@ -2671,7 +3080,8 @@ mod tests {
     #[test]
     fn command_pending_timeout_uses_retry_window_with_floor() {
         assert_eq!(command_pending_timeout(300, 3), Duration::from_secs(5));
-        assert_eq!(command_pending_timeout(2_000, 3), Duration::from_secs(8));
+        // 含在途单设备轮询+一次补发（2 * 2s）+ 命令重试（3 * 2s）+ 2s 余量 = 12s
+        assert_eq!(command_pending_timeout(2_000, 3), Duration::from_secs(12));
     }
 
     #[test]
@@ -2679,5 +3089,586 @@ mod tests {
         assert_eq!(send_status_value(CommandAckStatus::Received), "1");
         assert_eq!(send_status_value(CommandAckStatus::Waiting), "2");
         assert_eq!(send_status_value(CommandAckStatus::Failed), "3");
+    }
+
+    #[test]
+    fn opcua_limits_cap_subscription_lifetime_and_keep_alive() {
+        let mut builder = ServerBuilder::new();
+        configure_opcua_limits(&mut builder, 10);
+
+        let subs = builder.limits_mut().subscriptions;
+        assert_eq!(subs.max_lifetime_count, OPCUA_MAX_LIFETIME_COUNT);
+        assert_eq!(subs.max_keep_alive_count, OPCUA_MAX_KEEP_ALIVE_COUNT);
+        assert!(subs.max_keep_alive_count * 3 <= subs.max_lifetime_count);
+    }
+
+    #[test]
+    fn send_node_ignores_idle_case_insensitively() {
+        for value in ["IDLE", "idle", "Idle", "iDlE"] {
+            assert!(is_send_node_idle_or_status(value));
+        }
+
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
+        let (local_tx, local_rx) = mpsc::channel();
+        let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
+        let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
+        let context = SendNodeWriteContext {
+            system_record: system_record.clone(),
+            pending_commands: pending.clone(),
+            local_ack_status_tx: local_tx,
+            command_pending_timeout: Duration::from_secs(5),
+        };
+
+        assert_eq!(
+            handle_send_node_write(
+                data_value_string("idle"),
+                &NumericRange::None,
+                "COM1",
+                &tx,
+                &context,
+                55,
+            ),
+            StatusCode::Good
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(local_rx.try_recv().is_err());
+        assert!(pending.lock().unwrap().is_empty());
+        assert_eq!(system_record.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn send_node_write_cleans_pending_when_channel_closed() {
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
+        drop(rx);
+        let (local_tx, local_rx) = mpsc::channel();
+        let (_worker_tx, worker_rx) = mpsc::channel();
+        let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
+        let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
+        let context = SendNodeWriteContext {
+            system_record: system_record.clone(),
+            pending_commands: pending.clone(),
+            local_ack_status_tx: local_tx,
+            command_pending_timeout: Duration::from_secs(5),
+        };
+
+        let status = handle_send_node_write(
+            data_value_string("01 02"),
+            &NumericRange::None,
+            "COM1",
+            &tx,
+            &context,
+            77,
+        );
+        assert_eq!(status, StatusCode::BadResourceUnavailable);
+        assert!(pending.lock().unwrap().is_empty());
+        assert_eq!(system_record.lock().unwrap().len(), 0);
+
+        // 即使本地 Waiting 已提前入队，因 pending 已回滚移除，drain 绝不会回写幽灵状态。
+        let mut emitted = Vec::new();
+        drain_command_ack_updates_with(&worker_rx, &local_rx, &pending, |u| {
+            emitted.push(u.status);
+        });
+        assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn send_command_method_returns_error_status_codes_and_audits_success() {
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
+        let system_state = SystemState::new();
+        system_state.add_port(crate::model::PortRuntimeState {
+            port_number: "COM1".into(),
+            status: true,
+            device_status: HashMap::new(),
+        });
+        let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
+        let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
+
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::UInt32(1)],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadTypeMismatch)
+        );
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::String(UAString::from("  "))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadInvalidArgument)
+        );
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::String(UAString::from("GG"))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadInvalidArgument)
+        );
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::String(UAString::from("01"))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadInvalidArgument)
+        );
+
+        // 端口禁用返回 BadResourceUnavailable
+        system_state.set_port_status("COM1", false).unwrap();
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::String(UAString::from("01 02"))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadResourceUnavailable)
+        );
+        system_state.set_port_status("COM1", true).unwrap();
+
+        // 正常调用转发命令并写入截断保护的 system_record
+        let huge_hex = "01".repeat(OPC_WRITE_LOG_PREVIEW_CHARS);
+        let ok = handle_send_command_method(
+            &[Variant::String(UAString::from(huge_hex.as_str()))],
+            "COM1",
+            &tx,
+            &system_state,
+            &system_record,
+            &pending,
+        )
+        .expect("合法十六进制应转发成功");
+        assert_eq!(ok.len(), 1);
+        assert!(rx.try_recv().is_ok());
+        let records = system_record.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].contains("…(已截断)"));
+        drop(records);
+
+        // 通道关闭返回 BadResourceUnavailable
+        drop(rx);
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::String(UAString::from("01 02"))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadResourceUnavailable)
+        );
+    }
+
+    #[test]
+    fn send_command_method_rejects_collision_while_ack_command_pending() {
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
+        let system_state = SystemState::new();
+        let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
+        let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
+
+        pending.lock().unwrap().insert(
+            "COM1".into(),
+            PendingCommand {
+                ack_id: 1,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        );
+
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::String(UAString::from("01 02"))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadResourceUnavailable)
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(system_record.lock().unwrap().len(), 0);
+
+        // 清除 pending 后允许发送
+        pending.lock().unwrap().remove("COM1");
+        assert!(handle_send_command_method(
+            &[Variant::String(UAString::from("01 02"))],
+            "COM1",
+            &tx,
+            &system_state,
+            &system_record,
+            &pending,
+        )
+        .is_ok());
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn stale_broadcast_frames_are_dropped_after_snapshot_sync() {
+        let cache = LatestStatusCache::new();
+        let make_status = |device_id: u8, kks: &str, v: u32| DeviceStatus {
+            id: 0,
+            device_id,
+            com: "COM1".into(),
+            com_status: true,
+            device_status: true,
+            value: HashMap::from([(kks.into(), Value::UInt(v))]),
+            raw_data: vec![v as u8],
+        };
+
+        let s1 = make_status(11, "a", 1);
+        let seq1 = cache.update(s1.clone());
+        let v1 = SequencedStatus {
+            seq: seq1,
+            status: s1,
+        };
+
+        let s2 = make_status(11, "a", 2);
+        let seq2 = cache.update(s2.clone());
+        let v2 = SequencedStatus {
+            seq: seq2,
+            status: s2,
+        };
+
+        // 模拟启动/Lagged 恢复：先读取缓存快照（已包含 v2），再消费通道中残留的 v1 / v2 广播。
+        let mut last_applied_seq = HashMap::new();
+        let snapshot = cache.snapshot_sequenced_statuses();
+        record_snapshot_seqs(&mut last_applied_seq, &snapshot);
+
+        assert!(
+            !accept_broadcast_status(&mut last_applied_seq, &v1),
+            "比快照更旧的广播帧 v1 必须被丢弃，禁止状态回滚"
+        );
+        assert!(
+            !accept_broadcast_status(&mut last_applied_seq, &v2),
+            "与快照序号相同的重复广播帧 v2 应被跳过"
+        );
+
+        let s3 = make_status(11, "a", 3);
+        let seq3 = cache.update(s3.clone());
+        let v3 = SequencedStatus {
+            seq: seq3,
+            status: s3,
+        };
+        assert!(
+            accept_broadcast_status(&mut last_applied_seq, &v3),
+            "严格更新的广播帧 v3 必须被接受"
+        );
+
+        let s_other = make_status(12, "b", 9);
+        let seq_other = cache.update(s_other.clone());
+        let other_device = SequencedStatus {
+            seq: seq_other,
+            status: s_other,
+        };
+        assert!(accept_broadcast_status(
+            &mut last_applied_seq,
+            &other_device
+        ));
+    }
+
+    // ---- P1-10: 记录驱动基线零值与启动初始 BadWaitingForInitialData ----
+
+    #[test]
+    fn config_zero_statuses_include_record_on_data_len_plus_one_byte_and_transition_offline() {
+        let mut dev = make_device(11, &["FIRST_BYTE"]);
+        dev.config.data_len = 3; // data_len == protocol Len 约定，状态区共 4 字节
+        dev.records.push(Record {
+            kks: "LAST_BYTE_BOOL".to_string(),
+            type_: "bool".to_string(),
+            _f_type: String::new(),
+            byte_index: 4, // data_len + 1
+            bit_index: BitIndex::Single(0),
+            _def: 0,
+            _max: 0,
+            _min: 0,
+            byte_order: 0,
+        });
+        let port = make_port("ttyAP0", vec![dev]);
+
+        let statuses = build_config_zero_statuses(&[port]);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].value.get("FIRST_BYTE"), Some(&Value::UInt(0)));
+        assert_eq!(
+            statuses[0].value.get("LAST_BYTE_BOOL"),
+            Some(&Value::Bool(false)),
+            "位于 data_len + 1 字节的点位必须在基线零值中保留"
+        );
+
+        let kks_node_map = HashMap::from([
+            ("FIRST_BYTE".to_string(), NodeId::new(1, "FIRST_BYTE")),
+            (
+                "LAST_BYTE_BOOL".to_string(),
+                NodeId::new(1, "LAST_BYTE_BOOL"),
+            ),
+        ]);
+        let mut runner = CalcRunner::new(Arc::new(make_calc_engine(vec![])));
+        let offline_updates = build_incremental_updates(&statuses[0], &kks_node_map, &mut runner);
+        let last_update = offline_updates
+            .iter()
+            .find(|(node_id, _, _)| **node_id == NodeId::new(1, "LAST_BYTE_BOOL"))
+            .expect("离线更新必须包含 data_len + 1 字节上的点位");
+        assert_eq!(last_update.2.value, Some(Variant::Boolean(false)));
+        assert_eq!(last_update.2.status, Some(StatusCode::BadNoCommunication));
+    }
+
+    #[tokio::test]
+    async fn create_opcua_nodes_initializes_device_and_calc_variables_with_waiting_status() {
+        let tmp = tempfile::tempdir().expect("创建临时 PKI 目录");
+        let port = make_port("ttyAP0", vec![make_device(11, &["DEV_POINT"])]);
+        let engine = make_calc_engine(vec![("CALC_POINT", "float", "DEV_POINT + 1")]);
+
+        let (_server, handle) = ServerBuilder::new()
+            .host("127.0.0.1")
+            .port(0)
+            .discovery_urls(vec!["opc.tcp://127.0.0.1:0/".to_string()])
+            .add_endpoint(
+                "none",
+                ServerEndpoint::new_none("/", &[ANONYMOUS_USER_TOKEN_ID.to_string()]),
+            )
+            .default_endpoint("none")
+            .pki_dir(tmp.path().to_path_buf())
+            .create_sample_keypair(true)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:SerialServer".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("构建测试 OPC UA 服务器失败");
+
+        let node_manager = handle
+            .node_managers()
+            .get_of_type::<SimpleNodeManager>()
+            .expect("获取 SimpleNodeManager 失败");
+        let ns = handle
+            .get_namespace_index("urn:SerialServer")
+            .expect("命名空间应已注册");
+
+        let nodes = create_opcua_nodes(&node_manager, ns, &[port], &engine)
+            .expect("创建 OPC UA 节点应成功");
+        assert_eq!(nodes.inserted_variable_count, 3);
+
+        {
+            let address_space = node_manager.address_space().read();
+            for name in ["DEV_POINT", "CALC_POINT"] {
+                let node_id = NodeId::new(ns, name);
+                let Some(NodeType::Variable(var)) = address_space.find_node(&node_id) else {
+                    panic!("应存在变量节点 {name}");
+                };
+                let dv = var.value(
+                    TimestampsToReturn::Neither,
+                    &NumericRange::None,
+                    &DataEncoding::Binary,
+                    0.0,
+                );
+                assert_eq!(
+                    dv.status,
+                    Some(StatusCode::BadWaitingForInitialData),
+                    "节点 {name} 启动初始状态必须为 BadWaitingForInitialData，禁止暴露伪造 Good"
+                );
+                assert_eq!(dv.value, Some(Variant::Empty));
+            }
+
+            // _Send 写命令节点仍保持 IDLE + Good
+            let send_id = NodeId::new(ns, "ttyAP0_Send");
+            let Some(NodeType::Variable(send_var)) = address_space.find_node(&send_id) else {
+                panic!("应存在 _Send 节点");
+            };
+            let send_dv = send_var.value(
+                TimestampsToReturn::Neither,
+                &NumericRange::None,
+                &DataEncoding::Binary,
+                0.0,
+            );
+            assert_eq!(
+                send_dv.value,
+                Some(Variant::String(UAString::from(SEND_NODE_IDLE_VALUE)))
+            );
+            assert_eq!(send_dv.status, Some(StatusCode::Good));
+        }
+
+        handle.cancel();
+    }
+
+    // ---- Scope 2: OPC UA 服务器优雅关闭、队列上限与最大帧长 ----
+
+    #[tokio::test]
+    async fn drive_opcua_tasks_waits_for_server_graceful_shutdown_after_cancel() {
+        let cancel = CancellationToken::new();
+        let server_cancel = CancellationToken::new();
+        let server_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let server_cancel_clone = server_cancel.clone();
+        let server_finished_clone = server_finished.clone();
+        let server_fut = async move {
+            server_cancel_clone.cancelled().await;
+            // 模拟 async-opcua-server 关闭活跃客户端连接所需的宽限耗时
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server_finished_clone.store(true, Ordering::SeqCst);
+            Ok::<(), String>(())
+        };
+
+        let c_update = cancel.clone();
+        let task_update = tokio::spawn(async move {
+            c_update.cancelled().await;
+            Ok::<(), String>(())
+        });
+        let c_ack = cancel.clone();
+        let task_ack = tokio::spawn(async move {
+            c_ack.cancelled().await;
+            Ok::<(), String>(())
+        });
+
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            trigger.cancel();
+        });
+
+        let result = drive_opcua_tasks(
+            server_fut,
+            task_update,
+            task_ack,
+            &cancel,
+            || server_cancel.cancel(),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert!(
+            server_finished.load(Ordering::SeqCst),
+            "后台任务先退出时绝不能 drop server_fut，必须等待其优雅收尾完成"
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_opcua_tasks_propagates_background_failure_and_closes_server_gracefully() {
+        let cancel = CancellationToken::new();
+        let server_cancel = CancellationToken::new();
+        let server_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let server_cancel_clone = server_cancel.clone();
+        let server_finished_clone = server_finished.clone();
+        let server_fut = async move {
+            server_cancel_clone.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            server_finished_clone.store(true, Ordering::SeqCst);
+            Ok::<(), String>(())
+        };
+
+        let task_update = tokio::spawn(async move { Err::<(), String>("broadcast closed".into()) });
+        let c_ack = cancel.clone();
+        let task_ack = tokio::spawn(async move {
+            c_ack.cancelled().await;
+            Ok::<(), String>(())
+        });
+
+        let err = drive_opcua_tasks(
+            server_fut,
+            task_update,
+            task_ack,
+            &cancel,
+            || server_cancel.cancel(),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("后台任务失败必须向上返回错误");
+
+        assert!(err.to_string().contains("value_update"));
+        assert!(server_finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn send_command_method_and_write_enforce_queue_depth_and_max_frame_len() {
+        // 1. 队列满时返回 BadTooManyOperations
+        let (tx, _rx) = mpsc::sync_channel(2);
+        let system_state = SystemState::new();
+        let system_record = Arc::new(Mutex::new(BoundedVecDeque::<String>::new(10)));
+        let pending = Arc::new(Mutex::new(HashMap::<String, PendingCommand>::new()));
+
+        for _ in 0..2 {
+            assert!(handle_send_command_method(
+                &[Variant::String(UAString::from("01 02"))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            )
+            .is_ok());
+        }
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::String(UAString::from("01 02"))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadTooManyOperations)
+        );
+
+        let (local_tx, _local_rx) = mpsc::channel();
+        let context = SendNodeWriteContext {
+            system_record: system_record.clone(),
+            pending_commands: pending.clone(),
+            local_ack_status_tx: local_tx,
+            command_pending_timeout: Duration::from_secs(5),
+        };
+        assert_eq!(
+            handle_send_node_write(
+                data_value_string("01 02"),
+                &NumericRange::None,
+                "COM1",
+                &tx,
+                &context,
+                88,
+            ),
+            StatusCode::BadTooManyOperations
+        );
+        assert!(pending.lock().unwrap().is_empty());
+
+        // 2. 超出 MAX_CUSTOM_COMMAND_LEN（含 1 字节校验和）必须被拒绝
+        let exact_max_hex = "01".repeat(MAX_CUSTOM_COMMAND_LEN - 1);
+        assert!(build_hex_command(&exact_max_hex, "COM1", false, None).is_ok());
+
+        let over_max_hex = "01".repeat(MAX_CUSTOM_COMMAND_LEN);
+        assert!(build_hex_command(&over_max_hex, "COM1", false, None).is_err());
+        assert_eq!(
+            handle_send_command_method(
+                &[Variant::String(UAString::from(over_max_hex.as_str()))],
+                "COM1",
+                &tx,
+                &system_state,
+                &system_record,
+                &pending,
+            ),
+            Err(StatusCode::BadInvalidArgument)
+        );
+
+        // 超长空白输入也应立即拒绝
+        let huge_spaces = " ".repeat(MAX_HEX_INPUT_CHARS + 16);
+        assert!(build_hex_command(&huge_spaces, "COM1", false, None).is_err());
     }
 }

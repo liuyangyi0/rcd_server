@@ -50,6 +50,8 @@ struct CompiledRule {
 pub struct CalcEngine {
     /// 按拓扑顺序排列的编译后规则。
     rules: Vec<CompiledRule>,
+    /// 所有已编译规则引用的外部基础变量集合（排除引擎自身输出变量）。
+    required_base_vars: HashSet<String>,
 }
 
 impl CalcEngine {
@@ -62,7 +64,10 @@ impl CalcEngine {
     /// 5. 始终返回 `Ok`；`Err` 签名保留以备未来其他失败场景使用。
     pub fn new(config_rules: Vec<CalcRule>) -> Result<Self, String> {
         if config_rules.is_empty() {
-            return Ok(CalcEngine { rules: Vec::new() });
+            return Ok(CalcEngine {
+                rules: Vec::new(),
+                required_base_vars: HashSet::new(),
+            });
         }
 
         // ---- 编译阶段 ----
@@ -95,11 +100,15 @@ impl CalcEngine {
 
         if compiled.is_empty() {
             info!("[CalcEngine] 无有效规则，引擎为空");
-            return Ok(CalcEngine { rules: Vec::new() });
+            return Ok(CalcEngine {
+                rules: Vec::new(),
+                required_base_vars: HashSet::new(),
+            });
         }
 
         // ---- 拓扑排序 ----
         let sorted = Self::topological_sort(compiled)?;
+        let required_base_vars = Self::collect_required_base_vars(&sorted);
 
         info!("[CalcEngine] 引擎初始化完成，共 {} 条规则", sorted.len());
         trace!(
@@ -111,7 +120,20 @@ impl CalcEngine {
                 .join(" → ")
         );
 
-        Ok(CalcEngine { rules: sorted })
+        Ok(CalcEngine {
+            rules: sorted,
+            required_base_vars,
+        })
+    }
+
+    fn collect_required_base_vars(rules: &[CompiledRule]) -> HashSet<String> {
+        let outputs: HashSet<&str> = rules.iter().map(|r| r.kks_calc.as_str()).collect();
+        rules
+            .iter()
+            .flat_map(|r| r.variables.iter())
+            .filter(|v| !outputs.contains(v.as_str()))
+            .cloned()
+            .collect()
     }
 
     /// 返回所有规则的输出变量名。
@@ -119,18 +141,15 @@ impl CalcEngine {
         self.rules.iter().map(|r| r.kks_calc.as_str()).collect()
     }
 
-    /// 返回所有规则需要的基础变量名（排除引擎自身产出的变量）。
+    /// 返回所有规则需要的基础变量名集合（排除引擎自身产出的变量），供运行期 O(1) 过滤。
+    pub fn required_base_variable_set(&self) -> &HashSet<String> {
+        &self.required_base_vars
+    }
+
+    /// 返回所有规则需要的基础变量名（排除引擎自身产出的变量，按字典序排序）。
     pub fn required_base_variables(&self) -> Vec<String> {
-        let outputs: HashSet<&str> = self.rules.iter().map(|r| r.kks_calc.as_str()).collect();
-        let mut base_vars: Vec<String> = self
-            .rules
-            .iter()
-            .flat_map(|r| r.variables.iter())
-            .filter(|v| !outputs.contains(v.as_str()))
-            .cloned()
-            .collect();
+        let mut base_vars: Vec<String> = self.required_base_vars.iter().cloned().collect();
         base_vars.sort();
-        base_vars.dedup();
         base_vars
     }
 
@@ -210,6 +229,12 @@ impl CalcEngine {
                             warn!(
                                 "[CalcEngine] 公式 '{}' (\"{}\") 求值失败: 类型错误: {}，输出默认值 {}",
                                 rule.kks_calc, rule.expression, msg, rule.default_value
+                            );
+                        }
+                        EvalError::InvalidFloat(val) => {
+                            warn!(
+                                "[CalcEngine] 公式 '{}' (\"{}\") 求值失败: 非法浮点值 ({})，输出默认值 {}",
+                                rule.kks_calc, rule.expression, val, rule.default_value
                             );
                         }
                     }
@@ -298,6 +323,10 @@ impl CalcEngine {
     ///
     /// 同时检测自引用（kks_calc 出现在自身表达式的变量列表里）。
     fn compile_rule(rule: &CalcRule) -> Result<CompiledRule, String> {
+        if rule.kks_calc.trim().is_empty() {
+            return Err("输出变量名 kks_calc 不能为空".to_string());
+        }
+
         let data_type = normalize_data_type(&rule.data_type).ok_or_else(|| {
             format!(
                 "未知 data_type '{}': 仅支持 uint/u32/uint32、bool/boolean、float/f32、double/f64",
@@ -818,5 +847,38 @@ mod tests {
         assert_eq!(outputs.get("B"), Some(&false));
         assert_eq!(outputs.get("A"), Some(&false));
         assert_eq!(outputs.get("constant"), Some(&true));
+    }
+
+    #[test]
+    fn engine_skips_empty_or_whitespace_kks_calc() {
+        let engine = CalcEngine::new(vec![
+            make_rule("", "uint", "1", 0.0),
+            make_rule("   ", "float", "a + 1", 0.0),
+            make_rule("ok", "uint", "a + 1", 0.0),
+        ])
+        .unwrap();
+        assert_eq!(engine.output_names(), vec!["ok"]);
+        assert!(engine.required_base_variable_set().contains("a"));
+    }
+
+    #[test]
+    fn engine_non_finite_comparison_falls_back_with_invalid_quality() {
+        let engine = CalcEngine::new(vec![
+            make_rule("cmp_nan", "bool", "x > 0", 0.0),
+            make_rule("if_nan", "uint", "IF(x, 1, 2)", 9.0),
+            make_rule("inf_eq", "bool", "(1.0e308 * 2.0) == (1.0e308 * 2.0)", 0.0),
+        ])
+        .unwrap();
+        let values = vars(&[("x", float(f64::NAN))]);
+        let validity = HashMap::from([("x".to_string(), true)]);
+        let results: HashMap<_, _> = engine
+            .run_cycle_with_quality(&values, &validity)
+            .into_iter()
+            .map(|(k, v, ok)| (k, (v, ok)))
+            .collect();
+
+        assert_eq!(results.get("cmp_nan"), Some(&(Value::Bool(false), false)));
+        assert_eq!(results.get("if_nan"), Some(&(Value::UInt(9), false)));
+        assert_eq!(results.get("inf_eq"), Some(&(Value::Bool(false), false)));
     }
 }

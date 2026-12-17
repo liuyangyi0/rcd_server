@@ -125,15 +125,16 @@ impl Session {
 
     /// Check whether this session has timed out and return the appropriate error if it has.
     pub(crate) fn validate_timed_out(&self) -> Result<(), StatusCode> {
-        let elapsed = Instant::now() - **self.last_service_request.load();
-
-        self.last_service_request.store(Arc::new(Instant::now()));
+        let now = Instant::now();
+        let last = **self.last_service_request.load();
+        let elapsed = now.saturating_duration_since(last);
 
         if self.session_timeout < elapsed {
             // This will eventually be collected by the timeout monitor.
             error!("Session has timed out because too much time has elapsed between service calls - elapsed time = {}ms", elapsed.as_millis());
             Err(StatusCode::BadSessionIdInvalid)
         } else {
+            self.last_service_request.store(Arc::new(now));
             Ok(())
         }
     }
@@ -189,6 +190,11 @@ impl Session {
 
     pub(crate) fn close(&mut self) {
         self.is_closed = true;
+    }
+
+    /// Return whether this session has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.is_closed
     }
 
     /// Get the session ID of this session, this is known to the client, and is what they
@@ -329,5 +335,95 @@ impl Session {
     /// Get the security policy URI of this session.
     pub fn security_policy_uri(&self) -> &str {
         &self.security_policy_uri
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use opcua_types::{
+        ApplicationDescription, ByteString, MessageSecurityMode, NodeId, StatusCode, UAString,
+    };
+
+    use crate::{
+        diagnostics::NamespaceMetadata, identity_token::IdentityToken,
+        node_manager::memory::simple_node_manager, ServerBuilder,
+    };
+
+    use super::Session;
+
+    fn make_test_session(timeout_ms: u64) -> Session {
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_session_instance_test_{}",
+            std::process::id()
+        ));
+        let (_server, handle) = ServerBuilder::new_anonymous("session-instance-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:session-instance-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build");
+
+        Session::create(
+            handle.info(),
+            NodeId::new(0, 1u32),
+            1,
+            timeout_ms,
+            65536,
+            65536,
+            UAString::from("opc.tcp://127.0.0.1:4840/"),
+            "http://opcfoundation.org/UA/SecurityPolicy#None".to_owned(),
+            IdentityToken::None,
+            None,
+            ByteString::null(),
+            UAString::from("test-session"),
+            ApplicationDescription::default(),
+            MessageSecurityMode::None,
+        )
+    }
+
+    #[tokio::test]
+    async fn validate_timed_out_does_not_resurrect_expired_session() {
+        let session = make_test_session(20);
+        let expired_last = Instant::now() - Duration::from_millis(100);
+        session.last_service_request.store(Arc::new(expired_last));
+        let expected_deadline = session.deadline();
+
+        // First call sees the expired session and must NOT refresh last_service_request.
+        assert_eq!(
+            session.validate_timed_out(),
+            Err(StatusCode::BadSessionIdInvalid)
+        );
+        assert_eq!(session.deadline(), expected_deadline);
+
+        // Second call must STILL report expired instead of succeeding on a resurrected session.
+        assert_eq!(
+            session.validate_timed_out(),
+            Err(StatusCode::BadSessionIdInvalid)
+        );
+        assert_eq!(session.deadline(), expected_deadline);
+    }
+
+    #[tokio::test]
+    async fn validate_timed_out_refreshes_active_session() {
+        let session = make_test_session(5_000);
+        let earlier = Instant::now() - Duration::from_millis(50);
+        session.last_service_request.store(Arc::new(earlier));
+        let before_deadline = session.deadline();
+
+        assert_eq!(session.validate_timed_out(), Ok(()));
+        assert!(session.deadline() > before_deadline);
     }
 }

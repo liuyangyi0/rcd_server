@@ -477,7 +477,7 @@ impl MessageHandler {
         };
         match self
             .subscriptions
-            .enqueue_publish_request(data.session_id, &now, now_instant, req)
+            .enqueue_publish_request(data.session_id, &now, now_instant, req, &self.info)
         {
             Ok(_) => HandleMessageResult::PublishResponse(PendingPublishRequest {
                 request_id: data.request_id,

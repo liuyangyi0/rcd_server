@@ -9,11 +9,12 @@ import (
 type CatalogConflictKind string
 
 const (
-	ConflictDuplicateNode   CatalogConflictKind = "DuplicateNode"
-	ConflictCrossGroup      CatalogConflictKind = "CrossGroupDuplicate"
-	ConflictTypeMismatch    CatalogConflictKind = "TypeMismatch"
-	ConflictMethodSignature CatalogConflictKind = "MethodSignature"
-	ConflictCommandVariable CatalogConflictKind = "CommandVariable"
+	ConflictDuplicateNode    CatalogConflictKind = "DuplicateNode"
+	ConflictCrossGroup       CatalogConflictKind = "CrossGroupDuplicate"
+	ConflictTypeMismatch     CatalogConflictKind = "TypeMismatch"
+	ConflictMethodSignature  CatalogConflictKind = "MethodSignature"
+	ConflictCommandVariable  CatalogConflictKind = "CommandVariable"
+	ConflictUpstreamRejected CatalogConflictKind = "UpstreamRejected"
 )
 
 type CatalogConflictDetail struct {
@@ -78,8 +79,10 @@ func BuildCatalogUnion(catalogs []SourceCatalog) (CatalogUnion, error) {
 		nodes := append([]CatalogNode(nil), catalog.Nodes...)
 		sort.SliceStable(nodes, func(i, j int) bool { return nodes[i].Key.Identifier < nodes[j].Key.Identifier })
 		for _, node := range nodes {
-			identifier := strings.TrimSpace(node.Key.Identifier)
-			if identifier == "" {
+			// OPC UA string NodeId 的空格是标识符的一部分。只用 TrimSpace
+			// 判断标识符是否为空，目录键和上级兼容节点必须保留原值。
+			identifier := node.Key.Identifier
+			if strings.TrimSpace(identifier) == "" {
 				markConflict(&result, CatalogConflictDetail{
 					Kind: ConflictDuplicateNode, GroupID: catalog.GroupID,
 					SourceIDs: []string{catalog.SourceID}, Message: "empty node identifier",

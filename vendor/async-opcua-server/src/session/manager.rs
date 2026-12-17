@@ -30,6 +30,18 @@ pub(super) fn next_session_id() -> (NodeId, u32) {
     (NodeId::new(1, session_id), session_id)
 }
 
+fn revise_session_timeout_ms(requested_session_timeout: f64, max_session_timeout_ms: u64) -> u64 {
+    if !requested_session_timeout.is_finite() || requested_session_timeout <= 0.0 {
+        return max_session_timeout_ms;
+    }
+    let requested_ms = requested_session_timeout.floor() as u64;
+    if requested_ms == 0 {
+        max_session_timeout_ms
+    } else {
+        max_session_timeout_ms.min(requested_ms)
+    }
+}
+
 /// Manages all sessions on the server.
 pub struct SessionManager {
     sessions: HashMap<NodeId, Arc<RwLock<Session>>>,
@@ -111,11 +123,10 @@ impl SessionManager {
             None
         };
 
-        let session_timeout = self
-            .info
-            .config
-            .max_session_timeout_ms
-            .min(request.requested_session_timeout.floor() as u64);
+        let session_timeout = revise_session_timeout_ms(
+            request.requested_session_timeout,
+            self.info.config.max_session_timeout_ms,
+        );
         let max_request_message_size = self.info.config.limits.max_message_size as u32;
 
         let server_signature = if let Some(ref pkey) = self.info.server_pkey {
@@ -169,7 +180,7 @@ impl SessionManager {
             .set_current_session_count(self.sessions.len() as u32);
         self.info.diagnostics.inc_session_count();
 
-        self.notify.notify_waiters();
+        self.notify.notify_one();
 
         Ok(CreateSessionResponse {
             response_header: ResponseHeader::new_good(&request.request_header),
@@ -319,6 +330,9 @@ pub(crate) async fn activate_session(
 
         let (endpoint_url, session_nonce) = {
             let session = trace_read_lock!(session_lck);
+            if session.is_closed() {
+                return Err(StatusCode::BadSessionClosed);
+            }
             session.validate_timed_out()?;
 
             let endpoint_url = session.endpoint_url().to_string();
@@ -359,6 +373,11 @@ pub(crate) async fn activate_session(
     let (server_nonce, session_id) = {
         let mut session = trace_write_lock!(session_lck);
 
+        if session.is_closed() {
+            return Err(StatusCode::BadSessionClosed);
+        }
+        session.validate_timed_out()?;
+
         if !session.is_activated() && session.secure_channel_id() != secure_channel_id {
             error!("activate session, rejected secure channel id {} for inactive session does not match one used to create session, {}", secure_channel_id, session.secure_channel_id());
             return Err(StatusCode::BadSecureChannelIdInvalid);
@@ -398,4 +417,188 @@ pub(crate) async fn activate_session(
         results: None,
         diagnostic_infos: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use opcua_core::{
+        comms::secure_channel::{Role, SecureChannel},
+        sync::RwLock,
+    };
+    use opcua_crypto::CertificateStore;
+    use opcua_types::{
+        ActivateSessionRequest, AnonymousIdentityToken, CreateSessionRequest, Error,
+        ExtensionObject, NodeId, RequestHeader, StatusCode, UAString, UserTokenPolicy,
+        UserTokenType,
+    };
+    use tokio::sync::Notify;
+
+    use crate::{
+        authenticator::AuthManager, diagnostics::NamespaceMetadata,
+        identity_token::POLICY_ID_ANONYMOUS, node_manager::memory::simple_node_manager,
+        session::message_handler::MessageHandler, ServerBuilder, ServerEndpoint,
+    };
+
+    use super::{activate_session, revise_session_timeout_ms, SessionManager};
+
+    #[test]
+    fn revise_session_timeout_normalizes_non_positive_and_non_finite() {
+        assert_eq!(revise_session_timeout_ms(0.0, 60_000), 60_000);
+        assert_eq!(revise_session_timeout_ms(-100.0, 60_000), 60_000);
+        assert_eq!(revise_session_timeout_ms(f64::NAN, 60_000), 60_000);
+        assert_eq!(revise_session_timeout_ms(f64::INFINITY, 60_000), 60_000);
+        assert_eq!(revise_session_timeout_ms(f64::NEG_INFINITY, 60_000), 60_000);
+        assert_eq!(revise_session_timeout_ms(0.5, 60_000), 60_000);
+        assert_eq!(revise_session_timeout_ms(1_500.9, 60_000), 1_500);
+        assert_eq!(revise_session_timeout_ms(120_000.0, 60_000), 60_000);
+    }
+
+    #[tokio::test]
+    async fn create_session_revised_timeout_matches_session_timeout_for_zero_and_nan() {
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_session_mgr_timeout_test_{}",
+            std::process::id()
+        ));
+        let (_server, handle) = ServerBuilder::new_anonymous("session-mgr-timeout-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(&pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:session-mgr-timeout-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build");
+
+        let cert_store = Arc::new(RwLock::new(CertificateStore::new(&pki_dir)));
+        let mut channel = SecureChannel::new(
+            cert_store.clone(),
+            Role::Server,
+            Arc::new(RwLock::new(handle.info().initial_encoding_context())),
+        );
+        let mut mgr = SessionManager::new(handle.info().clone(), Arc::new(Notify::new()));
+        let expected_max = handle.info().config.max_session_timeout_ms as f64;
+
+        for bad_timeout in [0.0, -50.0, f64::NAN] {
+            let req = CreateSessionRequest {
+                endpoint_url: handle.info().base_endpoint().into(),
+                requested_session_timeout: bad_timeout,
+                ..Default::default()
+            };
+            let resp = mgr
+                .create_session(&mut channel, &cert_store, &req)
+                .expect("create_session should normalize invalid timeout");
+            assert_eq!(resp.revised_session_timeout, expected_max);
+        }
+    }
+
+    struct ClosingDuringAuth {
+        session_mgr: RwLock<Option<(Arc<RwLock<SessionManager>>, NodeId)>>,
+    }
+
+    #[async_trait]
+    impl AuthManager for ClosingDuringAuth {
+        async fn authenticate_anonymous_token(
+            &self,
+            _endpoint: &ServerEndpoint,
+        ) -> Result<(), Error> {
+            // Simulate concurrent session expiry/closure while authentication is in flight.
+            if let Some((mgr, id)) = self.session_mgr.read().clone() {
+                mgr.write().expire_session(&id);
+            }
+            Ok(())
+        }
+
+        fn user_token_policies(&self, _endpoint: &ServerEndpoint) -> Vec<UserTokenPolicy> {
+            vec![UserTokenPolicy {
+                policy_id: UAString::from(POLICY_ID_ANONYMOUS),
+                token_type: UserTokenType::Anonymous,
+                issued_token_type: UAString::null(),
+                issuer_endpoint_url: UAString::null(),
+                security_policy_uri: UAString::null(),
+            }]
+        }
+    }
+
+    #[tokio::test]
+    async fn activate_session_rejects_session_closed_during_authentication() {
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_session_activate_race_test_{}",
+            std::process::id()
+        ));
+        let auth = Arc::new(ClosingDuringAuth {
+            session_mgr: RwLock::new(None),
+        });
+        let (_server, handle) = ServerBuilder::new_anonymous("session-activate-race-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(&pki_dir)
+            .create_sample_keypair(false)
+            .with_authenticator(auth.clone())
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:session-activate-race-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ))
+            .build()
+            .expect("test server should build");
+
+        let cert_store = Arc::new(RwLock::new(CertificateStore::new(&pki_dir)));
+        let mut channel = SecureChannel::new(
+            cert_store.clone(),
+            Role::Server,
+            Arc::new(RwLock::new(handle.info().initial_encoding_context())),
+        );
+        channel.set_secure_channel_id(42);
+        let mgr = Arc::new(RwLock::new(SessionManager::new(
+            handle.info().clone(),
+            Arc::new(Notify::new()),
+        )));
+
+        let create_req = CreateSessionRequest {
+            endpoint_url: handle.info().base_endpoint().into(),
+            requested_session_timeout: 5_000.0,
+            ..Default::default()
+        };
+        let created = mgr
+            .write()
+            .create_session(&mut channel, &cert_store, &create_req)
+            .expect("session creation should succeed");
+        let session_arc = mgr
+            .read()
+            .find_by_token(&created.authentication_token)
+            .expect("session must exist");
+
+        *auth.session_mgr.write() = Some((mgr.clone(), created.session_id.clone()));
+
+        let mut handler = MessageHandler::new(
+            handle.info().clone(),
+            handle.node_managers().clone(),
+            handle.subscriptions().clone(),
+        );
+        let activate_req = ActivateSessionRequest {
+            request_header: RequestHeader {
+                authentication_token: created.authentication_token,
+                ..Default::default()
+            },
+            user_identity_token: ExtensionObject::from_message(AnonymousIdentityToken {
+                policy_id: POLICY_ID_ANONYMOUS.into(),
+            }),
+            ..Default::default()
+        };
+
+        let result = activate_session(&mgr, &mut channel, &activate_req, &mut handler).await;
+        assert_eq!(result, Err(StatusCode::BadSessionClosed));
+        assert!(session_arc.read().is_closed());
+        assert!(!session_arc.read().is_activated());
+    }
 }

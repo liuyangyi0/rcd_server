@@ -6,10 +6,10 @@
 //! 3. 为每个串口启动独立的通信线程（轮询采集 + 命令下发）。
 //! 4. 启动 OPC UA 服务器，将采集数据发布为变量节点。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -31,23 +31,22 @@ use rcd_server::runtime_cache::LatestStatusCache;
 use rcd_server::serial::manager::SerialConfig;
 use rcd_server::serial::port_config::SerialPortConfig;
 use rcd_server::serial::worker::spawn_serial_worker;
-use rcd_server::server::opcua::{command_pending_timeout, run_opcua_server};
+use rcd_server::server::opcua::{
+    command_pending_timeout, run_opcua_server, MAX_COMMAND_QUEUE_DEPTH,
+};
 
 // ============================================================
 //  程序入口
 // ============================================================
 
-#[tokio::main]
-async fn main() -> tokio::io::Result<()> {
-    // 必须在初始化文件 logger 和打开串口之前加锁，避免第二个实例扰乱
-    // rCURRENT 日志、抢占串口或短暂创建一套重复 worker。
+fn main() -> io::Result<()> {
+    // 必须在初始化文件 logger、构建 tokio runtime 和打开串口之前加锁，
+    // 且必须持有到 runtime 退出完毕之后再释放，避免重启后的第二个实例在旧
+    // blocking 串口线程尚未释放端口时抢先启动或扰乱 rCURRENT 日志。
     let _instance_lock = match InstanceLock::acquire() {
         Ok(lock) => lock,
         Err(error) => {
-            let message = format!(
-                "无法获取单实例锁，程序可能已在运行: pid={} error={error}",
-                std::process::id()
-            );
+            let message = format_instance_lock_error(std::process::id(), &error);
             logging::write_startup_failure(&message);
             eprintln!("[程序启动失败] {message}");
             return Err(error);
@@ -63,7 +62,13 @@ async fn main() -> tokio::io::Result<()> {
         std::env::current_exe().ok(),
     );
 
-    let result = run_server().await;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let result = runtime.block_on(run_server());
+    runtime.shutdown_timeout(Duration::from_secs(3));
+
     match &result {
         Ok(()) => info!("[程序退出] pid={} reason=normal", std::process::id()),
         Err(error) => error!(
@@ -73,21 +78,74 @@ async fn main() -> tokio::io::Result<()> {
         ),
     }
     log::logger().flush();
+    drop(_logger);
+    drop(_instance_lock);
     result
 }
 
-async fn run_server() -> tokio::io::Result<()> {
-    // 全局取消信号：Ctrl+C / 服务器异常退出时通知所有子任务
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> bool {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {
+                info!("收到 Ctrl+C，开始优雅退出");
+                true
+            }
+            Err(e) => {
+                warn!("注册 Ctrl+C 处理器失败: {}", e);
+                std::future::pending::<bool>().await
+            }
+        }
+    };
+
+    let sigterm = async {
+        match signal(SignalKind::terminate()) {
+            Ok(mut sig) => {
+                if sig.recv().await.is_some() {
+                    info!("收到 SIGTERM，开始优雅退出");
+                    true
+                } else {
+                    std::future::pending::<bool>().await
+                }
+            }
+            Err(e) => {
+                warn!("注册 SIGTERM 处理器失败: {}", e);
+                std::future::pending::<bool>().await
+            }
+        }
+    };
+
+    tokio::select! {
+        should_cancel = ctrl_c => should_cancel,
+        should_cancel = sigterm => should_cancel,
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> bool {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => {
+            info!("收到 Ctrl+C，开始优雅退出");
+            true
+        }
+        Err(e) => {
+            warn!("注册 Ctrl+C 处理器失败: {}", e);
+            false
+        }
+    }
+}
+
+async fn run_server() -> io::Result<()> {
+    // 全局取消信号：Ctrl+C / SIGTERM / 服务器异常退出时通知所有子任务
     let cancel = CancellationToken::new();
     {
         let c = cancel.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_err() {
-                warn!("注册 Ctrl+C 处理器失败");
-                return;
+            if wait_for_shutdown_signal().await {
+                c.cancel();
             }
-            info!("收到 Ctrl+C，开始优雅退出");
-            c.cancel();
         });
     }
 
@@ -96,7 +154,9 @@ async fn run_server() -> tokio::io::Result<()> {
     let latest_status_cache = LatestStatusCache::new();
 
     // 加载配置
-    let software_config = config::init_config().expect("加载配置文件失败");
+    let software_config = config::init_config().map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("加载配置文件失败: {e}"))
+    })?;
     let opcua_advertised_host = software_config
         .server
         .opcua_advertised_host()
@@ -108,7 +168,9 @@ async fn run_server() -> tokio::io::Result<()> {
 
     // 加载计算引擎：配置异常时降级为空引擎，不终止服务
     let calc_engine = {
-        let config_dir = config::config_dir().expect("获取配置目录失败");
+        let config_dir = config::config_dir().map_err(|e| {
+            io::Error::new(io::ErrorKind::NotFound, format!("获取配置目录失败: {e}"))
+        })?;
         let calc_path = config_dir.join("calc.toml");
         let calc_config = load_calc_config(&calc_path).unwrap_or_else(|e| {
             error!("[CalcEngine] 加载计算规则失败: {}，以空规则启动", e);
@@ -227,11 +289,7 @@ struct InstanceLock {
 
 impl InstanceLock {
     fn acquire() -> io::Result<Self> {
-        let exe = std::env::current_exe()?;
-        let lock_path = exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(".rcd_server.lock");
+        let lock_path = config::runtime_base_dir()?.join(".rcd_server.lock");
         Self::acquire_at(&lock_path)
     }
 
@@ -260,7 +318,45 @@ impl InstanceLock {
     }
 }
 
+fn format_instance_lock_error(pid: u32, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        format!("无法获取单实例锁，程序可能已在运行: pid={pid} error={error}")
+    } else {
+        format!(
+            "无法获取单实例锁（I/O 错误）: pid={pid} kind={:?} error={error}",
+            error.kind()
+        )
+    }
+}
+
+fn run_with_panic_reentrancy_guard(
+    in_hook: &std::cell::Cell<bool>,
+    primary: impl FnOnce(),
+    fallback: impl FnOnce(),
+) {
+    if in_hook.replace(true) {
+        fallback();
+        return;
+    }
+
+    struct ResetGuard<'a>(&'a std::cell::Cell<bool>);
+    impl Drop for ResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    let _guard = ResetGuard(in_hook);
+    primary();
+}
+
 fn install_panic_hook() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+    }
+
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         let thread = std::thread::current();
@@ -280,20 +376,39 @@ fn install_panic_hook() {
             .location()
             .map(|location| (location.file(), location.line(), location.column()))
             .unwrap_or(("unknown", 0, 0));
-        let backtrace = std::backtrace::Backtrace::force_capture();
 
-        error!(
-            "[程序Panic] pid={} thread={:?} location={}:{}:{} message={:?} backtrace={}",
-            std::process::id(),
-            thread_name,
-            file,
-            line,
-            column,
-            message,
-            backtrace,
-        );
-        // BufferAndFlush 模式下显式刷新，尽量在进程结束前落盘。
-        log::logger().flush();
+        IN_PANIC_HOOK.with(|in_hook| {
+            run_with_panic_reentrancy_guard(
+                in_hook,
+                || {
+                    let backtrace = std::backtrace::Backtrace::force_capture();
+                    error!(
+                        "[程序Panic] pid={} thread={:?} location={}:{}:{} message={:?} backtrace={}",
+                        std::process::id(),
+                        thread_name,
+                        file,
+                        line,
+                        column,
+                        message,
+                        backtrace,
+                    );
+                    // BufferAndFlush 模式下显式刷新，尽量在进程结束前落盘。
+                    log::logger().flush();
+                },
+                || {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[程序Panic重入] pid={} thread={:?} location={}:{}:{} message={:?}",
+                        std::process::id(),
+                        thread_name,
+                        file,
+                        line,
+                        column,
+                        message,
+                    );
+                },
+            );
+        });
         default_hook(panic_info);
     }));
 }
@@ -332,7 +447,7 @@ async fn init_serial_ports(
     cancel: CancellationToken,
 ) -> io::Result<(
     Vec<SerialPortConfig>,
-    Vec<mpsc::Sender<Command>>,
+    Vec<mpsc::SyncSender<Command>>,
     Vec<JoinHandle<()>>,
 )> {
     // 1. 扫描 CSV 并按串口号聚合
@@ -356,7 +471,7 @@ async fn init_serial_ports(
     let mut handles = Vec::with_capacity(serial_port_configs.len());
 
     for port_config in &serial_port_configs {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_COMMAND_QUEUE_DEPTH);
         txs.push(tx);
 
         system_state.add_port(port_config.to_runtime_state());
@@ -391,25 +506,81 @@ fn load_and_group_csv_configs() -> io::Result<Vec<SerialPortConfig>> {
     let config_dir =
         config::config_dir().map_err(|e| io::Error::new(io::ErrorKind::NotFound, e.to_string()))?;
 
-    let csv_files = file_scanner::read_and_process_files(&config_dir, r"^rcd.*\.csv$")?;
+    let mut csv_files = file_scanner::read_and_process_files(&config_dir, r"^rcd.*\.csv$")?;
+    csv_files.sort();
 
-    let mut configs: HashMap<String, SerialPortConfig> = HashMap::new();
-
-    for file in &csv_files {
-        match csv_parser::parse_csv(file) {
-            Ok((conf, recs)) => {
-                let device = DeviceConfig::new(conf.clone(), recs);
-                configs
-                    .entry(conf.com.clone())
-                    .or_insert_with(|| SerialPortConfig::from_csv_config(&conf))
-                    .devices
-                    .push(device);
-            }
+    let mut parsed_entries = Vec::with_capacity(csv_files.len());
+    for file in csv_files {
+        match csv_parser::parse_csv(&file) {
+            Ok((conf, recs)) => parsed_entries.push((file, conf, recs)),
             Err(e) => warn!("解析 CSV {:?} 失败: {}", file, e),
         }
     }
 
-    Ok(configs.into_values().collect())
+    group_and_validate_csv_configs(parsed_entries)
+}
+
+/// 按串口号聚合 CSV 设备配置并执行一致性校验，同时保证串口和设备顺序确定。
+fn group_and_validate_csv_configs(
+    mut entries: Vec<(PathBuf, csv_parser::Config, Vec<csv_parser::Record>)>,
+) -> io::Result<Vec<SerialPortConfig>> {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut configs: BTreeMap<String, SerialPortConfig> = BTreeMap::new();
+    let mut port_sources: HashMap<String, PathBuf> = HashMap::new();
+    let mut device_sources: HashMap<(String, u8), PathBuf> = HashMap::new();
+
+    for (file, conf, recs) in entries {
+        if let Some(existing) = configs.get(&conf.com) {
+            let first_file = &port_sources[&conf.com];
+            if existing.baud_rate != conf.baud_rate {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "串口 {} 配置冲突：波特率不一致（{} 来自 {:?}，{} 来自 {:?}）",
+                        conf.com, existing.baud_rate, first_file, conf.baud_rate, file
+                    ),
+                ));
+            }
+            if existing.is_special != conf.is_special {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "串口 {} 配置冲突：is_special 模式不一致（{} 来自 {:?}，{} 来自 {:?}）",
+                        conf.com, existing.is_special, first_file, conf.is_special, file
+                    ),
+                ));
+            }
+        } else {
+            port_sources.insert(conf.com.clone(), file.clone());
+            configs.insert(conf.com.clone(), SerialPortConfig::from_csv_config(&conf));
+        }
+
+        let dev_key = (conf.com.clone(), conf.device_id);
+        if let Some(prev_file) = device_sources.insert(dev_key, file.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "串口 {} 存在重复 device_id={}（{:?} 与 {:?}）",
+                    conf.com, conf.device_id, prev_file, file
+                ),
+            ));
+        }
+
+        let device = DeviceConfig::new(conf.clone(), recs);
+        configs
+            .get_mut(&conf.com)
+            .expect("串口条目已在前面创建")
+            .devices
+            .push(device);
+    }
+
+    let mut result: Vec<SerialPortConfig> = configs.into_values().collect();
+    for port in &mut result {
+        port.devices
+            .sort_by_key(|device| (device.config.com_index, device.config.device_id));
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -427,5 +598,186 @@ mod startup_tests {
 
         drop(first);
         InstanceLock::acquire_at(&path).expect("持有者退出后必须能重新获取锁");
+    }
+
+    #[test]
+    fn instance_lock_error_distinguishes_already_running_from_io_error() {
+        let already = io::Error::new(io::ErrorKind::AlreadyExists, "lock held");
+        let msg = format_instance_lock_error(1234, &already);
+        assert!(msg.contains("程序可能已在运行"));
+
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let msg = format_instance_lock_error(1234, &denied);
+        assert!(!msg.contains("程序可能已在运行"));
+        assert!(msg.contains("PermissionDenied"));
+        assert!(msg.contains("access denied"));
+    }
+
+    #[test]
+    fn panic_reentrancy_guard_uses_fallback_on_nested_entry_and_resets_after_unwind() {
+        let flag = std::cell::Cell::new(false);
+        let primary_runs = std::cell::Cell::new(0usize);
+        let fallback_runs = std::cell::Cell::new(0usize);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_panic_reentrancy_guard(
+                &flag,
+                || {
+                    primary_runs.set(primary_runs.get() + 1);
+                    // 模拟 logger 内部再次触发 panic hook。
+                    run_with_panic_reentrancy_guard(
+                        &flag,
+                        || {
+                            primary_runs.set(primary_runs.get() + 1);
+                        },
+                        || {
+                            fallback_runs.set(fallback_runs.get() + 1);
+                        },
+                    );
+                    panic!("logger panicked");
+                },
+                || {
+                    fallback_runs.set(fallback_runs.get() + 1);
+                },
+            );
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(primary_runs.get(), 1);
+        assert_eq!(fallback_runs.get(), 1);
+        assert!(
+            !flag.get(),
+            "展开后应重置重入标记，允许后续独立 panic 正常记录"
+        );
+    }
+
+    fn make_csv_header(
+        com: &str,
+        baud_rate: u32,
+        is_special: bool,
+        com_index: u8,
+        device_id: u8,
+    ) -> csv_parser::Config {
+        csv_parser::Config {
+            com: com.to_string(),
+            baud_rate,
+            is_special,
+            com_index,
+            device_id,
+            data_len: 8,
+            kks_prefix: String::new(),
+        }
+    }
+
+    #[test]
+    fn group_and_validate_csv_configs_sorts_ports_and_devices_deterministically() {
+        let entries = vec![
+            (
+                PathBuf::from("rcd_z.csv"),
+                make_csv_header("COM2", 9_600, false, 2, 12),
+                vec![],
+            ),
+            (
+                PathBuf::from("rcd_b.csv"),
+                make_csv_header("COM1", 19_200, true, 2, 20),
+                vec![],
+            ),
+            (
+                PathBuf::from("rcd_a.csv"),
+                make_csv_header("COM1", 19_200, true, 1, 10),
+                vec![],
+            ),
+            (
+                PathBuf::from("rcd_y.csv"),
+                make_csv_header("COM2", 9_600, false, 1, 12 - 1),
+                vec![],
+            ),
+        ];
+
+        let grouped = group_and_validate_csv_configs(entries).expect("合法配置应聚合成功");
+        let port_names: Vec<&str> = grouped.iter().map(|p| p.port_number.as_str()).collect();
+        assert_eq!(port_names, vec!["COM1", "COM2"]);
+
+        let com1_ids: Vec<u8> = grouped[0]
+            .devices
+            .iter()
+            .map(|d| d.config.device_id)
+            .collect();
+        let com2_ids: Vec<u8> = grouped[1]
+            .devices
+            .iter()
+            .map(|d| d.config.device_id)
+            .collect();
+        assert_eq!(com1_ids, vec![10, 20]);
+        assert_eq!(com2_ids, vec![11, 12]);
+    }
+
+    #[test]
+    fn group_and_validate_csv_configs_rejects_conflicting_port_params_and_duplicate_device_id() {
+        // 1. 同串口波特率冲突
+        let baud_conflict = vec![
+            (
+                PathBuf::from("rcd_1.csv"),
+                make_csv_header("COM1", 9_600, false, 1, 1),
+                vec![],
+            ),
+            (
+                PathBuf::from("rcd_2.csv"),
+                make_csv_header("COM1", 19_200, false, 2, 2),
+                vec![],
+            ),
+        ];
+        let err = group_and_validate_csv_configs(baud_conflict).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("波特率不一致"));
+
+        // 2. 同串口 is_special 冲突
+        let special_conflict = vec![
+            (
+                PathBuf::from("rcd_1.csv"),
+                make_csv_header("COM1", 9_600, false, 1, 1),
+                vec![],
+            ),
+            (
+                PathBuf::from("rcd_2.csv"),
+                make_csv_header("COM1", 9_600, true, 2, 2),
+                vec![],
+            ),
+        ];
+        let err = group_and_validate_csv_configs(special_conflict).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("is_special 模式不一致"));
+
+        // 3. 同串口重复 device_id
+        let dup_device = vec![
+            (
+                PathBuf::from("rcd_1.csv"),
+                make_csv_header("COM1", 9_600, false, 1, 5),
+                vec![],
+            ),
+            (
+                PathBuf::from("rcd_2.csv"),
+                make_csv_header("COM1", 9_600, false, 2, 5),
+                vec![],
+            ),
+        ];
+        let err = group_and_validate_csv_configs(dup_device).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("重复 device_id=5"));
+
+        // 4. 不同串口允许相同 device_id
+        let different_ports_same_id = vec![
+            (
+                PathBuf::from("rcd_1.csv"),
+                make_csv_header("COM1", 9_600, false, 1, 5),
+                vec![],
+            ),
+            (
+                PathBuf::from("rcd_2.csv"),
+                make_csv_header("COM2", 19_200, true, 1, 5),
+                vec![],
+            ),
+        ];
+        assert!(group_and_validate_csv_configs(different_ports_same_id).is_ok());
     }
 }

@@ -264,7 +264,8 @@ impl Subscription {
         match (self.state, tick_reason) {
             (SubscriptionState::Creating, _) => HandledState::Create3,
             (SubscriptionState::Normal, TickReason::ReceivePublishRequest)
-                if self.publishing_enabled || !self.publishing_enabled && !p.more_notifications =>
+                if !self.publishing_enabled
+                    || (self.publishing_enabled && !p.more_notifications) =>
             {
                 HandledState::Normal4
             }
@@ -432,6 +433,7 @@ impl Subscription {
                 UpdateStateAction::ReturnNotifications
             }
             HandledState::KeepAlive15 => {
+                self.reset_lifetime_counter();
                 self.start_publishing_timer();
                 self.reset_keep_alive_counter();
                 UpdateStateAction::ReturnKeepAlive
@@ -521,7 +523,7 @@ impl Subscription {
             UpdateStateAction::SubscriptionCreated => TickResult::None,
             UpdateStateAction::SubscriptionExpired => {
                 debug!("Subscription status change to closed / timeout");
-                self.monitored_items.clear();
+                self.notified_monitored_items.clear();
                 let notification = NotificationMessage::status_change(
                     self.sequence_number.next(),
                     DateTime::from(*now),
@@ -545,6 +547,10 @@ impl Subscription {
 
     pub(super) fn take_notification(&mut self) -> Option<NotificationMessage> {
         self.notifications.pop_front()
+    }
+
+    pub(super) fn clear_notifications(&mut self) {
+        self.notifications.clear();
     }
 
     pub(super) fn more_notifications(&self) -> bool {
@@ -928,11 +934,11 @@ mod tests {
         assert_eq!(sub.lifetime_counter, 79);
         assert_eq!(sub.keep_alive_counter, 1);
 
-        // Tick one more time to get a keep alive
+        // Tick one more time to get a keep alive (KeepAlive15 resets lifetime counter per Part 4 Table 92 #15)
         let (time, time_inst) = offset(start_dt, start, 3000);
         sub.tick(&time, time_inst, TickReason::TickTimerFired, true);
         assert_eq!(sub.state, SubscriptionState::KeepAlive);
-        assert_eq!(sub.lifetime_counter, 78);
+        assert_eq!(sub.lifetime_counter, 99);
         assert_eq!(sub.keep_alive_counter, 20);
         let notif = sub.take_notification().unwrap();
         let its = get_notifications(&notif);
@@ -940,20 +946,20 @@ mod tests {
         // The next sequence number...
         assert_eq!(notif.sequence_number, 3);
 
-        // Tick another 20 times to become late
+        // Tick another 19 times without publish requests to reach keep_alive_counter == 1
         for i in 0..19 {
             let (time, time_inst) = offset(start_dt, start, 3100 + i * 100);
             sub.tick(&time, time_inst, TickReason::TickTimerFired, false);
             assert_eq!(sub.state, SubscriptionState::KeepAlive);
-            assert_eq!(sub.lifetime_counter, (78 - i - 1) as u32);
+            assert_eq!(sub.lifetime_counter, (99 - i - 1) as u32);
         }
 
-        // Tick another 58 times to expire
-        for i in 0..58 {
+        // Tick another 79 times without publish requests to become Late and count down to 1
+        for i in 0..79 {
             let (time, time_inst) = offset(start_dt, start, 5100 + i * 100);
             sub.tick(&time, time_inst, TickReason::TickTimerFired, false);
             assert_eq!(sub.state, SubscriptionState::Late);
-            assert_eq!(sub.lifetime_counter, (58 - i) as u32);
+            assert_eq!(sub.lifetime_counter, (79 - i) as u32);
         }
         assert_eq!(sub.lifetime_counter, 1);
 
@@ -1024,5 +1030,111 @@ mod tests {
                 panic!("Wrong notification type");
             };
         }
+    }
+
+    #[test]
+    fn keep_alive_15_resets_lifetime_counter_for_healthy_idle_subscription() {
+        let mut sub = Subscription::new(1, true, Duration::from_millis(100), 6, 2, 1, 100, 1000);
+        let start = Instant::now();
+        let start_dt = Utc::now();
+        sub.last_time_publishing_interval_elapsed = start;
+
+        // Creating -> Normal
+        sub.tick(&start_dt, start, TickReason::TickTimerFired, true);
+        assert_eq!(sub.state, SubscriptionState::Normal);
+
+        // First publish interval sends initial keep-alive (IntervalElapsed7), setting first_message_sent = true.
+        let (time, time_inst) = offset(start_dt, start, 100);
+        sub.tick(&time, time_inst, TickReason::TickTimerFired, true);
+        assert_eq!(sub.state, SubscriptionState::Normal);
+        assert!(sub.first_message_sent);
+        assert!(sub.take_notification().is_some());
+
+        // Stay idle for 50 publishing intervals (>> max_lifetime_counter = 6) with queued PublishRequests.
+        let mut keep_alive_count = 0usize;
+        for step in 2..=52u64 {
+            let (time, time_inst) = offset(start_dt, start, step * 100);
+            sub.tick(&time, time_inst, TickReason::TickTimerFired, true);
+            assert_eq!(
+                sub.state,
+                SubscriptionState::KeepAlive,
+                "healthy idle subscription must not expire at step {step}"
+            );
+            if let Some(notif) = sub.take_notification() {
+                assert!(get_notifications(&notif).is_empty());
+                assert_eq!(sub.lifetime_counter, 5);
+                assert_eq!(sub.keep_alive_counter, 2);
+                keep_alive_count += 1;
+            }
+        }
+        assert!(keep_alive_count >= 20);
+    }
+
+    #[test]
+    fn normal_4_and_normal_5_transitions_follow_part4_table_92() {
+        use super::{HandledState, SubscriptionStateParams};
+
+        let mut sub = Subscription::new(1, true, Duration::from_millis(100), 10, 3, 1, 100, 1000);
+        sub.state = SubscriptionState::Normal;
+        sub.lifetime_counter = 4;
+
+        // Publishing enabled + more notifications -> Normal5
+        assert_eq!(
+            sub.get_state_transition(
+                TickReason::ReceivePublishRequest,
+                SubscriptionStateParams {
+                    notifications_available: false,
+                    more_notifications: true,
+                    publishing_req_queued: true,
+                },
+            ),
+            HandledState::Normal5
+        );
+        // Publishing enabled + no more notifications -> Normal4
+        assert_eq!(
+            sub.get_state_transition(
+                TickReason::ReceivePublishRequest,
+                SubscriptionStateParams {
+                    notifications_available: false,
+                    more_notifications: false,
+                    publishing_req_queued: true,
+                },
+            ),
+            HandledState::Normal4
+        );
+
+        // Publishing disabled -> Normal4 regardless of more_notifications
+        sub.publishing_enabled = false;
+        assert_eq!(
+            sub.get_state_transition(
+                TickReason::ReceivePublishRequest,
+                SubscriptionStateParams {
+                    notifications_available: false,
+                    more_notifications: true,
+                    publishing_req_queued: true,
+                },
+            ),
+            HandledState::Normal4
+        );
+        assert_eq!(
+            sub.get_state_transition(
+                TickReason::ReceivePublishRequest,
+                SubscriptionStateParams {
+                    notifications_available: false,
+                    more_notifications: false,
+                    publishing_req_queued: true,
+                },
+            ),
+            HandledState::Normal4
+        );
+
+        // Verify Normal5 actually resets lifetime counter during tick().
+        sub.publishing_enabled = true;
+        let now_dt = Utc::now();
+        let now_inst = Instant::now();
+        sub.enqueue_notification(NotificationMessage::keep_alive(1, DateTime::from(now_dt)));
+        assert_eq!(sub.lifetime_counter, 4);
+        sub.tick(&now_dt, now_inst, TickReason::ReceivePublishRequest, true);
+        assert_eq!(sub.lifetime_counter, 10);
     }
 }

@@ -2,31 +2,45 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"rcd_manager/internal/domain"
 )
+
+const defaultMaxSubscribers = 64
+
+var ErrTooManySubscribers = errors.New("too many active event subscribers")
 
 // Broker is a bounded best-effort invalidation stream. On subscriber overflow
 // it replaces queued detail with one resync event, so consumers never mistake a
 // dropped event for a complete state history.
 type Broker struct {
-	mu          sync.RWMutex
-	subscribers map[uint64]brokerSubscriber
-	nextID      atomic.Uint64
-	dropped     atomic.Uint64
-	clock       func() time.Time
-	closed      bool
+	mu             sync.RWMutex
+	subscribers    map[uint64]*brokerSubscriber
+	maxSubscribers int
+	nextID         atomic.Uint64
+	dropped        atomic.Uint64
+	clock          func() time.Time
+	closed         bool
 }
 
 type brokerSubscriber struct {
+	mu     sync.Mutex
 	events chan Event
 	cancel context.CancelFunc
+	closed bool
 }
 
 func NewBroker() *Broker {
-	return &Broker{subscribers: make(map[uint64]brokerSubscriber), clock: time.Now}
+	return &Broker{
+		subscribers:    make(map[uint64]*brokerSubscriber),
+		maxSubscribers: defaultMaxSubscribers,
+		clock:          time.Now,
+	}
 }
 
 func (b *Broker) Subscribe(ctx context.Context) (Subscription, error) {
@@ -35,11 +49,20 @@ func (b *Broker) Subscribe(ctx context.Context) (Subscription, error) {
 	if b.closed {
 		b.mu.Unlock()
 		cancel()
-		return Subscription{}, fmt.Errorf("event broker closed")
+		return Subscription{}, fmt.Errorf("event broker closed: %w", domain.ErrShuttingDown)
+	}
+	limit := b.maxSubscribers
+	if limit <= 0 {
+		limit = defaultMaxSubscribers
+	}
+	if len(b.subscribers) >= limit {
+		b.mu.Unlock()
+		cancel()
+		return Subscription{}, ErrTooManySubscribers
 	}
 	id := b.nextID.Add(1)
 	channel := make(chan Event, 64)
-	b.subscribers[id] = brokerSubscriber{events: channel, cancel: cancel}
+	b.subscribers[id] = &brokerSubscriber{events: channel, cancel: cancel}
 	b.mu.Unlock()
 	var once sync.Once
 	closeSubscription := func() {
@@ -48,7 +71,12 @@ func (b *Broker) Subscribe(ctx context.Context) (Subscription, error) {
 			b.mu.Lock()
 			if existing, ok := b.subscribers[id]; ok {
 				delete(b.subscribers, id)
-				close(existing.events)
+				existing.mu.Lock()
+				if !existing.closed {
+					existing.closed = true
+					close(existing.events)
+				}
+				existing.mu.Unlock()
 			}
 			b.mu.Unlock()
 		})
@@ -70,20 +98,27 @@ func (b *Broker) Publish(event Event) {
 		return
 	}
 	for _, subscriber := range b.subscribers {
-		select {
-		case subscriber.events <- event:
-		default:
-			b.dropped.Add(1)
-			// Remove one stale detail item and ask this consumer for a fresh query.
+		subscriber.mu.Lock()
+		if !subscriber.closed {
 			select {
-			case <-subscriber.events:
+			case subscriber.events <- event:
 			default:
-			}
-			select {
-			case subscriber.events <- Event{Type: "resync", Time: event.Time}:
-			default:
+				b.dropped.Add(1)
+				// Replace all queued detail items with one guaranteed resync event
+				// while holding subscriber.mu so concurrent Publish calls cannot
+				// steal the freed slot and drop resync.
+				for {
+					select {
+					case <-subscriber.events:
+					default:
+						goto drained
+					}
+				}
+			drained:
+				subscriber.events <- Event{Type: "resync", Time: event.Time}
 			}
 		}
+		subscriber.mu.Unlock()
 	}
 }
 
@@ -103,7 +138,12 @@ func (b *Broker) Close() {
 	b.closed = true
 	for id, subscriber := range b.subscribers {
 		delete(b.subscribers, id)
+		subscriber.mu.Lock()
+		if !subscriber.closed {
+			subscriber.closed = true
+			close(subscriber.events)
+		}
+		subscriber.mu.Unlock()
 		subscriber.cancel()
-		close(subscriber.events)
 	}
 }

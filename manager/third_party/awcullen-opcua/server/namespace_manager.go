@@ -62,11 +62,15 @@ func (m *NamespaceManager) Len() int {
 	return len(m.namespaces)
 }
 
-// NamespaceUris returns the namespace table of the server.
+const maxHierarchyTraversalDepth = 64
+
+// NamespaceUris returns a copy of the namespace table of the server.
 func (m *NamespaceManager) NamespaceUris() []string {
 	m.RLock()
 	defer m.RUnlock()
-	return m.namespaces
+	res := make([]string, len(m.namespaces))
+	copy(res, m.namespaces)
+	return res
 }
 
 // FindNode returns the node with the given NodeID from the namespace.
@@ -189,7 +193,17 @@ func (m *NamespaceManager) FindVariantType(dataType ua.NodeID) byte {
 	}
 	m.RUnlock()
 	t := dataType
-	for {
+	visited := make(map[ua.NodeID]struct{}, 8)
+	for depth := 0; depth < maxHierarchyTraversalDepth; depth++ {
+		if t == nil {
+			vt = ua.VariantTypeNull
+			goto exit
+		}
+		if _, seen := visited[t]; seen {
+			vt = ua.VariantTypeNull
+			goto exit
+		}
+		visited[t] = struct{}{}
 		switch t {
 		case ua.DataTypeIDBoolean:
 			vt = ua.VariantTypeBoolean
@@ -269,12 +283,10 @@ func (m *NamespaceManager) FindVariantType(dataType ua.NodeID) byte {
 		case ua.DataTypeIDEnumeration:
 			vt = ua.VariantTypeInt32 // enum?
 			goto exit
-		case nil:
-			vt = ua.VariantTypeNull
-			goto exit
 		}
 		t = m.FindSuperType(t)
 	}
+	vt = ua.VariantTypeNull
 exit:
 	m.Lock()
 	m.variantTypeMap[dataType] = vt
@@ -402,14 +414,33 @@ func (m *NamespaceManager) AddNode(node Node) error {
 func (m *NamespaceManager) DeleteNodes(nodes []Node, deleteChildren bool) error {
 	m.Lock()
 	defer m.Unlock()
-	children := []Node{}
-	for _, node := range nodes {
-		children = append(children, m.GetChildren(node, m.namespaces, hasChildandSubtypes)...)
+	deleted := make(map[ua.NodeID]struct{}, len(nodes))
+	if deleteChildren {
+		children := []Node{}
+		for _, node := range nodes {
+			if node == nil {
+				continue
+			}
+			children = append(children, m.getChildrenLocked(node, m.namespaces, hasChildandSubtypes)...)
+		}
+		for _, node := range children {
+			id := node.NodeID()
+			if _, done := deleted[id]; done {
+				continue
+			}
+			deleted[id] = struct{}{}
+			m.deleteNodeandInverseReferences(node, m.namespaces)
+		}
 	}
-	for _, node := range children {
-		m.deleteNodeandInverseReferences(node, m.namespaces)
-	}
 	for _, node := range nodes {
+		if node == nil {
+			continue
+		}
+		id := node.NodeID()
+		if _, done := deleted[id]; done {
+			continue
+		}
+		deleted[id] = struct{}{}
 		m.deleteNodeandInverseReferences(node, m.namespaces)
 	}
 	return nil
@@ -450,15 +481,31 @@ func (m *NamespaceManager) DeleteNode(node Node, deleteChildren bool) error {
 
 // GetSubTypes traverses the tree to get all target nodes with HasSubtype reference type.
 func (m *NamespaceManager) GetSubTypes(node Node) []Node {
+	if node == nil {
+		return []Node{}
+	}
+	m.RLock()
+	defer m.RUnlock()
 	children := []Node{}
+	visited := map[ua.NodeID]struct{}{node.NodeID(): {}}
 	queue := deque.Deque[Node]{}
 	queue.PushBack(node)
 	for queue.Len() > 0 {
-		node := queue.PopFront()
-		for _, r := range node.References() {
+		curr := queue.PopFront()
+		for _, r := range curr.References() {
 			if !r.IsInverse && r.ReferenceTypeID == ua.ReferenceTypeIDHasSubtype {
-				queue.PushBack(node)
-				children = append(children, node)
+				targetID := ua.ToNodeID(r.TargetID, m.namespaces)
+				if targetID == nil {
+					continue
+				}
+				if _, seen := visited[targetID]; seen {
+					continue
+				}
+				if target, ok := m.nodes[targetID]; ok {
+					visited[targetID] = struct{}{}
+					queue.PushBack(target)
+					children = append(children, target)
+				}
 			}
 		}
 	}
@@ -467,22 +514,36 @@ func (m *NamespaceManager) GetSubTypes(node Node) []Node {
 
 // GetChildren traverses the tree to get all target nodes with the given reference types.
 func (m *NamespaceManager) GetChildren(node Node, uris []string, withRefTypes []ua.NodeID) []Node {
-	children := []Node{}
-	type queuedItem struct {
-		Node    Node
-		Visited bool
+	m.RLock()
+	defer m.RUnlock()
+	return m.getChildrenLocked(node, uris, withRefTypes)
+}
+
+func (m *NamespaceManager) getChildrenLocked(node Node, uris []string, withRefTypes []ua.NodeID) []Node {
+	if node == nil {
+		return []Node{}
 	}
-	queue := deque.Deque[queuedItem]{}
-	queue.PushBack(queuedItem{node, false})
+	if uris == nil {
+		uris = m.namespaces
+	}
+	children := []Node{}
+	visited := map[ua.NodeID]struct{}{node.NodeID(): {}}
+	queue := deque.Deque[Node]{}
+	queue.PushBack(node)
 	for queue.Len() > 0 {
-		item := queue.PopFront()
-		if item.Visited {
-			continue
-		}
-		for _, r := range item.Node.References() {
+		curr := queue.PopFront()
+		for _, r := range curr.References() {
 			if !r.IsInverse && (withRefTypes == nil || Contains(withRefTypes, r.ReferenceTypeID)) {
-				if target, ok := m.nodes[ua.ToNodeID(r.TargetID, uris)]; ok {
-					queue.PushBack(queuedItem{target, false})
+				targetID := ua.ToNodeID(r.TargetID, uris)
+				if targetID == nil {
+					continue
+				}
+				if _, seen := visited[targetID]; seen {
+					continue
+				}
+				if target, ok := m.nodes[targetID]; ok {
+					visited[targetID] = struct{}{}
+					queue.PushBack(target)
 					children = append(children, target)
 				}
 			}
@@ -493,12 +554,24 @@ func (m *NamespaceManager) GetChildren(node Node, uris []string, withRefTypes []
 
 // OnEvent raises the event, starting from the target node, follows HasNotifier references until the Server node.
 func (m *NamespaceManager) OnEvent(target *ObjectNode, evt ua.Event) error {
-	for target.nodeID != ua.ObjectIDServer {
+	if target == nil {
+		return ua.BadNodeIDUnknown
+	}
+	visited := make(map[ua.NodeID]struct{}, 8)
+	for depth := 0; depth < maxHierarchyTraversalDepth; depth++ {
+		if _, seen := visited[target.nodeID]; seen {
+			return nil
+		}
+		visited[target.nodeID] = struct{}{}
 		target.OnEvent(evt)
+		if target.nodeID == ua.ObjectIDServer {
+			return nil
+		}
 		found := false
+		uris := m.NamespaceUris()
 		for _, r := range target.References() {
 			if r.IsInverse && r.ReferenceTypeID == ua.ReferenceTypeIDHasNotifier {
-				if target1, ok1 := m.FindObject(ua.ToNodeID(r.TargetID, m.NamespaceUris())); ok1 {
+				if target1, ok1 := m.FindObject(ua.ToNodeID(r.TargetID, uris)); ok1 {
 					found = true
 					target = target1
 					break
@@ -510,7 +583,6 @@ func (m *NamespaceManager) OnEvent(target *ObjectNode, evt ua.Event) error {
 			return nil
 		}
 	}
-	target.OnEvent(evt)
 	return nil
 }
 

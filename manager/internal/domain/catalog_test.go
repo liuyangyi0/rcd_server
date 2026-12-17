@@ -25,6 +25,20 @@ func TestBuildCatalogUnionMergesCompatibleNodes(t *testing.T) {
 	}
 }
 
+func TestBuildCatalogUnionPreservesStringNodeIDWhitespace(t *testing.T) {
+	node := variable("kks_calc_test_3047 ", DataTypeUInt32)
+	catalog, err := BuildCatalogUnion([]SourceCatalog{{
+		SourceID: "a", GroupID: "g", State: CatalogReady, Nodes: []CatalogNode{node},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := catalog.Groups["g"][node.Key.Identifier]
+	if !ok || got.Key.Identifier != node.Key.Identifier {
+		t.Fatalf("catalog identifiers = %#v, want exact %q", catalog.Groups["g"], node.Key.Identifier)
+	}
+}
+
 func TestBuildCatalogUnionRejectsCrossGroupDuplicate(t *testing.T) {
 	_, err := BuildCatalogUnion([]SourceCatalog{
 		{SourceID: "a", GroupID: "g1", Nodes: []CatalogNode{variable("KKS", DataTypeUInt32)}},

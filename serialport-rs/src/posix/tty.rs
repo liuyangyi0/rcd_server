@@ -14,11 +14,12 @@ use crate::{
     SerialPortBuilder, StopBits,
 };
 
-/// Convenience method for removing exclusive access from
-/// a fd and closing it.
-fn close(fd: RawFd) {
-    // remove exclusive access
-    let _ = ioctl::tiocnxcl(fd);
+/// Convenience method for closing a fd, optionally removing exclusive access first.
+fn close(fd: RawFd, remove_exclusive: bool) {
+    if remove_exclusive {
+        // remove exclusive access
+        let _ = ioctl::tiocnxcl(fd);
+    }
 
     // On Linux and BSD, we don't need to worry about return
     // type as EBADF means the fd was never open or is already closed
@@ -80,17 +81,27 @@ pub enum BreakDuration {
 /// even if the enclosing function exits early.
 ///
 /// This is similar to the (nightly-only) std::os::unix::io::OwnedFd.
-struct OwnedFd(RawFd);
+struct OwnedFd {
+    fd: RawFd,
+    exclusive: bool,
+}
 
 impl Drop for OwnedFd {
     fn drop(&mut self) {
-        close(self.0);
+        close(self.fd, self.exclusive);
     }
 }
 
 impl OwnedFd {
+    fn new(fd: RawFd) -> Self {
+        Self {
+            fd,
+            exclusive: false,
+        }
+    }
+
     fn into_raw(self) -> RawFd {
-        let fd = self.0;
+        let fd = self.fd;
         mem::forget(self);
         fd
     }
@@ -111,7 +122,7 @@ impl TTYPort {
     /// ## Errors
     ///
     /// * `NoDevice` if the device could not be opened. This could indicate that
-    ///    the device is already in use.
+    ///   the device is already in use.
     /// * `InvalidInput` if `path` is not a valid device name.
     /// * `Io` for any other error while opening or initializing the device.
     pub fn open(builder: &SerialPortBuilder) -> Result<TTYPort> {
@@ -119,7 +130,7 @@ impl TTYPort {
         use nix::libc::{cfmakeraw, tcgetattr, tcsetattr};
 
         let path = Path::new(&builder.path);
-        let fd = OwnedFd(nix::fcntl::open(
+        let mut fd = OwnedFd::new(nix::fcntl::open(
             path,
             OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
             nix::sys::stat::Mode::empty(),
@@ -128,10 +139,11 @@ impl TTYPort {
         // Try to claim exclusive access to the port. This is performed even
         // if the port will later be set as non-exclusive, in order to respect
         // other applications that may have an exclusive port lock.
-        ioctl::tiocexcl(fd.0)?;
+        ioctl::tiocexcl(fd.fd)?;
+        fd.exclusive = true;
 
         let mut termios = MaybeUninit::uninit();
-        nix::errno::Errno::result(unsafe { tcgetattr(fd.0, termios.as_mut_ptr()) })?;
+        nix::errno::Errno::result(unsafe { tcgetattr(fd.fd, termios.as_mut_ptr()) })?;
         let mut termios = unsafe { termios.assume_init() };
 
         // setup TTY for binary serial port access
@@ -143,11 +155,11 @@ impl TTYPort {
         unsafe { cfmakeraw(&mut termios) };
 
         // write settings to TTY
-        nix::errno::Errno::result(unsafe { tcsetattr(fd.0, libc::TCSANOW, &termios) })?;
+        nix::errno::Errno::result(unsafe { tcsetattr(fd.fd, libc::TCSANOW, &termios) })?;
 
         // Read back settings from port and confirm they were applied correctly
         let mut actual_termios = MaybeUninit::uninit();
-        nix::errno::Errno::result(unsafe { tcgetattr(fd.0, actual_termios.as_mut_ptr()) })?;
+        nix::errno::Errno::result(unsafe { tcgetattr(fd.fd, actual_termios.as_mut_ptr()) })?;
         let actual_termios = unsafe { actual_termios.assume_init() };
 
         if actual_termios.c_iflag != termios.c_iflag
@@ -163,24 +175,24 @@ impl TTYPort {
 
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         if builder.baud_rate > 0 {
-            unsafe { libc::tcflush(fd.0, libc::TCIOFLUSH) };
+            unsafe { libc::tcflush(fd.fd, libc::TCIOFLUSH) };
         }
 
         // clear O_NONBLOCK flag
-        fcntl(fd.0, F_SETFL(nix::fcntl::OFlag::empty()))?;
+        fcntl(fd.fd, F_SETFL(nix::fcntl::OFlag::empty()))?;
 
         // Configure the low-level port settings
-        let mut termios = termios::get_termios(fd.0)?;
+        let mut termios = termios::get_termios(fd.fd)?;
         termios::set_parity(&mut termios, builder.parity)?;
         termios::set_flow_control(&mut termios, builder.flow_control);
         termios::set_data_bits(&mut termios, builder.data_bits);
         termios::set_stop_bits(&mut termios, builder.stop_bits);
         #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-        termios::set_baud_rate(&mut termios, builder.baud_rate);
+        termios::set_baud_rate(&mut termios, builder.baud_rate)?;
         #[cfg(any(target_os = "ios", target_os = "macos"))]
-        termios::set_termios(fd.0, &termios, builder.baud_rate)?;
+        termios::set_termios(fd.fd, &termios, builder.baud_rate)?;
         #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-        termios::set_termios(fd.0, &termios)?;
+        termios::set_termios(fd.fd, &termios)?;
 
         // Return the final port object
         Ok(TTYPort {
@@ -287,32 +299,30 @@ impl TTYPort {
         // Open the slave port
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         let baud_rate = 9600;
-        let fd = nix::fcntl::open(
+        let fd = OwnedFd::new(nix::fcntl::open(
             Path::new(&ptty_name),
             OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_NONBLOCK,
             nix::sys::stat::Mode::empty(),
-        )?;
+        )?);
 
         // Set the port to a raw state. Using these ports will not work without this.
         let mut termios = MaybeUninit::uninit();
-        let res = unsafe { crate::posix::tty::libc::tcgetattr(fd, termios.as_mut_ptr()) };
-        if let Err(e) = nix::errno::Errno::result(res) {
-            close(fd);
-            return Err(e.into());
-        }
+        let res = unsafe { crate::posix::tty::libc::tcgetattr(fd.fd, termios.as_mut_ptr()) };
+        nix::errno::Errno::result(res)?;
         let mut termios = unsafe { termios.assume_init() };
         unsafe { crate::posix::tty::libc::cfmakeraw(&mut termios) };
-        unsafe { crate::posix::tty::libc::tcsetattr(fd, libc::TCSANOW, &termios) };
+        let res = unsafe { crate::posix::tty::libc::tcsetattr(fd.fd, libc::TCSANOW, &termios) };
+        nix::errno::Errno::result(res)?;
 
         fcntl(
-            fd,
+            fd.fd,
             nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::empty()),
         )?;
 
         let slave_tty = TTYPort {
-            fd,
+            fd: fd.into_raw(),
             timeout: Duration::from_millis(100),
-            exclusive: true,
+            exclusive: false,
             port_name: Some(ptty_name),
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             baud_rate,
@@ -324,7 +334,7 @@ impl TTYPort {
         let master_tty = TTYPort {
             fd: next_pty_fd.into_raw_fd(),
             timeout: Duration::from_millis(100),
-            exclusive: true,
+            exclusive: false,
             port_name: None,
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             baud_rate,
@@ -360,7 +370,9 @@ impl TTYPort {
         let fd_cloned: i32 = fcntl(self.fd, nix::fcntl::F_DUPFD_CLOEXEC(self.fd))?;
         Ok(TTYPort {
             fd: fd_cloned,
-            exclusive: self.exclusive,
+            // Do not take ownership of TIOCEXCL on the clone; dropping the clone must
+            // not issue TIOCNXCL and revoke the original port's exclusive lock.
+            exclusive: false,
             port_name: self.port_name.clone(),
             timeout: self.timeout,
             #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -371,7 +383,7 @@ impl TTYPort {
 
 impl Drop for TTYPort {
     fn drop(&mut self) {
-        close(self.fd);
+        close(self.fd, self.exclusive);
     }
 }
 
@@ -423,26 +435,51 @@ impl FromRawFd for TTYPort {
 
 impl io::Read for TTYPort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         if let Err(e) = super::poll::wait_read_fd(self.fd, self.timeout) {
             return Err(io::Error::from(Error::from(e)));
         }
 
-        nix::unistd::read(self.fd, buf).map_err(|e| io::Error::from(Error::from(e)))
+        loop {
+            match nix::unistd::read(self.fd, buf) {
+                Ok(n) => return Ok(n),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => return Err(io::Error::from(Error::from(e))),
+            }
+        }
     }
 }
 
 impl io::Write for TTYPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         if let Err(e) = super::poll::wait_write_fd(self.fd, self.timeout) {
             return Err(io::Error::from(Error::from(e)));
         }
 
-        nix::unistd::write(self.fd, buf).map_err(|e| io::Error::from(Error::from(e)))
+        loop {
+            match nix::unistd::write(self.fd, buf) {
+                Ok(n) => return Ok(n),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => return Err(io::Error::from(Error::from(e))),
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        nix::sys::termios::tcdrain(self.fd)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "flush failed"))
+        loop {
+            match nix::sys::termios::tcdrain(self.fd) {
+                Ok(()) => return Ok(()),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => return Err(io::Error::from(Error::from(e))),
+            }
+        }
     }
 }
 
@@ -459,17 +496,18 @@ impl SerialPort for TTYPort {
         target_os = "android",
         all(
             target_os = "linux",
-            not(any(
-                target_env = "musl",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            ))
+            not(any(target_arch = "powerpc", target_arch = "powerpc64"))
         )
     ))]
     fn baud_rate(&self) -> Result<u32> {
         let termios2 = ioctl::tcgets2(self.fd)?;
 
-        assert!(termios2.c_ospeed == termios2.c_ispeed);
+        if termios2.c_ospeed != termios2.c_ispeed {
+            return Err(Error::new(
+                ErrorKind::Unknown,
+                "Input and output baud rates do not match",
+            ));
+        }
 
         Ok(termios2.c_ospeed)
     }
@@ -490,7 +528,12 @@ impl SerialPort for TTYPort {
         let ospeed = unsafe { libc::cfgetospeed(&termios) };
         let ispeed = unsafe { libc::cfgetispeed(&termios) };
 
-        assert!(ospeed == ispeed);
+        if ospeed != ispeed {
+            return Err(Error::new(
+                ErrorKind::Unknown,
+                "Input and output baud rates do not match",
+            ));
+        }
 
         Ok(ospeed as u32)
     }
@@ -510,11 +553,7 @@ impl SerialPort for TTYPort {
     /// desired baud rate.
     #[cfg(all(
         target_os = "linux",
-        any(
-            target_env = "musl",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
+        any(target_arch = "powerpc", target_arch = "powerpc64")
     ))]
     fn baud_rate(&self) -> Result<u32> {
         use self::libc::{
@@ -530,7 +569,12 @@ impl SerialPort for TTYPort {
         let ospeed = unsafe { libc::cfgetospeed(&termios) };
         let ispeed = unsafe { libc::cfgetispeed(&termios) };
 
-        assert!(ospeed == ispeed);
+        if ospeed != ispeed {
+            return Err(Error::new(
+                ErrorKind::Unknown,
+                "Input and output baud rates do not match",
+            ));
+        }
 
         let res: u32 = match ospeed {
             B50 => 50,
@@ -563,7 +607,12 @@ impl SerialPort for TTYPort {
             B3000000 => 3_000_000,
             B3500000 => 3_500_000,
             B4000000 => 4_000_000,
-            _ => unreachable!(),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Unknown,
+                    "Unsupported baud rate value encountered",
+                ));
+            }
         };
 
         Ok(res)
@@ -596,15 +645,7 @@ impl SerialPort for TTYPort {
 
     fn parity(&self) -> Result<Parity> {
         let termios = termios::get_termios(self.fd)?;
-        if termios.c_cflag & libc::PARENB == libc::PARENB {
-            if termios.c_cflag & libc::PARODD == libc::PARODD {
-                Ok(Parity::Odd)
-            } else {
-                Ok(Parity::Even)
-            }
-        } else {
-            Ok(Parity::None)
-        }
+        Ok(termios::get_parity(&termios))
     }
 
     fn stop_bits(&self) -> Result<StopBits> {
@@ -630,7 +671,7 @@ impl SerialPort for TTYPort {
     ))]
     fn set_baud_rate(&mut self, baud_rate: u32) -> Result<()> {
         let mut termios = termios::get_termios(self.fd)?;
-        termios::set_baud_rate(&mut termios, baud_rate);
+        termios::set_baud_rate(&mut termios, baud_rate)?;
         termios::set_termios(self.fd, &termios)
     }
 
@@ -722,11 +763,14 @@ impl SerialPort for TTYPort {
             ClearBuffer::All => libc::TCIOFLUSH,
         };
 
-        let res = unsafe { nix::libc::tcflush(self.fd, buffer_id) };
-
-        nix::errno::Errno::result(res)
-            .map(|_| ())
-            .map_err(|e| e.into())
+        loop {
+            let res = unsafe { nix::libc::tcflush(self.fd, buffer_id) };
+            match nix::errno::Errno::result(res) {
+                Ok(_) => return Ok(()),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     fn try_clone(&self) -> Result<Box<dyn SerialPort>> {
@@ -759,7 +803,7 @@ fn test_ttyport_into_raw_fd() {
     let mut termios = MaybeUninit::uninit();
     let res = unsafe { nix::libc::tcgetattr(master_fd, termios.as_mut_ptr()) };
     if res != 0 {
-        close(master_fd);
+        close(master_fd, false);
         panic!("tcgetattr on the master port failed");
     }
 
@@ -767,9 +811,28 @@ fn test_ttyport_into_raw_fd() {
     let slave_fd = slave.into_raw_fd();
     let res = unsafe { nix::libc::tcgetattr(slave_fd, termios.as_mut_ptr()) };
     if res != 0 {
-        close(slave_fd);
+        close(slave_fd, false);
         panic!("tcgetattr on the master port failed");
     }
-    close(master_fd);
-    close(slave_fd);
+    close(master_fd, false);
+    close(slave_fd, false);
+}
+
+#[test]
+fn test_try_clone_native_does_not_take_exclusive_ownership() {
+    let (_master, slave) = TTYPort::pair().expect("Unable to create ptty pair");
+    let path = slave.name().expect("slave pty should have a path");
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    let baud_rate = 0;
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    let baud_rate = 9600;
+    let port =
+        TTYPort::open(&crate::new(path.as_str(), baud_rate)).expect("Unable to open slave pty");
+    assert!(port.exclusive());
+
+    let clone = port.try_clone_native().expect("Unable to clone port");
+    assert!(!clone.exclusive());
+    drop(clone);
+
+    assert!(port.exclusive());
 }

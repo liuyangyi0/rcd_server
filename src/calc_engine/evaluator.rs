@@ -3,6 +3,7 @@
 //! 表达式内部保留整数、布尔、浮点三类值。比较和逻辑运算返回真正的
 //! `Bool`，只有在算术或整数语义需要时才把布尔值兼容转换为 `1/0`。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -10,6 +11,9 @@ use super::parser::{BinOp, Expr, Literal, UnaryOp};
 use crate::model::Value;
 
 const FLOAT_EQ_EPSILON: f64 = 1e-9;
+/// `2^63` 在 IEEE 754 `f64` 中精确可表示，而 `i64::MAX as f64` 会向上舍入到 `2^63`。
+/// 因此整数转换上界必须使用严格 `< (1u64 << 63) as f64` 判定。
+const I64_UPPER_BOUND_F64: f64 = (1u64 << 63) as f64;
 
 // ============================================================
 //  值与错误类型
@@ -37,7 +41,15 @@ impl EvalValue {
         match self {
             EvalValue::Bool(b) => *b,
             EvalValue::Int(n) => *n != 0,
-            EvalValue::Float(f) => *f != 0.0,
+            EvalValue::Float(f) => f.is_finite() && *f != 0.0,
+        }
+    }
+
+    pub fn try_as_bool(&self) -> Result<bool, EvalError> {
+        match self {
+            EvalValue::Bool(b) => Ok(*b),
+            EvalValue::Int(n) => Ok(*n != 0),
+            EvalValue::Float(f) => Ok(check_finite(*f)? != 0.0),
         }
     }
 
@@ -69,10 +81,7 @@ impl EvalValue {
             EvalValue::Bool(b) => Ok(if *b { 1 } else { 0 }),
             EvalValue::Float(f) => {
                 if !f.is_finite() {
-                    return Err(EvalError::TypeError(format!(
-                        "浮点值 {} 不是有限整数，不能用于整数运算",
-                        f
-                    )));
+                    return Err(EvalError::InvalidFloat(*f));
                 }
                 if f.fract() != 0.0 {
                     return Err(EvalError::TypeError(format!(
@@ -80,7 +89,7 @@ impl EvalValue {
                         f
                     )));
                 }
-                if *f < i64::MIN as f64 || *f > i64::MAX as f64 {
+                if *f < i64::MIN as f64 || *f >= I64_UPPER_BOUND_F64 {
                     return Err(EvalError::TypeError(format!(
                         "浮点值 {} 超出 i64 范围，不能用于整数运算",
                         f
@@ -101,6 +110,8 @@ pub enum EvalError {
     DivisionByZero,
     /// 表达式类型不适合当前运算。
     TypeError(String),
+    /// 输入或中间计算产生非有限浮点数（NaN / ±Infinity）。
+    InvalidFloat(f64),
 }
 
 impl fmt::Display for EvalError {
@@ -109,7 +120,23 @@ impl fmt::Display for EvalError {
             EvalError::MissingVariable(name) => write!(f, "变量 '{}' 缺失", name),
             EvalError::DivisionByZero => write!(f, "除以零"),
             EvalError::TypeError(msg) => write!(f, "类型错误: {}", msg),
+            EvalError::InvalidFloat(v) => write!(f, "非法浮点值: {}", v),
         }
+    }
+}
+
+fn check_finite(value: f64) -> Result<f64, EvalError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(EvalError::InvalidFloat(value))
+    }
+}
+
+fn check_value_finite(value: EvalValue) -> Result<EvalValue, EvalError> {
+    match value {
+        EvalValue::Float(f) if !f.is_finite() => Err(EvalError::InvalidFloat(f)),
+        other => Ok(other),
     }
 }
 
@@ -125,12 +152,15 @@ pub fn evaluate(
     variables: &HashMap<String, EvalValue>,
 ) -> Result<EvalValue, EvalError> {
     match expr {
-        Expr::Literal(lit) => Ok(eval_literal(lit)),
+        Expr::Literal(lit) => check_value_finite(eval_literal(lit)),
 
-        Expr::Variable(name) => variables
-            .get(name.as_str())
-            .cloned()
-            .ok_or_else(|| EvalError::MissingVariable(name.clone())),
+        Expr::Variable(name) => {
+            let value = variables
+                .get(name.as_str())
+                .cloned()
+                .ok_or_else(|| EvalError::MissingVariable(name.clone()))?;
+            check_value_finite(value)
+        }
 
         Expr::Unary { op, operand } => {
             let val = evaluate(operand, variables)?;
@@ -140,19 +170,19 @@ pub fn evaluate(
         Expr::Binary { op, left, right } => match op {
             BinOp::And => {
                 let l = evaluate(left, variables)?;
-                if !l.as_bool() {
+                if !l.try_as_bool()? {
                     return Ok(EvalValue::Bool(false));
                 }
                 let r = evaluate(right, variables)?;
-                Ok(EvalValue::Bool(r.as_bool()))
+                Ok(EvalValue::Bool(r.try_as_bool()?))
             }
             BinOp::Or => {
                 let l = evaluate(left, variables)?;
-                if l.as_bool() {
+                if l.try_as_bool()? {
                     return Ok(EvalValue::Bool(true));
                 }
                 let r = evaluate(right, variables)?;
-                Ok(EvalValue::Bool(r.as_bool()))
+                Ok(EvalValue::Bool(r.try_as_bool()?))
             }
             _ => {
                 let l = evaluate(left, variables)?;
@@ -167,7 +197,7 @@ pub fn evaluate(
             else_branch,
         } => {
             let condition = evaluate(condition, variables)?;
-            if condition.as_bool() {
+            if condition.try_as_bool()? {
                 evaluate(then_branch, variables)
             } else {
                 evaluate(else_branch, variables)
@@ -184,15 +214,16 @@ pub fn evaluate_with_validity(
     validity: &HashMap<String, bool>,
 ) -> Result<(EvalValue, bool), EvalError> {
     match expr {
-        Expr::Literal(lit) => Ok((eval_literal(lit), true)),
-        Expr::Variable(name) => variables
-            .get(name.as_str())
-            .cloned()
-            .map(|value| {
-                let valid = validity.get(name.as_str()).copied().unwrap_or(false);
-                (value, valid)
-            })
-            .ok_or_else(|| EvalError::MissingVariable(name.clone())),
+        Expr::Literal(lit) => Ok((check_value_finite(eval_literal(lit))?, true)),
+        Expr::Variable(name) => {
+            let value = variables
+                .get(name.as_str())
+                .cloned()
+                .ok_or_else(|| EvalError::MissingVariable(name.clone()))?;
+            let value = check_value_finite(value)?;
+            let valid = validity.get(name.as_str()).copied().unwrap_or(false);
+            Ok((value, valid))
+        }
         Expr::Unary { op, operand } => {
             let (value, valid) = evaluate_with_validity(operand, variables, validity)?;
             Ok((eval_unary(*op, value)?, valid))
@@ -200,19 +231,25 @@ pub fn evaluate_with_validity(
         Expr::Binary { op, left, right } => match op {
             BinOp::And => {
                 let (left, left_valid) = evaluate_with_validity(left, variables, validity)?;
-                if !left.as_bool() {
+                if !left.try_as_bool()? {
                     return Ok((EvalValue::Bool(false), left_valid));
                 }
                 let (right, right_valid) = evaluate_with_validity(right, variables, validity)?;
-                Ok((EvalValue::Bool(right.as_bool()), left_valid && right_valid))
+                Ok((
+                    EvalValue::Bool(right.try_as_bool()?),
+                    left_valid && right_valid,
+                ))
             }
             BinOp::Or => {
                 let (left, left_valid) = evaluate_with_validity(left, variables, validity)?;
-                if left.as_bool() {
+                if left.try_as_bool()? {
                     return Ok((EvalValue::Bool(true), left_valid));
                 }
                 let (right, right_valid) = evaluate_with_validity(right, variables, validity)?;
-                Ok((EvalValue::Bool(right.as_bool()), left_valid && right_valid))
+                Ok((
+                    EvalValue::Bool(right.try_as_bool()?),
+                    left_valid && right_valid,
+                ))
             }
             _ => {
                 let (left, left_valid) = evaluate_with_validity(left, variables, validity)?;
@@ -227,7 +264,7 @@ pub fn evaluate_with_validity(
         } => {
             let (condition, condition_valid) =
                 evaluate_with_validity(condition, variables, validity)?;
-            let (value, branch_valid) = if condition.as_bool() {
+            let (value, branch_valid) = if condition.try_as_bool()? {
                 evaluate_with_validity(then_branch, variables, validity)?
             } else {
                 evaluate_with_validity(else_branch, variables, validity)?
@@ -252,14 +289,14 @@ fn eval_literal(lit: &Literal) -> EvalValue {
 fn eval_unary(op: UnaryOp, val: EvalValue) -> Result<EvalValue, EvalError> {
     match op {
         UnaryOp::Neg => match val {
-            EvalValue::Float(f) => Ok(EvalValue::Float(-f)),
+            EvalValue::Float(f) => check_finite(-f).map(EvalValue::Float),
             _ => val
                 .as_int_for_integer_op()?
                 .checked_neg()
                 .map(EvalValue::Int)
                 .ok_or_else(|| EvalError::TypeError("整数取反溢出".to_string())),
         },
-        UnaryOp::Not => Ok(EvalValue::Bool(!val.as_bool())),
+        UnaryOp::Not => Ok(EvalValue::Bool(!val.try_as_bool()?)),
         UnaryOp::BitNot => Ok(EvalValue::Int(!val.as_int_for_integer_op()?)),
     }
 }
@@ -296,18 +333,20 @@ fn eval_binary(op: BinOp, l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalE
         BinOp::And | BinOp::Or => unreachable!("logical ops are handled before eval_binary"),
 
         // ---- 比较 ----
-        BinOp::Eq => Ok(EvalValue::Bool(eq_values(&l, &r))),
-        BinOp::NotEq => Ok(EvalValue::Bool(!eq_values(&l, &r))),
-        BinOp::Lt => Ok(EvalValue::Bool(l.as_f64() < r.as_f64())),
-        BinOp::Gt => Ok(EvalValue::Bool(l.as_f64() > r.as_f64())),
-        BinOp::LtEq => Ok(EvalValue::Bool(l.as_f64() <= r.as_f64())),
-        BinOp::GtEq => Ok(EvalValue::Bool(l.as_f64() >= r.as_f64())),
+        BinOp::Eq => Ok(EvalValue::Bool(eq_values(&l, &r)?)),
+        BinOp::NotEq => Ok(EvalValue::Bool(!eq_values(&l, &r)?)),
+        BinOp::Lt => Ok(EvalValue::Bool(cmp_values(&l, &r)?.is_lt())),
+        BinOp::Gt => Ok(EvalValue::Bool(cmp_values(&l, &r)?.is_gt())),
+        BinOp::LtEq => Ok(EvalValue::Bool(cmp_values(&l, &r)?.is_le())),
+        BinOp::GtEq => Ok(EvalValue::Bool(cmp_values(&l, &r)?.is_ge())),
     }
 }
 
 fn eval_add(l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalError> {
     if l.is_float() || r.is_float() {
-        Ok(EvalValue::Float(l.as_f64() + r.as_f64()))
+        let lf = check_finite(l.as_f64())?;
+        let rf = check_finite(r.as_f64())?;
+        check_finite(lf + rf).map(EvalValue::Float)
     } else {
         l.as_int_for_integer_op()?
             .checked_add(r.as_int_for_integer_op()?)
@@ -318,7 +357,9 @@ fn eval_add(l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalError> {
 
 fn eval_sub(l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalError> {
     if l.is_float() || r.is_float() {
-        Ok(EvalValue::Float(l.as_f64() - r.as_f64()))
+        let lf = check_finite(l.as_f64())?;
+        let rf = check_finite(r.as_f64())?;
+        check_finite(lf - rf).map(EvalValue::Float)
     } else {
         l.as_int_for_integer_op()?
             .checked_sub(r.as_int_for_integer_op()?)
@@ -329,7 +370,9 @@ fn eval_sub(l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalError> {
 
 fn eval_mul(l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalError> {
     if l.is_float() || r.is_float() {
-        Ok(EvalValue::Float(l.as_f64() * r.as_f64()))
+        let lf = check_finite(l.as_f64())?;
+        let rf = check_finite(r.as_f64())?;
+        check_finite(lf * rf).map(EvalValue::Float)
     } else {
         l.as_int_for_integer_op()?
             .checked_mul(r.as_int_for_integer_op()?)
@@ -339,43 +382,70 @@ fn eval_mul(l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalError> {
 }
 
 fn eval_div(l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalError> {
-    if r.as_f64() == 0.0 {
+    let lf = check_finite(l.as_f64())?;
+    let rf = check_finite(r.as_f64())?;
+    if rf == 0.0 {
         Err(EvalError::DivisionByZero)
     } else {
-        Ok(EvalValue::Float(l.as_f64() / r.as_f64()))
+        check_finite(lf / rf).map(EvalValue::Float)
     }
 }
 
 fn eval_mod(l: EvalValue, r: EvalValue) -> Result<EvalValue, EvalError> {
-    if r.as_f64() == 0.0 {
-        return Err(EvalError::DivisionByZero);
-    }
     if l.is_float() || r.is_float() {
-        Ok(EvalValue::Float(l.as_f64() % r.as_f64()))
+        let lf = check_finite(l.as_f64())?;
+        let rf = check_finite(r.as_f64())?;
+        if rf == 0.0 {
+            return Err(EvalError::DivisionByZero);
+        }
+        check_finite(lf % rf).map(EvalValue::Float)
     } else {
-        l.as_int_for_integer_op()?
-            .checked_rem(r.as_int_for_integer_op()?)
+        let li = l.as_int_for_integer_op()?;
+        let ri = r.as_int_for_integer_op()?;
+        if ri == 0 {
+            return Err(EvalError::DivisionByZero);
+        }
+        li.checked_rem(ri)
             .map(EvalValue::Int)
             .ok_or_else(|| EvalError::TypeError("整数取模溢出".to_string()))
     }
 }
 
 fn checked_shift(shift: i64) -> Result<u32, EvalError> {
-    if shift < 0 {
+    if !(0..64).contains(&shift) {
         return Err(EvalError::TypeError(format!(
-            "移位位数 {} 不能为负数",
+            "移位位数 {} 超出合法范围 0..64",
             shift
         )));
     }
-    Ok((shift as u32).min(63))
+    Ok(shift as u32)
 }
 
-fn eq_values(l: &EvalValue, r: &EvalValue) -> bool {
+fn eq_values(l: &EvalValue, r: &EvalValue) -> Result<bool, EvalError> {
     match (l, r) {
-        (EvalValue::Bool(a), EvalValue::Bool(b)) => a == b,
-        (EvalValue::Int(a), EvalValue::Int(b)) => a == b,
-        (EvalValue::Float(a), EvalValue::Float(b)) => (a - b).abs() <= FLOAT_EQ_EPSILON,
-        _ => (l.as_f64() - r.as_f64()).abs() <= FLOAT_EQ_EPSILON,
+        (EvalValue::Bool(a), EvalValue::Bool(b)) => Ok(a == b),
+        (EvalValue::Int(a), EvalValue::Int(b)) => Ok(a == b),
+        (EvalValue::Int(a), EvalValue::Bool(b)) => Ok(*a == i64::from(*b)),
+        (EvalValue::Bool(a), EvalValue::Int(b)) => Ok(i64::from(*a) == *b),
+        _ => {
+            let lf = check_finite(l.as_f64())?;
+            let rf = check_finite(r.as_f64())?;
+            Ok((lf - rf).abs() <= FLOAT_EQ_EPSILON)
+        }
+    }
+}
+
+fn cmp_values(l: &EvalValue, r: &EvalValue) -> Result<Ordering, EvalError> {
+    match (l, r) {
+        (EvalValue::Int(a), EvalValue::Int(b)) => Ok(a.cmp(b)),
+        (EvalValue::Bool(a), EvalValue::Bool(b)) => Ok(a.cmp(b)),
+        (EvalValue::Int(a), EvalValue::Bool(b)) => Ok(a.cmp(&i64::from(*b))),
+        (EvalValue::Bool(a), EvalValue::Int(b)) => Ok(i64::from(*a).cmp(b)),
+        _ => {
+            let lf = check_finite(l.as_f64())?;
+            let rf = check_finite(r.as_f64())?;
+            lf.partial_cmp(&rf).ok_or(EvalError::InvalidFloat(f64::NAN))
+        }
     }
 }
 
@@ -664,5 +734,101 @@ mod tests {
     fn eval_if_uses_then_branch() {
         let v = vars(&[("ready", int(1)), ("sl3", int(9))]);
         assert_eq!(eval("IF(ready == 1, sl3, 4)", &v), int(9));
+    }
+
+    #[test]
+    fn eval_rejects_non_finite_inputs_and_intermediate_results() {
+        let nan_vars = vars(&[("x", float(f64::NAN))]);
+        let inf_vars = vars(&[("x", float(f64::INFINITY))]);
+
+        for expr in [
+            "IF(x, 1, 2)",
+            "x > 0",
+            "x == x",
+            "x != 0",
+            "!x",
+            "x && 1",
+            "x || 0",
+        ] {
+            let ast = parse(tokenize(expr).unwrap()).unwrap();
+            assert!(
+                matches!(evaluate(&ast, &nan_vars), Err(EvalError::InvalidFloat(_))),
+                "NaN expr {expr} must fail fast"
+            );
+            assert!(
+                matches!(evaluate(&ast, &inf_vars), Err(EvalError::InvalidFloat(_))),
+                "Inf expr {expr} must fail fast"
+            );
+        }
+
+        // 中间浮点溢出为 +inf 必须立即失败，不能继续比较得到 false/true
+        for expr in [
+            "(1.0e308 * 2.0) > 0",
+            "(1.0e308 * 2.0) == (1.0e308 * 2.0)",
+            "1.0e308 + 1.0e308",
+            "1.0e308 / 1.0e-308",
+        ] {
+            let ast = parse(tokenize(expr).unwrap()).unwrap();
+            assert!(
+                matches!(
+                    evaluate(&ast, &HashMap::new()),
+                    Err(EvalError::InvalidFloat(_))
+                ),
+                "overflow expr {expr} must fail fast"
+            );
+        }
+    }
+
+    #[test]
+    fn eval_shift_rejects_negative_64_and_2_pow_32() {
+        for expr in [
+            "1 << -1",
+            "1 >> -1",
+            "1 << 64",
+            "1 >> 64",
+            "1 << 4294967296",
+        ] {
+            let ast = parse(tokenize(expr).unwrap()).unwrap();
+            assert!(
+                matches!(
+                    evaluate(&ast, &HashMap::new()),
+                    Err(EvalError::TypeError(_))
+                ),
+                "invalid shift expr {expr} must error"
+            );
+        }
+        assert_eq!(eval("1 << 0", &HashMap::new()), int(1));
+        assert_eq!(eval("1 << 63", &HashMap::new()), int(i64::MIN));
+    }
+
+    #[test]
+    fn eval_integer_op_rejects_2_pow_63_float_and_accepts_i64_min() {
+        let two_pow_63 = (1u64 << 63) as f64;
+        let v = vars(&[("x", float(two_pow_63))]);
+        let ast = parse(tokenize("x & 1").unwrap()).unwrap();
+        assert!(matches!(evaluate(&ast, &v), Err(EvalError::TypeError(_))));
+
+        let v_min = vars(&[("x", float(i64::MIN as f64))]);
+        assert_eq!(eval("x & 1", &v_min), int(0));
+    }
+
+    #[test]
+    fn eval_exact_i64_ordered_comparisons_above_2_pow_53() {
+        assert_eq!(
+            eval("9007199254740993 > 9007199254740992", &HashMap::new()),
+            bool_val(true)
+        );
+        assert_eq!(
+            eval("9007199254740993 >= 9007199254740992", &HashMap::new()),
+            bool_val(true)
+        );
+        assert_eq!(
+            eval("9007199254740992 < 9007199254740993", &HashMap::new()),
+            bool_val(true)
+        );
+        assert_eq!(
+            eval("9007199254740993 <= 9007199254740992", &HashMap::new()),
+            bool_val(false)
+        );
     }
 }

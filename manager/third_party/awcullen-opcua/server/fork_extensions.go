@@ -68,10 +68,14 @@ func (srv *Server) buildConfiguredEndpointDescriptions() []ua.EndpointDescriptio
 			})
 		}
 		if p.AllowX509 && srv.x509IdentityAuthenticator != nil {
+			tokenPolicy := p.SecurityPolicyURI
+			if tokenPolicy == ua.SecurityPolicyURINone {
+				tokenPolicy = ua.SecurityPolicyURIBasic256Sha256
+			}
 			tokens = append(tokens, ua.UserTokenPolicy{
 				PolicyID:          fmt.Sprintf("%s_%d", ua.UserTokenTypeCertificate, i),
 				TokenType:         ua.UserTokenTypeCertificate,
-				SecurityPolicyURI: p.SecurityPolicyURI,
+				SecurityPolicyURI: tokenPolicy,
 			})
 		}
 		eds = append(eds, ua.EndpointDescription{
@@ -105,6 +109,22 @@ func (srv *Server) matchEndpoint(policyURI string, mode ua.MessageSecurityMode) 
 		return ua.EndpointDescription{}, ua.BadSecurityModeRejected
 	}
 	return ua.EndpointDescription{}, ua.BadSecurityPolicyRejected
+}
+
+// isSecurityPolicyAllowed reports whether the server permits opening a channel
+// with policyURI. SecurityPolicy None is always permitted at the OPN layer so
+// discovery-only channels can call GetEndpoints/FindServers; non-discovery
+// operations are blocked by ch.discoveryOnly if None is not advertised.
+func (srv *Server) isSecurityPolicyAllowed(policyURI string) bool {
+	if policyURI == ua.SecurityPolicyURINone {
+		return true
+	}
+	for _, endpoint := range srv.Endpoints() {
+		if endpoint.TransportProfileURI == ua.TransportProfileURIUaTcpTransport && endpoint.SecurityPolicyURI == policyURI {
+			return true
+		}
+	}
+	return false
 }
 
 type SessionEventKind uint8
@@ -158,13 +178,17 @@ func (srv *Server) emitSessionEvent(event SessionEvent) {
 }
 
 func (srv *Server) emitSessionActivation(session *Session, oldChannelID uint32) {
+	srv.emitSessionActivationSnapshot(snapshotSession(session), oldChannelID)
+}
+
+func (srv *Server) emitSessionActivationSnapshot(snap SessionSnapshot, oldChannelID uint32) {
 	kind := SessionActivated
-	if oldChannelID != 0 && oldChannelID != session.SecureChannelId() {
+	if oldChannelID != 0 && oldChannelID != snap.SecureChannelID {
 		kind = SessionAttached
 	}
 	srv.emitSessionEvent(SessionEvent{
 		Kind:         kind,
-		Session:      snapshotSession(session),
+		Session:      snap,
 		OccurredAt:   time.Now(),
 		OldChannelID: oldChannelID,
 	})

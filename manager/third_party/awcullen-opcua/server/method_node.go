@@ -135,7 +135,14 @@ func (n *MethodNode) UserExecutable(userIdentity any) bool {
 	return false
 }
 
-// SetCallMethodHandler sets the CallMethod of the Variable.
+// CallMethodHandler returns the CallMethodHandler of this node.
+func (n *MethodNode) CallMethodHandler() func(*Session, ua.CallMethodRequest) ua.CallMethodResult {
+	n.RLock()
+	defer n.RUnlock()
+	return n.callMethodHandler
+}
+
+// SetCallMethodHandler sets the CallMethodHandler of this node.
 func (n *MethodNode) SetCallMethodHandler(value func(*Session, ua.CallMethodRequest) ua.CallMethodResult) {
 	n.Lock()
 	defer n.Unlock()

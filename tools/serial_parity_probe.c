@@ -141,7 +141,7 @@ static int read_response(int fd, unsigned configured, bool marked, struct bytes 
         ssize_t n = read(fd, chunk, sizeof chunk);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n < 0) return -1;
-        if (!n) continue;
+        if (!n) { errno = EIO; return -1; }
         if (!b->chunks) b->first_read_us = now_us() - started;
         b->last_read_us = now_us() - started;
         b->chunks++;
@@ -162,8 +162,11 @@ static const char *classify(const struct bytes *b) {
     for (size_t i = 0; i < b->len; i++) if (b->decoded[i]) zero = false;
     if (zero) return "all_zero";
     if (b->state || b->invalid) return "marker_error";
-    if (b->len < 5 || (size_t)b->decoded[2] + 5 != b->len) return "length_error";
-    if (sum(b->decoded, b->len - 1) != b->decoded[b->len - 1]) return "checksum_error";
+    if (b->len < 5) return "length_error";
+    size_t frame_len = (size_t)b->decoded[2] + 5;
+    if (b->len < frame_len) return "length_error";
+    if (sum(b->decoded, frame_len - 1) != b->decoded[frame_len - 1]) return "checksum_error";
+    if (b->len > frame_len) return "trailing_bytes";
     return "valid";
 }
 static void hex(const uint8_t *p, size_t n) {
@@ -229,6 +232,10 @@ static void self_test(void) {
     feed(&b, frame, sizeof frame, false);
     assert(!strcmp(classify(&b), "valid"));
     assert(expected_len(&b, 1) == 6 && expected_len(&b, 2) == 6);
+    uint8_t trailing[] = {0xAA};
+    feed(&b, trailing, sizeof trailing, false);
+    assert(!strcmp(classify(&b), "trailing_bytes"));
+    b.len--;
     b.decoded[5]++;
     assert(!strcmp(classify(&b), "checksum_error"));
     b.len--;
@@ -257,7 +264,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *port = argv[1];
-    if (strspn(port, "/_-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != strlen(port)) return 2;
+    if (!*port || strstr(port, "..") ||
+        strspn(port, "/_-.:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != strlen(port)) return 2;
     unsigned baud = parse_unsigned(argv[2], 4000000);
     unsigned seconds = parse_unsigned(argv[3], 86400), rounds = parse_unsigned(argv[4], 1000000);
     if (!baud || !seconds) return 2;
@@ -346,7 +354,7 @@ int main(int argc, char **argv) {
             stage = "clear_input";
             int pending_before = -1;
             (void)ioctl(fd, FIONREAD, &pending_before);
-            int rc = options.clear_input ? ioctl(fd, TCFLSH, TCIFLUSH) : 0, saved_errno = 0;
+            int rc = options.clear_input ? bounded_ioctl(fd, TCFLSH, (uintptr_t)TCIFLUSH) : 0, saved_errno = 0;
             int64_t query_start = now_us(), address_us = 0, payload_us = 0;
             if (!rc) rc = send_query(fd, &settings, drain, flush, frame, baud, &address_us, &payload_us);
             if (!rc) { stage = "read"; rc = read_response(fd, dev->len, marked, &b); }

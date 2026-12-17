@@ -78,6 +78,46 @@ func TestSampleFromGopcuaPreservesStatusSourceTimeAndEpoch(t *testing.T) {
 	}
 }
 
+func TestSampleFromGopcuaPreservesServerTimestampAndReceivedAt(t *testing.T) {
+	before := time.Now().UTC()
+	serverTime := time.Date(2026, 12, 16, 8, 30, 0, 123000000, time.UTC)
+	// Production rcd_server emits ServerTimestamp without SourceTimestamp.
+	value := &gu.DataValue{
+		EncodingMask:    gu.DataValueValue | gu.DataValueStatusCode | gu.DataValueServerTimestamp,
+		Value:           gu.MustVariant(float64(88.5)),
+		Status:          gu.StatusOK,
+		ServerTimestamp: serverTime,
+	}
+	sample := sampleFromGopcua(value, domain.DataTypeDouble, 9)
+	after := time.Now().UTC()
+
+	if !sample.SourceTimestamp.IsZero() {
+		t.Fatalf("SourceTimestamp = %v, want zero", sample.SourceTimestamp)
+	}
+	if !sample.ServerTimestamp.Equal(serverTime) {
+		t.Fatalf("ServerTimestamp = %v, want %v", sample.ServerTimestamp, serverTime)
+	}
+	if sample.ReceivedAt.IsZero() || sample.ReceivedAt.Before(before) || sample.ReceivedAt.After(after) {
+		t.Fatalf("ReceivedAt = %v, want within [%v, %v]", sample.ReceivedAt, before, after)
+	}
+	if !sample.EffectiveTimestamp().Equal(serverTime) {
+		t.Fatalf("EffectiveTimestamp = %v, want %v", sample.EffectiveTimestamp(), serverTime)
+	}
+
+	// Fallback to ReceivedAt when both OPC timestamps are absent.
+	noTime := sampleFromGopcua(&gu.DataValue{
+		EncodingMask: gu.DataValueValue | gu.DataValueStatusCode,
+		Value:        gu.MustVariant(uint32(1)),
+		Status:       gu.StatusOK,
+	}, domain.DataTypeUInt32, 10)
+	if !noTime.SourceTimestamp.IsZero() || !noTime.ServerTimestamp.IsZero() || noTime.ReceivedAt.IsZero() {
+		t.Fatalf("noTime sample timestamps = %#v", noTime)
+	}
+	if !noTime.EffectiveTimestamp().Equal(noTime.ReceivedAt) {
+		t.Fatalf("EffectiveTimestamp = %v, want ReceivedAt %v", noTime.EffectiveTimestamp(), noTime.ReceivedAt)
+	}
+}
+
 func TestSampleToDataValuePreservesSourceAndSetsManagerServerTime(t *testing.T) {
 	sourceTime := time.Date(2026, 8, 24, 1, 2, 3, 0, time.UTC)
 	serverTime := sourceTime.Add(250 * time.Millisecond)

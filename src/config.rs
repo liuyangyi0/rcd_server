@@ -5,12 +5,15 @@
 use log::info;
 use serde::Deserialize;
 use serialport::{DataBits, Parity, StopBits};
+use std::ffi::OsStr;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use crate::logging::LoggingConfig;
 
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 20;
 pub const DEFAULT_COMMAND_RETRY_COUNT: u32 = 3;
+pub const CONFIG_PATH_ENV: &str = "RCD_CONFIG";
 
 // ============================================================
 //  远程类型桥接（serde 无法直接反序列化外部 crate 的枚举）
@@ -167,18 +170,85 @@ fn default_command_retry_count() -> u32 {
 //  路径与加载
 // ============================================================
 
-/// 获取可执行文件同级的 `config` 目录路径。
-pub fn config_dir() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    let exe_dir = std::env::current_exe()?
+pub(crate) fn config_path_for_exe(exe: &Path) -> PathBuf {
+    exe.parent()
+        .map(|p| p.join("config").join("config.toml"))
+        .unwrap_or_else(|| PathBuf::from("config").join("config.toml"))
+}
+
+fn resolve_config_path_with(
+    env_override: Option<&OsStr>,
+    current_exe: impl FnOnce() -> Result<PathBuf, std::io::Error>,
+) -> Result<PathBuf, std::io::Error> {
+    if let Some(path) = env_override.filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    let exe = current_exe()?;
+    Ok(config_path_for_exe(&exe))
+}
+
+fn resolve_config_dir_with(
+    env_override: Option<&OsStr>,
+    current_exe: impl FnOnce() -> Result<PathBuf, std::io::Error>,
+) -> Result<PathBuf, std::io::Error> {
+    if let Some(path) = env_override.filter(|value| !value.is_empty()) {
+        return Ok(Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")));
+    }
+    let exe = current_exe()?;
+    let exe_dir = exe
         .parent()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "无法获取可执行文件目录"))?
-        .to_path_buf();
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "无法获取可执行文件目录"))?;
     Ok(exe_dir.join("config"))
 }
 
-/// 从可执行文件同级的 `config/config.toml` 读取并反序列化配置。
+fn resolve_runtime_base_dir_with(
+    env_override: Option<&OsStr>,
+    current_exe: impl FnOnce() -> Result<PathBuf, std::io::Error>,
+) -> Result<PathBuf, std::io::Error> {
+    if let Some(path) = env_override.filter(|value| !value.is_empty()) {
+        return Ok(Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")));
+    }
+    let exe = current_exe()?;
+    Ok(exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(".")))
+}
+
+/// 获取 `config.toml` 文件路径：优先使用 `RCD_CONFIG` 环境变量，否则使用可执行文件同级的 `config/config.toml`。
+pub fn config_path() -> Result<PathBuf, std::io::Error> {
+    let env_override = std::env::var_os(CONFIG_PATH_ENV);
+    resolve_config_path_with(env_override.as_deref(), std::env::current_exe)
+}
+
+/// 获取配置目录路径：若设置了 `RCD_CONFIG`，返回其所在目录；否则返回可执行文件同级的 `config` 目录。
+pub fn config_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let env_override = std::env::var_os(CONFIG_PATH_ENV);
+    Ok(resolve_config_dir_with(
+        env_override.as_deref(),
+        std::env::current_exe,
+    )?)
+}
+
+/// 获取运行期根目录（单实例锁、PKI、默认日志目录等）：
+/// - 若显式设置了 `RCD_CONFIG`，返回其所在目录，使多配置实例互相隔离；
+/// - 否则返回可执行文件同级目录，完全兼容既有现场部署布局。
+pub fn runtime_base_dir() -> Result<PathBuf, std::io::Error> {
+    let env_override = std::env::var_os(CONFIG_PATH_ENV);
+    resolve_runtime_base_dir_with(env_override.as_deref(), std::env::current_exe)
+}
+
+/// 从 `config_path()` 读取并反序列化配置。
 pub fn init_config() -> Result<Config, Box<dyn std::error::Error>> {
-    let config_path = config_dir()?.join("config.toml");
+    let config_path = config_path()?;
     info!("配置文件路径: {:?}", config_path);
 
     let config_str = std::fs::read_to_string(&config_path)?;
@@ -283,5 +353,59 @@ serial_frame_logs = true
         );
         assert!(advertised_host_from_server_address("0.0.0.0:11001").is_err());
         assert!(advertised_host_from_server_address("[::]:11001").is_err());
+    }
+
+    #[test]
+    fn rcd_config_env_overrides_config_path_and_dir_consistently() {
+        let exe = || Ok(PathBuf::from(r"C:\deploy\rcd_server.exe"));
+        assert_eq!(
+            resolve_config_path_with(None, exe).unwrap(),
+            PathBuf::from(r"C:\deploy\config\config.toml")
+        );
+        assert_eq!(
+            resolve_config_dir_with(None, exe).unwrap(),
+            PathBuf::from(r"C:\deploy\config")
+        );
+
+        assert_eq!(
+            resolve_config_path_with(Some(OsStr::new("")), exe).unwrap(),
+            PathBuf::from(r"C:\deploy\config\config.toml")
+        );
+        assert_eq!(
+            resolve_config_dir_with(Some(OsStr::new("")), exe).unwrap(),
+            PathBuf::from(r"C:\deploy\config")
+        );
+
+        let override_path = OsStr::new(r"C:\custom\site1\config.toml");
+        assert_eq!(
+            resolve_config_path_with(Some(override_path), exe).unwrap(),
+            PathBuf::from(r"C:\custom\site1\config.toml")
+        );
+        assert_eq!(
+            resolve_config_dir_with(Some(override_path), exe).unwrap(),
+            PathBuf::from(r"C:\custom\site1")
+        );
+
+        assert_eq!(
+            resolve_config_dir_with(Some(OsStr::new("config.toml")), exe).unwrap(),
+            PathBuf::from(".")
+        );
+
+        assert_eq!(
+            resolve_runtime_base_dir_with(None, exe).unwrap(),
+            PathBuf::from(r"C:\deploy")
+        );
+        assert_eq!(
+            resolve_runtime_base_dir_with(Some(OsStr::new("")), exe).unwrap(),
+            PathBuf::from(r"C:\deploy")
+        );
+        assert_eq!(
+            resolve_runtime_base_dir_with(Some(override_path), exe).unwrap(),
+            PathBuf::from(r"C:\custom\site1")
+        );
+        assert_eq!(
+            resolve_runtime_base_dir_with(Some(OsStr::new("config.toml")), exe).unwrap(),
+            PathBuf::from(".")
+        );
     }
 }

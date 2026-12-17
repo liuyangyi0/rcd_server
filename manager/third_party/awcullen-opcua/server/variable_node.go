@@ -129,10 +129,13 @@ func (n *VariableNode) Value() ua.DataValue {
 // SetValue sets the value of the Variable.
 func (n *VariableNode) SetValue(value ua.DataValue) {
 	n.Lock()
-	defer n.Unlock()
 	n.value = value
-	if n.historizing {
-		n.historian.WriteValue(context.Background(), n.nodeId, value)
+	historizing := n.historizing
+	historian := n.historian
+	nodeID := n.nodeId
+	n.Unlock()
+	if historizing && historian != nil {
+		historian.WriteValue(context.Background(), nodeID, value)
 	}
 }
 
@@ -214,11 +217,25 @@ func (n *VariableNode) SetHistorizing(historizing bool) {
 	n.historizing = historizing
 }
 
+// ReadValueHandler returns the ReadValueHandler of this node.
+func (n *VariableNode) ReadValueHandler() func(*Session, ua.ReadValueID) ua.DataValue {
+	n.RLock()
+	defer n.RUnlock()
+	return n.readValueHandler
+}
+
 // SetReadValueHandler sets the ReadValueHandler of this node.
 func (n *VariableNode) SetReadValueHandler(value func(*Session, ua.ReadValueID) ua.DataValue) {
 	n.Lock()
 	defer n.Unlock()
 	n.readValueHandler = value
+}
+
+// WriteValueHandler returns the WriteValueHandler of this node.
+func (n *VariableNode) WriteValueHandler() func(*Session, ua.WriteValue) (ua.DataValue, ua.StatusCode) {
+	n.RLock()
+	defer n.RUnlock()
+	return n.writeValueHandler
 }
 
 // SetWriteValueHandler sets the WriteValueHandler of this node.

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"rcd_manager/internal/api"
@@ -25,6 +26,13 @@ import (
 // RunProgram starts the lower clients, upper OPC UA server and embedded web
 // console, and keeps them alive until ctx is cancelled or a listener fails.
 func RunProgram(ctx context.Context, cfg config.Config) error {
+	return RunProgramWithReady(ctx, cfg, nil)
+}
+
+// RunProgramWithReady starts the gateway and invokes onReady (when non-nil)
+// only after PKI, SQLite, catalog reconciliation, runtime workers, and both the
+// HTTP and OPC TCP listeners have been successfully initialized and bound.
+func RunProgramWithReady(ctx context.Context, cfg config.Config, onReady func()) error {
 	if err := cfg.EnsureDirectories(); err != nil {
 		return err
 	}
@@ -51,10 +59,13 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 	}
 	build := buildinfo.Current()
 	runtime, err := NewRuntime(ctx, repository, RuntimeOptions{
-		OPCEndpoint: endpoint, HTTPListen: cfg.HTTPListen, DataDir: cfg.DataDir, DatabasePath: cfg.DatabasePath, LogDir: cfg.LogDir,
+		OPCEndpoint: endpoint, OPCListen: cfg.OPCListen, HTTPListen: cfg.HTTPListen,
+		HTTPAllowedHosts: append([]string(nil), cfg.HTTPAllowedHosts...), Development: cfg.Development,
+		DataDir: cfg.DataDir, DatabasePath: cfg.DatabasePath, LogDir: cfg.LogDir,
 		CertificateFile: pair.CertificatePath, PrivateKeyFile: pair.PrivateKeyPath,
 		Version: build.Version, GitSHA: build.Commit, MaxSources: cfg.MaxSources, MaxSessions: cfg.MaxUpstreamSessions,
 		CommandTimeout: cfg.CommandTimeout, CommandPendingTTL: cfg.CommandPendingTTL,
+		DataStaleThreshold: cfg.DataStaleThreshold, DataStaleThresholdSet: true,
 		AuditRetention: cfg.AuditRetention, MaxAuditRows: cfg.MaxAuditRows,
 	})
 	if err != nil {
@@ -80,23 +91,51 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 		slog.Info("session route refresh queued", "session_id", sessionID, "group_id", groupID, "monitored_items", refreshed)
 	})
 	runtime.SetSubscriptionCountHandler(upstream.SubscriptionCount)
+	runtime.SetCatalogIncompatibleInspector(upstream.IncompatibleCatalogNodes)
 	if err := runtime.SetCatalogHandlers(upstream.ValidateCatalog, upstream.ReconcileCatalog); err != nil {
 		_ = upstream.Close()
 		return fmt.Errorf("reconcile initial upstream catalog: %w", err)
 	}
 	runtime.SetSessionViewHandler(func() map[string]api.SessionView {
 		views := make(map[string]api.SessionView)
-		for _, session := range upstream.Sessions() {
-			id := fmt.Sprint(session.SessionID)
-			views[id] = api.SessionView{Session: domain.Session{LastSeenAt: session.LastAccess}, ClientName: session.SessionName,
-				ClientApplicationURI: session.ClientApplicationURI, RemoteAddress: session.RemoteAddress}
+		for _, info := range upstream.SessionInfos() {
+			id := fmt.Sprint(info.Snapshot.SessionID)
+			views[id] = api.SessionView{
+				Session:              domain.Session{LastSeenAt: info.Snapshot.LastAccess},
+				ClientName:           info.Snapshot.SessionName,
+				ClientApplicationURI: info.Snapshot.ClientApplicationURI,
+				RemoteAddress:        info.Snapshot.RemoteAddress,
+				Attached:             info.Attached,
+				SecurityPolicy:       info.SecurityPolicy,
+				SecurityMode:         info.SecurityMode,
+				AuthMechanism:        info.AuthMechanism,
+				UserID:               info.UserID,
+				SubscriptionCount:    info.SubscriptionCount,
+				MonitoredItemCount:   info.MonitoredItemCount,
+				TimeoutMs:            info.TimeoutMs,
+			}
 		}
 		return views
 	})
+	runtime.SetSessionClientInfoHandler(upstream.SessionClientInfo)
 
-	runContext, cancel := context.WithCancel(ctx)
+	httpListener, err := net.Listen("tcp", cfg.HTTPListen)
+	if err != nil {
+		_ = upstream.Close()
+		return fmt.Errorf("listen HTTP %s: %w", cfg.HTTPListen, err)
+	}
+	opcListener, err := upstream.Listen()
+	if err != nil {
+		_ = httpListener.Close()
+		_ = upstream.Close()
+		return err
+	}
+
+	runContext, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := runtime.Start(runContext); err != nil {
+		_ = opcListener.Close()
+		_ = httpListener.Close()
 		_ = upstream.Close()
 		return err
 	}
@@ -109,7 +148,7 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 	mux.Handle("/metrics", apiHandler)
 	mux.Handle("/", webassets.Handler())
 	httpServer := &http.Server{
-		Addr: cfg.HTTPListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+		Addr: cfg.HTTPListen, Handler: withAllowedHosts(cfg.HTTPAllowedHosts, withSecurityHeaders(mux)), ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20,
 	}
 
@@ -118,10 +157,13 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 		err  error
 	}
 	results := make(chan serverResult, 2)
-	go func() { results <- serverResult{name: "http", err: httpServer.ListenAndServe()} }()
-	go func() { results <- serverResult{name: "opc", err: upstream.ListenAndServe()} }()
-	logger.Info("RCD Manager started", "opc_endpoint", endpoint, "http_listen", cfg.HTTPListen,
-		"version", build.Version, "commit", build.Commit)
+	go func() { results <- serverResult{name: "http", err: httpServer.Serve(httpListener)} }()
+	go func() { results <- serverResult{name: "opc", err: upstream.Serve(runContext, opcListener)} }()
+	if onReady != nil {
+		onReady()
+	}
+	logger.Info("RCD Manager started", "opc_endpoint", endpoint, "opc_listen", opcListener.Addr().String(),
+		"http_listen", httpListener.Addr().String(), "version", build.Version, "commit", build.Commit)
 
 	var runErr error
 	select {
@@ -131,32 +173,124 @@ func RunProgram(ctx context.Context, cfg config.Config) error {
 			runErr = fmt.Errorf("%s server stopped: %w", result.name, result.err)
 		}
 	}
-	cancel()
-	shutdownContext, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+
+	// Stage 1: mark closing, close SSE broker, and cancel shutdownContext
+	// immediately so /api/v1/events streams and ProbeSource requests drop
+	// instead of blocking HTTP shutdown.
+	runtime.BeginShutdown()
+
+	shutdownDeadline := time.Now().Add(cfg.ShutdownTimeout)
+	shutdownContext, shutdownCancel := context.WithDeadline(context.Background(), shutdownDeadline)
 	defer shutdownCancel()
+
+	// Stage 2: drain HTTP and upstream OPC servers in parallel with half of
+	// the shutdown budget so Stage 3 always retains sufficient time to stop
+	// lower supervisors and flush durable SQLite state before defer
+	// repository.Close() and defer logCloser.Close().
+	stage2Budget := cfg.ShutdownTimeout / 2
+	if stage2Budget <= 0 {
+		stage2Budget = cfg.ShutdownTimeout
+	}
+	stage2Context, stage2Cancel := context.WithTimeout(shutdownContext, stage2Budget)
+	defer stage2Cancel()
+
 	type shutdownResult struct {
 		name string
 		err  error
 	}
-	shutdowns := make(chan shutdownResult, 3)
-	go func() { shutdowns <- shutdownResult{name: "http", err: httpServer.Shutdown(shutdownContext)} }()
-	go func() { shutdowns <- shutdownResult{name: "opc", err: upstream.Close()} }()
-	go func() { shutdowns <- shutdownResult{name: "runtime", err: runtime.CloseContext(shutdownContext)} }()
-	for completed := 0; completed < 3; completed++ {
+	serverShutdowns := make(chan shutdownResult, 2)
+	go func() { serverShutdowns <- shutdownResult{name: "http", err: httpServer.Shutdown(stage2Context)} }()
+	go func() { serverShutdowns <- shutdownResult{name: "opc", err: upstream.Close()} }()
+	for completed := 0; completed < 2; completed++ {
 		select {
-		case result := <-shutdowns:
+		case result := <-serverShutdowns:
 			if result.err != nil && runErr == nil {
 				runErr = fmt.Errorf("%s shutdown: %w", result.name, result.err)
 			}
-		case <-shutdownContext.Done():
+		case <-stage2Context.Done():
+			_ = httpServer.Close()
 			if runErr == nil {
-				runErr = fmt.Errorf("shutdown exceeded %s: %w", cfg.ShutdownTimeout, shutdownContext.Err())
+				runErr = fmt.Errorf("server shutdown exceeded %s: %w", stage2Budget, stage2Context.Err())
 			}
-			completed = 3
+			completed = 2
 		}
+	}
+
+	// Stage 3: stop lower supervisors, wait for in-flight commands and probes,
+	// and flush dirty durable state before defer repository.Close() and logCloser.Close().
+	cancel()
+	if err := runtime.CloseContext(shutdownContext); err != nil && runErr == nil {
+		runErr = fmt.Errorf("runtime shutdown: %w", err)
 	}
 	logger.Info("RCD Manager stopped")
 	return runErr
+}
+
+// withAllowedHosts enforces an optional Host allowlist. When allowedHosts is
+// empty (the default), all intranet IPs and hostnames are allowed without
+// restriction.
+func withAllowedHosts(allowedHosts []string, next http.Handler) http.Handler {
+	if len(allowedHosts) == 0 {
+		return next
+	}
+	allowedHostOnly := make(map[string]struct{}, len(allowedHosts))
+	allowedHostPort := make(map[string]struct{}, len(allowedHosts))
+	for _, entry := range allowedHosts {
+		normalized, hasPort := normalizeAllowedHost(entry)
+		if normalized == "" {
+			continue
+		}
+		if hasPort {
+			allowedHostPort[normalized] = struct{}{}
+		} else {
+			allowedHostOnly[normalized] = struct{}{}
+		}
+	}
+	if len(allowedHostOnly) == 0 && len(allowedHostPort) == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqFull, hasPort := normalizeAllowedHost(r.Host)
+		reqHost := reqFull
+		if hasPort {
+			if host, _, err := net.SplitHostPort(strings.TrimSpace(r.Host)); err == nil {
+				reqHost = strings.ToLower(strings.Trim(host, "[]"))
+			}
+		}
+		if _, ok := allowedHostOnly[reqHost]; ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if hasPort {
+			if _, ok := allowedHostPort[reqFull]; ok {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		http.Error(w, "host not allowed", http.StatusForbidden)
+	})
+}
+
+func normalizeAllowedHost(raw string) (normalized string, hasPort bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if host, port, err := net.SplitHostPort(trimmed); err == nil && port != "" {
+		return strings.ToLower(strings.Trim(host, "[]")) + ":" + port, true
+	}
+	return strings.ToLower(strings.Trim(trimmed, "[]")), false
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := w.Header()
+		headers.Set("X-Frame-Options", "DENY")
+		headers.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+		headers.Set("X-Content-Type-Options", "nosniff")
+		headers.Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func advertisedEndpoint(listen, advertisedHost string) (string, error) {

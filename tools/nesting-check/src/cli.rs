@@ -79,6 +79,10 @@ pub fn run(cli: Cli) -> ExitCode {
         deps_medium: cli.deps_medium,
         deps_high: cli.deps_high,
     };
+    if let Err(msg) = thresholds.validate() {
+        eprintln!("阈值参数无效：{}", msg);
+        return ExitCode::from(EXIT_TOOL_ERROR);
+    }
 
     // ---- 加载 CSV（可选）----
     let csv_kks = match cli.csv_dir.as_deref() {
@@ -213,5 +217,40 @@ fn print_brief(r: &crate::metrics::RuleReport) {
     }
     if !r.missing_in_csv.is_empty() {
         println!("    └── 运行期缺失变量: {}", r.missing_in_csv.join(", "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_rejects_non_monotonic_thresholds_with_tool_error() {
+        let cli = Cli::try_parse_from([
+            "nesting-check",
+            "--calc",
+            "nonexistent.toml",
+            "--depth-medium",
+            "5",
+            "--depth-high",
+            "3",
+            "--depth-critical",
+            "6",
+        ])
+        .expect("CLI 解析应成功");
+        assert_eq!(run(cli), ExitCode::from(EXIT_TOOL_ERROR));
+    }
+
+    #[test]
+    fn cli_rejects_zero_thresholds_with_tool_error() {
+        let cli = Cli::try_parse_from([
+            "nesting-check",
+            "--calc",
+            "nonexistent.toml",
+            "--deps-medium",
+            "0",
+        ])
+        .expect("CLI 解析应成功");
+        assert_eq!(run(cli), ExitCode::from(EXIT_TOOL_ERROR));
     }
 }

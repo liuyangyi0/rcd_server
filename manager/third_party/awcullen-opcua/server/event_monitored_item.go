@@ -3,10 +3,10 @@
 package server
 
 import (
+	"reflect"
+	"sync"
 	"sync/atomic"
 	"time"
-
-	"sync"
 
 	"github.com/awcullen/opcua/ua"
 	deque "github.com/gammazero/deque"
@@ -156,12 +156,13 @@ func (mi *EventMonitoredItem) SetMonitoringMode(mode ua.MonitoringMode) {
 	if mi.monitoringMode == mode {
 		return
 	}
+	oldMode := mi.monitoringMode
 	mi.stopMonitoring()
 	mi.monitoringMode = mode
 	if mode == ua.MonitoringModeDisabled {
 		mi.queue.Clear()
 		atomic.AddUint32(&mi.sub.disabledMonitoredItemCount, 1)
-	} else {
+	} else if oldMode == ua.MonitoringModeDisabled {
 		atomic.AddUint32(&mi.sub.disabledMonitoredItemCount, ^uint32(0))
 	}
 	mi.startMonitoring()
@@ -194,7 +195,7 @@ func (mi *EventMonitoredItem) setFilter(filter any) {
 	}
 }
 
-func (mi *EventMonitoredItem) enqueue(item []ua.Variant) {
+func (mi *EventMonitoredItem) enqueue(item []ua.Variant) []MonitoredItem {
 	overflow := false
 	if mi.discardOldest {
 		for mi.queue.Len() >= int(mi.queueSize) {
@@ -215,38 +216,111 @@ func (mi *EventMonitoredItem) enqueue(item []ua.Variant) {
 			atomic.AddUint32(&mi.sub.monitoringQueueOverflowCount, 1)
 		}
 	}
-	if mi.triggeredItems != nil {
-		for _, item := range mi.triggeredItems {
-			item.SetTriggered(true)
-			// log.Printf("Item %d triggered %d", mi.id, item.id)
-		}
+	if len(mi.triggeredItems) == 0 {
+		return nil
 	}
+	return append([]MonitoredItem(nil), mi.triggeredItems...)
 }
 
 func (mi *EventMonitoredItem) OnEvent(evt ua.Event) {
 	mi.Lock()
-	if mi.deleted {
+	if mi.deleted || mi.monitoringMode == ua.MonitoringModeDisabled {
 		mi.Unlock()
 		return
 	}
+	var triggered []MonitoredItem
 	if res, ok := mi.whereClause(evt, 0).(bool); ok && res {
-		mi.enqueue(mi.selectFields(evt))
+		triggered = mi.enqueue(mi.selectFields(evt))
 	}
 	mi.Unlock()
+	notifyTriggeredItems(triggered)
 }
 
 var (
 	attributeOperandEventType = ua.SimpleAttributeOperand{TypeDefinitionID: ua.ObjectTypeIDBaseEventType, BrowsePath: ua.ParseBrowsePath("EventType"), AttributeID: ua.AttributeIDValue}
 )
 
-func (mi *EventMonitoredItem) whereClause(evt ua.Event, idx int) any {
-	if idx >= len(mi.eventFilter.WhereClause.Elements) {
-		return true
+const (
+	maxWhereClauseDepth       = 32
+	maxWhereClauseElements    = 256
+	maxWhereClauseEvaluations = 256
+)
+
+func validateEventFilter(ef ua.EventFilter) ua.StatusCode {
+	elems := ef.WhereClause.Elements
+	if len(elems) == 0 {
+		return ua.Good
 	}
-	element := mi.eventFilter.WhereClause.Elements[idx]
+	if len(elems) > maxWhereClauseElements {
+		return ua.BadEventFilterInvalid
+	}
+	for i, elem := range elems {
+		switch elem.FilterOperator {
+		case ua.FilterOperatorEquals:
+			if len(elem.FilterOperands) < 2 {
+				return ua.BadEventFilterInvalid
+			}
+		case ua.FilterOperatorOfType:
+			if len(elem.FilterOperands) < 1 {
+				return ua.BadEventFilterInvalid
+			}
+		}
+		for _, operand := range elem.FilterOperands {
+			if op, ok := operand.(ua.ElementOperand); ok {
+				if uint64(op.Index) >= uint64(len(elems)) || int(op.Index) <= i {
+					return ua.BadEventFilterInvalid
+				}
+			}
+		}
+	}
+	depths := make([]int, len(elems))
+	for i := len(elems) - 1; i >= 0; i-- {
+		d := 1
+		for _, operand := range elems[i].FilterOperands {
+			if op, ok := operand.(ua.ElementOperand); ok {
+				if childDepth := depths[int(op.Index)] + 1; childDepth > d {
+					d = childDepth
+				}
+			}
+		}
+		if d > maxWhereClauseDepth {
+			return ua.BadEventFilterInvalid
+		}
+		depths[i] = d
+	}
+	return ua.Good
+}
+
+func (mi *EventMonitoredItem) whereClause(evt ua.Event, idx int) any {
+	if len(mi.eventFilter.WhereClause.Elements) == 0 {
+		return idx == 0
+	}
+	steps := 0
+	return mi.evalWhereClause(evt, idx, 0, make(map[int]struct{}), &steps)
+}
+
+func (mi *EventMonitoredItem) evalWhereClause(evt ua.Event, idx int, depth int, active map[int]struct{}, steps *int) any {
+	elements := mi.eventFilter.WhereClause.Elements
+	if depth >= maxWhereClauseDepth || idx < 0 || idx >= len(elements) {
+		return false
+	}
+	*steps++
+	if *steps > maxWhereClauseEvaluations {
+		return false
+	}
+	if _, seen := active[idx]; seen {
+		return false
+	}
+	active[idx] = struct{}{}
+	defer delete(active, idx)
+
+	element := elements[idx]
 	switch element.FilterOperator {
 
 	case ua.FilterOperatorEquals:
+		if len(element.FilterOperands) < 2 {
+			return false
+		}
 		var a, b ua.Variant
 		switch c := element.FilterOperands[0].(type) {
 		case ua.LiteralOperand:
@@ -254,7 +328,10 @@ func (mi *EventMonitoredItem) whereClause(evt ua.Event, idx int) any {
 		case ua.SimpleAttributeOperand:
 			a = evt.GetAttribute(c)
 		case ua.ElementOperand:
-			a = mi.whereClause(evt, int(c.Index))
+			if uint64(c.Index) >= uint64(len(elements)) {
+				return false
+			}
+			a = mi.evalWhereClause(evt, int(c.Index), depth+1, active, steps)
 		default:
 			return false
 		}
@@ -264,17 +341,23 @@ func (mi *EventMonitoredItem) whereClause(evt ua.Event, idx int) any {
 		case ua.SimpleAttributeOperand:
 			b = evt.GetAttribute(c)
 		case ua.ElementOperand:
-			b = mi.whereClause(evt, int(c.Index))
+			if uint64(c.Index) >= uint64(len(elements)) {
+				return false
+			}
+			b = mi.evalWhereClause(evt, int(c.Index), depth+1, active, steps)
 		default:
 			return false
 		}
-		return a == b
+		return reflect.DeepEqual(a, b)
 
 	case ua.FilterOperatorOfType:
+		if len(element.FilterOperands) < 1 {
+			return false
+		}
 		if a, ok := element.FilterOperands[0].(ua.LiteralOperand); ok {
 			if b, ok := a.Value.(ua.NodeID); ok {
 				if c, ok := evt.GetAttribute(attributeOperandEventType).(ua.NodeID); ok {
-					if c == b || mi.srv.namespaceManager.IsSubtype(c, b) {
+					if c == b || (mi.srv != nil && mi.srv.namespaceManager != nil && mi.srv.namespaceManager.IsSubtype(c, b)) {
 						return true
 					}
 				}
@@ -350,10 +433,19 @@ func (mi *EventMonitoredItem) notificationsAvailable(tn time.Time, late bool, re
 
 // AddTriggeredItem adds a item to be triggered by this item.
 func (mi *EventMonitoredItem) AddTriggeredItem(item MonitoredItem) bool {
+	if item == nil || item.ID() == mi.id {
+		return false
+	}
 	mi.Lock()
 	if mi.deleted {
 		mi.Unlock()
 		return false
+	}
+	for _, existing := range mi.triggeredItems {
+		if existing.ID() == item.ID() {
+			mi.Unlock()
+			return true
+		}
 	}
 	mi.triggeredItems = append(mi.triggeredItems, item)
 	mi.Unlock()
@@ -362,6 +454,9 @@ func (mi *EventMonitoredItem) AddTriggeredItem(item MonitoredItem) bool {
 
 // RemoveTriggeredItem removes an item to be triggered by this item.
 func (mi *EventMonitoredItem) RemoveTriggeredItem(item MonitoredItem) bool {
+	if item == nil {
+		return false
+	}
 	mi.Lock()
 	if mi.deleted {
 		mi.Unlock()

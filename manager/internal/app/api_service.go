@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,6 +73,12 @@ func (r *Runtime) Overview(ctx context.Context) (api.Overview, error) {
 	}
 	result.OpenAlarms, result.UnacknowledgedAlarms = openAlarms, unacknowledged
 	return result, nil
+}
+
+func (r *Runtime) LastLowerDataAt() time.Time {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastLowerDataAt
 }
 
 func (r *Runtime) ListGroups(_ context.Context) ([]api.GroupView, error) {
@@ -145,17 +153,19 @@ func (r *Runtime) CreateGroup(ctx context.Context, mutation api.GroupMutation) (
 		return api.GroupView{}, err
 	}
 	var created domain.Group
-	if err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
 		var persistErr error
 		created, persistErr = r.repo.CreateGroup(ctx, domain.Group{ID: mutation.ID, Name: strings.TrimSpace(mutation.Name)})
 		if persistErr == nil {
 			replaceGroupInPlace(candidate, created)
 		}
 		return persistErr
-	}); err != nil {
+	})
+	if err != nil {
 		return api.GroupView{}, err
 	}
 	r.reconcileAfterConfiguration()
+	r.emitSessionRouteChanges(routeChanges)
 	r.audit(ctx, "group.create", mutation.ID, created.Revision, nil)
 	r.broker.Publish(api.Event{Type: "group.changed", Data: created})
 	return r.groupView(created), nil
@@ -184,17 +194,19 @@ func (r *Runtime) UpdateGroup(ctx context.Context, id string, revision uint64, m
 		return api.GroupView{}, err
 	}
 	var updated domain.Group
-	if err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
 		var persistErr error
 		updated, persistErr = r.repo.UpdateGroup(ctx, current, revision)
 		if persistErr == nil {
 			replaceGroupInPlace(candidate, updated)
 		}
 		return persistErr
-	}); err != nil {
+	})
+	if err != nil {
 		return api.GroupView{}, err
 	}
 	r.reconcileAfterConfiguration()
+	r.emitSessionRouteChanges(routeChanges)
 	r.audit(ctx, "group.update", id, updated.Revision, nil)
 	r.broker.Publish(api.Event{Type: "group.changed", Data: updated})
 	return r.groupView(updated), nil
@@ -225,16 +237,19 @@ func (r *Runtime) DeleteGroup(ctx context.Context, id string, revision uint64) e
 		candidateSources = append(candidateSources, source)
 	}
 	r.mu.RLock()
-	candidateCatalogs := cloneCatalogMap(r.catalogs)
+	beforeCatalogs := cloneCatalogMap(r.catalogs)
+	beforeIndex := r.index
 	r.mu.RUnlock()
+	candidateCatalogs := cloneCatalogMap(beforeCatalogs)
 	for _, source := range removedSources {
 		delete(candidateCatalogs, source.ID)
 	}
-	candidateIndex, states, candidateConflictCount, err := validateCatalogs(candidateCatalogs)
+	candidateIndex, states, _, err := validateCatalogs(candidateCatalogs)
 	if err != nil {
 		return err
 	}
-	candidateConflictCount += r.enforceCatalogQuarantine(candidateIndex, states, "")
+	candidateConflictCount := r.enforceCatalogQuarantine(candidateIndex, candidateCatalogs, states, "")
+	recoveredLive := r.promoteRecoveredLiveCatalogStates(beforeCatalogs, candidateCatalogs, candidateIndex, states, "")
 	for sourceIndex := range candidateSources {
 		if state, ok := states[candidateSources[sourceIndex].ID]; ok {
 			candidateSources[sourceIndex].CatalogState = state
@@ -243,12 +258,21 @@ func (r *Runtime) DeleteGroup(ctx context.Context, id string, revision uint64) e
 			candidateCatalogs[candidateSources[sourceIndex].ID] = catalog
 		}
 	}
+	var newQuarantines map[string]string
 	if err := r.validateUpstream(candidateIndex, candidate, candidateSources); err != nil {
-		return err
+		candidateIndex, states, candidateConflictCount, recoveredLive, newQuarantines, err = r.quarantineIncompatiblePeers(
+			beforeCatalogs, beforeIndex, candidateCatalogs, candidate, candidateSources,
+			"", "", "",
+			candidateIndex, states, candidateConflictCount, recoveredLive, err,
+		)
+		if err != nil {
+			return err
+		}
 	}
-	if err := r.routes.CommitConfiguration(candidate, candidateSources, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(candidate, candidateSources, func() error {
 		return r.repo.DeleteGroupCascade(ctx, id, revision)
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	for _, source := range removedSources {
@@ -263,6 +287,11 @@ func (r *Runtime) DeleteGroup(ctx context.Context, id string, revision uint64) e
 		delete(r.statuses, source.ID)
 		delete(r.dirtyCatalogs, source.ID)
 		delete(r.quarantinedSources, source.ID)
+		delete(r.sourceBadPoints, source.ID)
+		delete(r.sourceBadSince, source.ID)
+		delete(r.sourceBadEpoch, source.ID)
+		delete(r.pointQualityOpen, source.ID)
+		delete(r.dataStaleOpen, source.ID)
 		for key := range r.ackSequences {
 			if strings.HasPrefix(key, source.ID+"\x00") {
 				delete(r.ackSequences, key)
@@ -270,22 +299,35 @@ func (r *Runtime) DeleteGroup(ctx context.Context, id string, revision uint64) e
 			}
 		}
 	}
+	for peerID, reason := range newQuarantines {
+		r.quarantinedSources[peerID] = reason
+	}
+	if len(newQuarantines) > 0 {
+		r.upstreamReconcileError = firstQuarantineReason(newQuarantines)
+	}
 	if len(r.dirtyCatalogs) == 0 {
 		r.catalogPersistError = ""
 	}
+	statusChanges := r.syncCatalogStatusesLocked(states, candidateIndex, time.Now().UTC())
 	r.mu.Unlock()
+	r.persistPeerCatalogStateChanges(beforeCatalogs, candidateCatalogs, "", newQuarantines)
+	for _, change := range statusChanges {
+		r.persistLowerStatusTransition(change.previous, change.current, change.existed)
+	}
 	for _, source := range removedSources {
 		deleted := opc.LowerStatus{SourceID: source.ID}
 		r.persistLowerStatusTransition(deleted, deleted, true)
 	}
 	r.reconcileAfterConfiguration()
+	r.emitSessionRouteChanges(routeChanges)
+	r.backfillRecoveredSourcesLocked(recoveredLive)
 	r.audit(ctx, "group.delete", id, revision, nil)
 	r.broker.Publish(api.Event{Type: "group.changed", Data: map[string]string{"deleted_id": id}})
 	return nil
 }
 
 func (r *Runtime) SetDefaultSource(ctx context.Context, groupID, sourceID string, revision uint64) (api.GroupView, error) {
-	group, err := r.setDefault(ctx, groupID, sourceID, revision, "web")
+	group, err := r.setDefault(ctx, groupID, sourceID, revision, requestActor(ctx))
 	if err != nil {
 		return api.GroupView{}, err
 	}
@@ -319,23 +361,206 @@ func (r *Runtime) setDefault(ctx context.Context, groupID, sourceID string, revi
 			return domain.Group{}, domain.ErrSourceNotSelectable
 		}
 	}
+	previousSourceID := group.DefaultSourceID
 	group.DefaultSourceID = sourceID
 	candidate := replaceGroup(oldGroups, group)
 	var persisted domain.Group
-	if err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(candidate, oldSources, func() error {
 		var persistErr error
 		persisted, persistErr = r.repo.UpdateGroup(ctx, group, revision)
 		if persistErr == nil {
 			replaceGroupInPlace(candidate, persisted)
 		}
 		return persistErr
-	}); err != nil {
+	})
+	if err != nil {
 		return domain.Group{}, err
 	}
+	r.emitSessionRouteChanges(routeChanges)
 	r.recordSelection(groupID)
-	r.audit(ctx, "group.default_source", groupID, persisted.Revision, map[string]any{"source_id": sourceID, "actor": actor})
+	r.audit(ctx, "group.default_source", groupID, persisted.Revision, map[string]any{
+		"previous_source_id": previousSourceID,
+		"source_id":          sourceID,
+		"actor":              actor,
+	})
 	r.broker.Publish(api.Event{Type: "group.changed", Data: persisted})
 	return persisted, nil
+}
+
+func (r *Runtime) SwitchGroup(ctx context.Context, groupID string, expectedRevision uint64, req api.GroupSwitchRequest) (api.GroupSwitchResult, error) {
+	sourceID := strings.TrimSpace(req.SourceID)
+	sessionIDs := make([]string, 0, len(req.SessionIDs))
+	seenSessions := make(map[string]struct{}, len(req.SessionIDs))
+	for _, raw := range req.SessionIDs {
+		sid := strings.TrimSpace(raw)
+		if sid == "" {
+			continue
+		}
+		if _, dup := seenSessions[sid]; dup {
+			continue
+		}
+		seenSessions[sid] = struct{}{}
+		sessionIDs = append(sessionIDs, sid)
+	}
+	if !req.UpdateDefault && !req.ApplyAllSessions && len(sessionIDs) == 0 {
+		return api.GroupSwitchResult{}, &domain.FieldError{Field: "target", Message: "at least one switch target must be specified"}
+	}
+	if sourceID == "" && (req.ApplyAllSessions || len(sessionIDs) > 0) {
+		return api.GroupSwitchResult{}, &domain.FieldError{Field: "source_id", Message: "source_id is required when switching sessions"}
+	}
+
+	selectSessions := req.ApplyAllSessions || len(sessionIDs) > 0
+	var sessionMeta map[string]api.SessionView
+	if selectSessions {
+		r.mu.RLock()
+		metadataProvider := r.sessionViews
+		r.mu.RUnlock()
+		if metadataProvider != nil {
+			sessionMeta = metadataProvider()
+		}
+	}
+
+	r.configMu.Lock()
+	if r.closing.Load() {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, domain.ErrShuttingDown
+	}
+	oldGroups, oldSources := r.routes.Groups(), r.routes.Sources()
+	group, ok := groupByID(oldGroups, groupID)
+	if !ok {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, domain.ErrNotFound
+	}
+	if expectedRevision != 0 && group.Revision != expectedRevision {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, &domain.RevisionConflictError{Expected: expectedRevision, Actual: group.Revision}
+	}
+	if r.routes.PendingCount(groupID) > 0 {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, domain.ErrGroupPending
+	}
+	if sourceID != "" {
+		source, exists := sourceByID(oldSources, sourceID)
+		if !exists {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, domain.ErrNotFound
+		}
+		if source.GroupID != groupID {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, domain.ErrSourceNotInGroup
+		}
+		if !source.Enabled || !source.CatalogState.Selectable() {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, domain.ErrSourceNotSelectable
+		}
+	}
+
+	updatedGroup := group
+	previousDefault := group.DefaultSourceID
+	var configRouteChanges []domain.SessionRouteChange
+	var switchedRecords []domain.SessionSwitchRecord
+	switch {
+	case req.UpdateDefault && selectSessions:
+		nextGroup := group
+		nextGroup.DefaultSourceID = sourceID
+		candidate := replaceGroup(oldGroups, nextGroup)
+		var persisted domain.Group
+		var commitErr error
+		configRouteChanges, switchedRecords, commitErr = r.routes.CommitConfigurationAndSelectSessions(
+			candidate, oldSources,
+			domain.SessionSelection{
+				GroupID:    groupID,
+				SourceID:   sourceID,
+				ApplyAll:   req.ApplyAllSessions,
+				SessionIDs: sessionIDs,
+			},
+			func() error {
+				var persistErr error
+				persisted, persistErr = r.repo.UpdateGroup(ctx, nextGroup, group.Revision)
+				if persistErr == nil {
+					replaceGroupInPlace(candidate, persisted)
+				}
+				return persistErr
+			},
+		)
+		if commitErr != nil {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, commitErr
+		}
+		updatedGroup = persisted
+	case req.UpdateDefault:
+		nextGroup := group
+		nextGroup.DefaultSourceID = sourceID
+		candidate := replaceGroup(oldGroups, nextGroup)
+		var persisted domain.Group
+		var commitErr error
+		configRouteChanges, commitErr = r.routes.CommitConfiguration(candidate, oldSources, func() error {
+			var persistErr error
+			persisted, persistErr = r.repo.UpdateGroup(ctx, nextGroup, group.Revision)
+			if persistErr == nil {
+				replaceGroupInPlace(candidate, persisted)
+			}
+			return persistErr
+		})
+		if commitErr != nil {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, commitErr
+		}
+		updatedGroup = persisted
+	case selectSessions:
+		var selectErr error
+		switchedRecords, selectErr = r.routes.SelectSessions(groupID, sourceID, req.ApplyAllSessions, sessionIDs)
+		if selectErr != nil {
+			r.configMu.Unlock()
+			return api.GroupSwitchResult{}, selectErr
+		}
+	}
+	r.configMu.Unlock()
+
+	r.emitSessionRouteChanges(configRouteChanges)
+	selectionEvents := uint64(len(switchedRecords))
+	if req.UpdateDefault {
+		selectionEvents++
+	}
+	r.recordSelections(groupID, selectionEvents)
+	actor := requestActor(ctx)
+	if req.UpdateDefault {
+		r.audit(ctx, "group.default_source", groupID, updatedGroup.Revision, map[string]any{
+			"previous_source_id": previousDefault,
+			"source_id":          sourceID,
+			"actor":              actor,
+			"batch_switch":       true,
+		})
+		r.broker.Publish(api.Event{Type: "group.changed", GroupID: groupID, Revision: updatedGroup.Revision, Data: updatedGroup})
+	}
+	switchedIDs := make([]string, 0, len(switchedRecords))
+	for _, rec := range switchedRecords {
+		switchedIDs = append(switchedIDs, rec.SessionID)
+		r.queueSessionRefresh(rec.SessionID, groupID)
+		details := map[string]any{
+			"previous_source_id": rec.PreviousSourceID,
+			"source_id":          sourceID,
+			"actor":              actor,
+			"batch_switch":       true,
+		}
+		if meta, exists := sessionMeta[rec.SessionID]; exists && meta.ClientName != "" {
+			details["session_client_name"] = meta.ClientName
+		}
+		r.audit(ctx, "session.selection", rec.SessionID+"/"+groupID, rec.Route.Revision, details)
+		r.broker.Publish(api.Event{
+			Type:      "selection.changed",
+			SessionID: rec.SessionID,
+			GroupID:   groupID,
+			Revision:  rec.Route.Revision,
+			Data:      map[string]any{"session_id": rec.SessionID, "route": rec.Route},
+		})
+	}
+	return api.GroupSwitchResult{
+		Group:            r.groupView(updatedGroup),
+		UpdatedDefault:   req.UpdateDefault,
+		SwitchedSessions: len(switchedIDs),
+		SessionIDs:       switchedIDs,
+	}, nil
 }
 
 func (r *Runtime) ListSources(_ context.Context) ([]api.SourceView, error) {
@@ -366,18 +591,54 @@ func (r *Runtime) sourceView(source domain.Source) api.SourceView {
 		SessionState: string(opc.SessionInactive), SubscriptionState: string(opc.SubscriptionInactive)}
 	r.mu.RLock()
 	status, ok := r.statuses[source.ID]
+	catalog := r.catalogs[source.ID]
 	var conflicts []domain.CatalogConflictDetail
 	if r.index != nil {
 		conflicts = conflictsForSource(r.index.union.Conflicts, source.ID)
 	}
+	quarantineReason := r.quarantinedSources[source.ID]
 	r.mu.RUnlock()
+	if !catalog.DiscoveredAt.IsZero() {
+		discovered := catalog.DiscoveredAt
+		view.CatalogDiscoveredAt = &discovered
+	}
+	for _, node := range catalog.Nodes {
+		if node.Retired {
+			continue
+		}
+		if node.Class == domain.NodeClassMethod {
+			view.MethodCount++
+		} else {
+			view.VariableCount++
+		}
+	}
+	if quarantineReason != "" {
+		detail := domain.CatalogConflictDetail{
+			Kind:      domain.ConflictUpstreamRejected,
+			GroupID:   source.GroupID,
+			SourceIDs: []string{source.ID},
+			Message:   quarantineReason,
+		}
+		if !containsConflict(conflicts, detail) {
+			conflicts = append(conflicts, detail)
+		}
+	}
 	view.CatalogConflicts = conflicts
 	if ok {
 		view.ConnectionState = string(status.Connection)
 		view.SessionState = string(status.Session)
 		view.SubscriptionState = string(status.Subscription)
+		if !status.ConnectedAt.IsZero() {
+			ts := status.ConnectedAt
+			view.ConnectedAt = &ts
+		}
+		if !status.DisconnectedAt.IsZero() {
+			ts := status.DisconnectedAt
+			view.DisconnectedAt = &ts
+		}
 		view.LastDataAt = status.LastDataAt
 		view.LastProbeAt = status.LastProbeAt
+		view.LastProbeLatencyMs = status.LastProbeLatencyMs
 		view.LastError = status.LastError
 		view.ReconnectCount = status.ReconnectCount
 		view.MonitoredCount = status.PointCount
@@ -385,8 +646,9 @@ func (r *Runtime) sourceView(source domain.Source) api.SourceView {
 	if len(conflicts) > 0 && view.LastError == "" {
 		view.LastError = catalogConflictSummary(conflicts)
 	}
-	stats := r.SourcePointStatistics(source.ID)
+	stats, statusCodeCounts := r.sourcePointDetails(source.ID)
 	view.GoodPoints, view.BadPoints, view.TotalPoints = stats.Good, stats.Bad, stats.Total
+	view.StatusCodeCounts = statusCodeCounts
 	return view
 }
 
@@ -410,7 +672,13 @@ func catalogConflictSummary(conflicts []domain.CatalogConflictDetail) string {
 	limit := min(len(conflicts), visible)
 	parts := make([]string, 0, limit+1)
 	for _, conflict := range conflicts[:limit] {
-		parts = append(parts, fmt.Sprintf("%s %s (%s)", conflict.Kind, conflict.Identifier, strings.Join(conflict.SourceIDs, ",")))
+		if conflict.Identifier != "" {
+			parts = append(parts, fmt.Sprintf("%s %s (%s)", conflict.Kind, conflict.Identifier, strings.Join(conflict.SourceIDs, ",")))
+		} else if conflict.Message != "" {
+			parts = append(parts, fmt.Sprintf("%s: %s (%s)", conflict.Kind, conflict.Message, strings.Join(conflict.SourceIDs, ",")))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (%s)", conflict.Kind, strings.Join(conflict.SourceIDs, ",")))
+		}
 	}
 	if len(conflicts) > visible {
 		parts = append(parts, fmt.Sprintf("and %d more", len(conflicts)-visible))
@@ -438,11 +706,11 @@ func (r *Runtime) CreateSource(ctx context.Context, mutation api.SourceMutation)
 	candidateCatalogs := cloneCatalogMap(r.catalogs)
 	r.mu.RUnlock()
 	candidateCatalogs[source.ID] = domain.SourceCatalog{SourceID: source.ID, GroupID: source.GroupID, State: domain.CatalogDiscovering}
-	candidateIndex, states, candidateConflictCount, err := validateCatalogs(candidateCatalogs)
+	candidateIndex, states, _, err := validateCatalogs(candidateCatalogs)
 	if err != nil {
 		return api.SourceView{}, err
 	}
-	candidateConflictCount += r.enforceCatalogQuarantine(candidateIndex, states, "")
+	candidateConflictCount := r.enforceCatalogQuarantine(candidateIndex, candidateCatalogs, states, "")
 	for i := range candidate {
 		if state, ok := states[candidate[i].ID]; ok {
 			candidate[i].CatalogState = state
@@ -459,14 +727,15 @@ func (r *Runtime) CreateSource(ctx context.Context, mutation api.SourceMutation)
 		password = *mutation.Password
 	}
 	var created domain.Source
-	if err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
 		var persistErr error
 		created, persistErr = r.repo.CreateSource(ctx, source, password)
 		if persistErr == nil {
 			replaceSourceInPlace(candidate, created)
 		}
 		return persistErr
-	}); err != nil {
+	})
+	if err != nil {
 		return api.SourceView{}, err
 	}
 	r.mu.Lock()
@@ -483,6 +752,7 @@ func (r *Runtime) CreateSource(ctx context.Context, mutation api.SourceMutation)
 		}
 	}
 	r.reconcileAfterConfiguration()
+	r.emitSessionRouteChanges(routeChanges)
 	r.audit(ctx, "source.create", created.ID, created.Revision, map[string]any{"group_id": created.GroupID})
 	r.broker.Publish(api.Event{Type: "source.status", Data: r.sourceView(created)})
 	return r.sourceView(created), nil
@@ -521,6 +791,15 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 		(updatedInput.GroupID != current.GroupID && r.routes.PendingCount(updatedInput.GroupID) > 0) {
 		return api.SourceView{}, domain.ErrGroupPending
 	}
+	if mutation.Password == nil && current.HasPassword &&
+		(current.Username != updatedInput.Username ||
+			endpointTargetChanged(current.Endpoint, updatedInput.Endpoint) ||
+			securityDowngraded(current.SecurityPolicy, current.SecurityMode, updatedInput.SecurityPolicy, updatedInput.SecurityMode)) {
+		// Prevent old credentials from ever being sent to a changed username,
+		// changed host/port, or over a downgraded (e.g. plaintext) security mode.
+		empty := ""
+		mutation.Password = &empty
+	}
 	resetCatalog := current.Endpoint != updatedInput.Endpoint || current.GroupID != updatedInput.GroupID ||
 		current.SecurityMode != updatedInput.SecurityMode || current.SecurityPolicy != updatedInput.SecurityPolicy
 	restartRequired := resetCatalog || current.Username != updatedInput.Username || current.Enabled != updatedInput.Enabled || mutation.Password != nil
@@ -533,34 +812,44 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 	}
 	candidate := replaceSource(oldSources, updatedInput)
 	r.mu.RLock()
-	candidateCatalogs := cloneCatalogMap(r.catalogs)
+	beforeCatalogs := cloneCatalogMap(r.catalogs)
 	currentIndex := r.index
 	candidateConflictCount := r.conflictCount
 	r.mu.RUnlock()
+	candidateCatalogs := cloneCatalogMap(beforeCatalogs)
 	candidateIndex := currentIndex
+	var states map[string]domain.CatalogState
+	var recoveredLive []string
+	var newQuarantines map[string]string
 	if resetCatalog {
 		previous := candidateCatalogs[id]
-		if current.GroupID != updatedInput.GroupID {
+		if current.GroupID != updatedInput.GroupID || previous.State == domain.CatalogConflict || currentIndex == nil {
 			// Old-group nodes cannot be re-parented as tombstones in the new
-			// group: doing so creates artificial cross-group duplicates. The
-			// upstream reconciler already retires business nodes absent from the
-			// candidate union, so a group move starts with an empty catalog.
+			// group: doing so creates artificial cross-group duplicates.
+			// Conflicted or unpublished nodes are also dropped so resetting a
+			// source allows conflicts to heal cleanly.
 			previous.Nodes = nil
 		} else {
-			for nodeIndex := range previous.Nodes {
-				previous.Nodes[nodeIndex].Retired = true
+			retained := make([]domain.CatalogNode, 0, len(previous.Nodes))
+			for _, node := range previous.Nodes {
+				if !currentIndex.sourceHasNode(id, node.Key.Identifier) {
+					continue
+				}
+				node.Retired = true
+				retained = append(retained, node)
 			}
+			previous.Nodes = retained
 		}
 		previous.GroupID = updatedInput.GroupID
 		previous.State = domain.CatalogDiscovering
 		candidateCatalogs[id] = previous
-		var states map[string]domain.CatalogState
 		var validateErr error
-		candidateIndex, states, candidateConflictCount, validateErr = validateCatalogs(candidateCatalogs)
+		candidateIndex, states, _, validateErr = validateCatalogs(candidateCatalogs)
 		if validateErr != nil {
 			return api.SourceView{}, validateErr
 		}
-		candidateConflictCount += r.enforceCatalogQuarantine(candidateIndex, states, id)
+		candidateConflictCount = r.enforceCatalogQuarantine(candidateIndex, candidateCatalogs, states, id)
+		recoveredLive = r.promoteRecoveredLiveCatalogStates(beforeCatalogs, candidateCatalogs, candidateIndex, states, id)
 		for sourceIndex := range candidate {
 			if state, ok := states[candidate[sourceIndex].ID]; ok {
 				candidate[sourceIndex].CatalogState = state
@@ -571,10 +860,19 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 		}
 	}
 	if err := r.validateUpstream(candidateIndex, oldGroups, candidate); err != nil {
-		return api.SourceView{}, err
+		if resetCatalog {
+			candidateIndex, states, candidateConflictCount, recoveredLive, newQuarantines, err = r.quarantineIncompatiblePeers(
+				beforeCatalogs, currentIndex, candidateCatalogs, oldGroups, candidate,
+				id, id, id,
+				candidateIndex, states, candidateConflictCount, recoveredLive, err,
+			)
+		}
+		if err != nil {
+			return api.SourceView{}, err
+		}
 	}
 	var updated domain.Source
-	if err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
 		var persistErr error
 		if resetCatalog {
 			updated, persistErr = r.repo.UpdateSourceAndResetCatalog(ctx, updatedInput, mutation.Password, revision)
@@ -585,7 +883,8 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 			replaceSourceInPlace(candidate, updated)
 		}
 		return persistErr
-	}); err != nil {
+	})
+	if err != nil {
 		return api.SourceView{}, err
 	}
 	// RouteTable preserves the validated in-memory CatalogState when SQLite is
@@ -603,16 +902,39 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 		}
 	}
 	if resetCatalog {
+		r.cache.DeleteSource(id)
 		r.mu.Lock()
 		r.catalogs = candidateCatalogs
 		r.index = candidateIndex
 		r.conflictCount = candidateConflictCount
 		delete(r.quarantinedSources, id)
+		delete(r.sourceBadPoints, id)
+		delete(r.sourceBadSince, id)
+		delete(r.sourceBadEpoch, id)
+		delete(r.pointQualityOpen, id)
+		delete(r.dataStaleOpen, id)
+		for peerID, reason := range newQuarantines {
+			r.quarantinedSources[peerID] = reason
+		}
+		if len(newQuarantines) > 0 {
+			r.upstreamReconcileError = firstQuarantineReason(newQuarantines)
+		}
 		delete(r.dirtyCatalogs, id)
+		for key := range r.ackSequences {
+			if strings.HasPrefix(key, id+"\x00") {
+				delete(r.ackSequences, key)
+				delete(r.ackEpochs, key)
+			}
+		}
 		if len(r.dirtyCatalogs) == 0 {
 			r.catalogPersistError = ""
 		}
+		statusChanges := r.syncCatalogStatusesLocked(states, candidateIndex, time.Now().UTC())
 		r.mu.Unlock()
+		r.persistPeerCatalogStateChanges(beforeCatalogs, candidateCatalogs, id, newQuarantines)
+		for _, change := range statusChanges {
+			r.persistLowerStatusTransition(change.previous, change.current, change.existed)
+		}
 	}
 	if restartRequired && updated.Enabled && r.running.Load() {
 		if err := r.startLower(updated); err != nil {
@@ -621,6 +943,8 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 		}
 	}
 	r.reconcileAfterConfiguration()
+	r.emitSessionRouteChanges(routeChanges)
+	r.backfillRecoveredSourcesLocked(recoveredLive)
 	r.audit(ctx, "source.update", id, updated.Revision, map[string]any{"group_id": updated.GroupID})
 	r.broker.Publish(api.Event{Type: "source.status", Data: r.sourceView(updated)})
 	return r.sourceView(updated), nil
@@ -642,14 +966,17 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 	}
 	candidate := removeSource(oldSources, id)
 	r.mu.RLock()
-	candidateCatalogs := cloneCatalogMap(r.catalogs)
+	beforeCatalogs := cloneCatalogMap(r.catalogs)
+	beforeIndex := r.index
 	r.mu.RUnlock()
+	candidateCatalogs := cloneCatalogMap(beforeCatalogs)
 	delete(candidateCatalogs, id)
-	candidateIndex, states, candidateConflictCount, err := validateCatalogs(candidateCatalogs)
+	candidateIndex, states, _, err := validateCatalogs(candidateCatalogs)
 	if err != nil {
 		return err
 	}
-	candidateConflictCount += r.enforceCatalogQuarantine(candidateIndex, states, "")
+	candidateConflictCount := r.enforceCatalogQuarantine(candidateIndex, candidateCatalogs, states, "")
+	recoveredLive := r.promoteRecoveredLiveCatalogStates(beforeCatalogs, candidateCatalogs, candidateIndex, states, "")
 	for sourceIndex := range candidate {
 		if state, ok := states[candidate[sourceIndex].ID]; ok {
 			candidate[sourceIndex].CatalogState = state
@@ -658,12 +985,21 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 			candidateCatalogs[candidate[sourceIndex].ID] = catalog
 		}
 	}
+	var newQuarantines map[string]string
 	if err := r.validateUpstream(candidateIndex, oldGroups, candidate); err != nil {
-		return err
+		candidateIndex, states, candidateConflictCount, recoveredLive, newQuarantines, err = r.quarantineIncompatiblePeers(
+			beforeCatalogs, beforeIndex, candidateCatalogs, oldGroups, candidate,
+			"", "", "",
+			candidateIndex, states, candidateConflictCount, recoveredLive, err,
+		)
+		if err != nil {
+			return err
+		}
 	}
-	if err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
 		return r.repo.DeleteSource(ctx, id, revision)
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	r.stopLower(id)
@@ -675,6 +1011,17 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 	delete(r.statuses, id)
 	delete(r.dirtyCatalogs, id)
 	delete(r.quarantinedSources, id)
+	delete(r.sourceBadPoints, id)
+	delete(r.sourceBadSince, id)
+	delete(r.sourceBadEpoch, id)
+	delete(r.pointQualityOpen, id)
+	delete(r.dataStaleOpen, id)
+	for peerID, reason := range newQuarantines {
+		r.quarantinedSources[peerID] = reason
+	}
+	if len(newQuarantines) > 0 {
+		r.upstreamReconcileError = firstQuarantineReason(newQuarantines)
+	}
 	for key := range r.ackSequences {
 		if strings.HasPrefix(key, id+"\x00") {
 			delete(r.ackSequences, key)
@@ -684,10 +1031,17 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 	if len(r.dirtyCatalogs) == 0 {
 		r.catalogPersistError = ""
 	}
+	statusChanges := r.syncCatalogStatusesLocked(states, candidateIndex, time.Now().UTC())
 	r.mu.Unlock()
+	r.persistPeerCatalogStateChanges(beforeCatalogs, candidateCatalogs, id, newQuarantines)
+	for _, change := range statusChanges {
+		r.persistLowerStatusTransition(change.previous, change.current, change.existed)
+	}
 	deleted := opc.LowerStatus{SourceID: id}
 	r.persistLowerStatusTransition(deleted, deleted, true)
 	r.reconcileAfterConfiguration()
+	r.emitSessionRouteChanges(routeChanges)
+	r.backfillRecoveredSourcesLocked(recoveredLive)
 	r.audit(ctx, "source.delete", id, revision, nil)
 	r.broker.Publish(api.Event{Type: "source.status", Data: map[string]string{"deleted_id": id}})
 	return nil
@@ -716,16 +1070,23 @@ func (r *Runtime) ListSessions(_ context.Context) ([]api.SessionView, error) {
 }
 
 func (r *Runtime) recordSelection(groupID string) {
+	r.recordSelections(groupID, 1)
+}
+
+func (r *Runtime) recordSelections(groupID string, count uint64) {
+	if count == 0 {
+		return
+	}
 	now := time.Now().UTC()
 	r.mu.Lock()
-	r.selectionCount++
+	r.selectionCount += count
 	r.lastSelectionAt = now
 	r.groupLastSelectedAt[groupID] = now
 	r.mu.Unlock()
 }
 
 func (r *Runtime) SetSessionSelection(ctx context.Context, sessionID, groupID, sourceID string, revision uint64) (domain.GroupRoute, error) {
-	return r.selectSourceWithContext(ctx, sessionID, groupID, sourceID, revision, "web")
+	return r.selectSourceWithContext(ctx, sessionID, groupID, sourceID, revision, requestActor(ctx))
 }
 
 func (r *Runtime) ListPoints(_ context.Context, request api.PageRequest) (api.PointPage, error) {
@@ -749,7 +1110,7 @@ func (r *Runtime) ListPoints(_ context.Context, request api.PageRequest) (api.Po
 	if index != nil {
 		// catalogIndex instances are immutable after publication, so filtering a
 		// large directory does not hold the hot sample/status mutex.
-		points = append(points, index.filteredPoints(request.GroupID, request.SourceID, request.Status, request.Query)...)
+		points = append(points, index.filteredPointsWithKind(request.GroupID, request.SourceID, request.Status, request.Kind, request.Query)...)
 	}
 	makeView := func(point indexedPoint) api.PointView {
 		group := findGroup(groups, point.GroupID)
@@ -758,8 +1119,6 @@ func (r *Runtime) ListPoints(_ context.Context, request api.PageRequest) (api.Po
 			selected = session.Routes[point.GroupID].SourceID
 		} else if request.RouteSourceID != "" {
 			selected = request.RouteSourceID
-		} else if request.SourceID != "" {
-			selected = request.SourceID
 		}
 		sample := r.sampleForSourceAtIndex(selected, point, index)
 		copySample := sample
@@ -785,6 +1144,9 @@ func (r *Runtime) ListPoints(_ context.Context, request api.PageRequest) (api.Po
 	views := make([]api.PointView, 0, min(len(points), limit))
 	total := 0
 	for _, point := range points {
+		if point.Node.Class != domain.NodeClassVariable {
+			continue
+		}
 		view := makeView(point)
 		if !matchesStatus(request.Status, view.Sample.StatusCode) {
 			continue
@@ -887,6 +1249,10 @@ func (r *Runtime) audit(ctx context.Context, kind, target string, revision uint6
 	r.mu.Lock()
 	if err != nil {
 		r.dirtyAudits[key] = entry
+		if overflow := len(r.dirtyAudits) - maxDirtyQueueItems; overflow > 0 {
+			evictOldestDirtyAuditsLocked(r.dirtyAudits, overflow)
+			r.droppedAudits += uint64(overflow)
+		}
 		r.auditPersistError = err.Error()
 	} else if len(r.dirtyAudits) == 0 {
 		r.auditPersistError = ""
@@ -924,7 +1290,7 @@ func (r *Runtime) rebuildIndexLocked() {
 			sources[i].CatalogState = state
 		}
 	}
-	_ = r.routes.ApplyConfiguration(groups, sources)
+	_, _ = r.routes.ApplyConfiguration(groups, sources)
 }
 
 func validateSourceMutation(mutation api.SourceMutation) error {
@@ -937,15 +1303,101 @@ func validateSourceMutation(mutation api.SourceMutation) error {
 	if strings.TrimSpace(mutation.Name) == "" {
 		return &domain.FieldError{Field: "name", Message: "must not be empty"}
 	}
-	endpoint, err := url.Parse(mutation.Endpoint)
-	if err != nil || endpoint.Scheme != "opc.tcp" || endpoint.Host == "" {
-		return &domain.FieldError{Field: "endpoint", Message: "must be an opc.tcp URL"}
+	if err := validateOPCEndpointURL(mutation.Endpoint); err != nil {
+		return err
 	}
 	policy, mode := normalizedSecurity(mutation.SecurityPolicy, mutation.SecurityMode)
 	if !((policy == "None" && mode == "None") || (policy == "Basic256Sha256" && mode == "SignAndEncrypt")) {
 		return &domain.FieldError{Field: "security", Message: "supported combinations are None/None and Basic256Sha256/SignAndEncrypt"}
 	}
 	return nil
+}
+
+func validateOPCEndpointURL(raw string) error {
+	if len(raw) > maxOPCEndpointLength {
+		return &domain.FieldError{Field: "endpoint", Message: fmt.Sprintf("must not exceed %d bytes", maxOPCEndpointLength)}
+	}
+	trimmed := strings.TrimSpace(raw)
+	endpoint, err := url.Parse(trimmed)
+	if err != nil || endpoint.Scheme != "opc.tcp" || endpoint.Host == "" || endpoint.User != nil {
+		return &domain.FieldError{Field: "endpoint", Message: "must be an opc.tcp URL"}
+	}
+	host := endpoint.Hostname()
+	if host == "" {
+		return &domain.FieldError{Field: "endpoint", Message: "must include an endpoint host"}
+	}
+	if portText := endpoint.Port(); portText != "" {
+		port, portErr := strconv.Atoi(portText)
+		if portErr != nil || port < 1 || port > 65535 {
+			return &domain.FieldError{Field: "endpoint", Message: "endpoint port must be between 1 and 65535"}
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		return &domain.FieldError{Field: "endpoint", Message: "endpoint host cannot be an unspecified address (0.0.0.0 or ::)"}
+	}
+	return nil
+}
+
+func endpointTargetChanged(oldEndpoint, newEndpoint string) bool {
+	oldURL, oldErr := url.Parse(strings.TrimSpace(oldEndpoint))
+	newURL, newErr := url.Parse(strings.TrimSpace(newEndpoint))
+	if oldErr != nil || newErr != nil {
+		return strings.TrimSpace(oldEndpoint) != strings.TrimSpace(newEndpoint)
+	}
+	return !strings.EqualFold(oldURL.Hostname(), newURL.Hostname()) || oldURL.Port() != newURL.Port()
+}
+
+func securityDowngraded(oldPolicy, oldMode, newPolicy, newMode string) bool {
+	return securityStrength(newPolicy, newMode) < securityStrength(oldPolicy, oldMode)
+}
+
+func securityStrength(policy, mode string) int {
+	p, m := normalizedSecurity(policy, mode)
+	if p == "None" || m == "None" {
+		return 0
+	}
+	if strings.EqualFold(m, "Sign") {
+		return 1
+	}
+	return 2
+}
+
+func evictOldestDirtyAuditsLocked(entries map[string]domain.AuditEntry, count int) {
+	if count <= 0 || len(entries) == 0 {
+		return
+	}
+	if count == 1 {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for key, entry := range entries {
+			if first || entry.OccurredAt.Before(oldestTime) || (entry.OccurredAt.Equal(oldestTime) && key < oldestKey) {
+				oldestKey = key
+				oldestTime = entry.OccurredAt
+				first = false
+			}
+		}
+		delete(entries, oldestKey)
+		return
+	}
+	type item struct {
+		key string
+		at  time.Time
+	}
+	items := make([]item, 0, len(entries))
+	for key, entry := range entries {
+		items = append(items, item{key: key, at: entry.OccurredAt})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].at.Equal(items[j].at) {
+			return items[i].at.Before(items[j].at)
+		}
+		return items[i].key < items[j].key
+	})
+	limit := min(count, len(items))
+	for i := range limit {
+		delete(entries, items[i].key)
+	}
 }
 
 func sourceFromMutation(mutation api.SourceMutation) domain.Source {
@@ -968,7 +1420,9 @@ func normalizedSecurity(policy, mode string) (string, string) {
 }
 
 func validateStableID(field, id string) error {
-	id = strings.TrimSpace(id)
+	if id != strings.TrimSpace(id) {
+		return &domain.FieldError{Field: field, Message: "must not contain leading or trailing whitespace"}
+	}
 	if id == "" || len(id) > 64 {
 		return &domain.FieldError{Field: field, Message: "must contain 1-64 characters"}
 	}

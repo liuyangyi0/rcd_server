@@ -7,26 +7,30 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"rcd_manager/internal/domain"
 )
 
 type Options struct {
-	Logger *slog.Logger
-	Now    func() time.Time
+	Logger            *slog.Logger
+	Now               func() time.Time
+	HeartbeatInterval time.Duration
 }
 
 type Handler struct {
-	service Service
-	logger  *slog.Logger
-	now     func() time.Time
-	mux     *http.ServeMux
+	service           Service
+	logger            *slog.Logger
+	now               func() time.Time
+	heartbeatInterval time.Duration
+	mux               *http.ServeMux
 }
 
 func New(service Service, options Options) http.Handler {
@@ -41,7 +45,11 @@ func New(service Service, options Options) http.Handler {
 	if now == nil {
 		now = time.Now
 	}
-	h := &Handler{service: service, logger: logger, now: now, mux: http.NewServeMux()}
+	heartbeatInterval := options.HeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 15 * time.Second
+	}
+	h := &Handler{service: service, logger: logger, now: now, heartbeatInterval: heartbeatInterval, mux: http.NewServeMux()}
 	h.routes()
 	return h.middleware(h.mux)
 }
@@ -54,9 +62,11 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("PUT /api/v1/groups/{id}", h.updateGroup)
 	h.mux.HandleFunc("DELETE /api/v1/groups/{id}", h.deleteGroup)
 	h.mux.HandleFunc("PUT /api/v1/groups/{id}/default-source", h.setDefaultSource)
+	h.mux.HandleFunc("PUT /api/v1/groups/{id}/switch", h.switchGroup)
 
 	h.mux.HandleFunc("GET /api/v1/sources", h.listSources)
 	h.mux.HandleFunc("POST /api/v1/sources", h.createSource)
+	h.mux.HandleFunc("POST /api/v1/sources/probe", h.probeSourceDraft)
 	h.mux.HandleFunc("GET /api/v1/sources/{id}", h.getSource)
 	h.mux.HandleFunc("PUT /api/v1/sources/{id}", h.updateSource)
 	h.mux.HandleFunc("DELETE /api/v1/sources/{id}", h.deleteSource)
@@ -71,6 +81,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/v1/commands", h.listCommands)
 	h.mux.HandleFunc("GET /api/v1/commands/export", h.exportCommands)
 	h.mux.HandleFunc("GET /api/v1/alarms", h.listAlarms)
+	h.mux.HandleFunc("POST /api/v1/alarms/acknowledge-all", h.acknowledgeAllAlarms)
 	h.mux.HandleFunc("PUT /api/v1/alarms/{id}/acknowledgement", h.acknowledgeAlarm)
 	h.mux.HandleFunc("PUT /api/v1/alarms/{id}/silence", h.silenceAlarm)
 	h.mux.HandleFunc("GET /api/v1/source-events", h.listSourceEvents)
@@ -99,10 +110,7 @@ func (h *Handler) middleware(next http.Handler) http.Handler {
 		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 			remoteAddress = host
 		}
-		operator := strings.TrimSpace(r.Header.Get("X-RCD-Operator"))
-		if len(operator) > 64 {
-			operator = operator[:64]
-		}
+		operator := sanitizeOperator(r.Header.Get("X-RCD-Operator"))
 		actor := "web"
 		if operator != "" {
 			actor = operator
@@ -204,6 +212,42 @@ func (h *Handler) setDefaultSource(w http.ResponseWriter, r *http.Request) {
 	h.respond(w, value, err, http.StatusOK)
 }
 
+func (h *Handler) switchGroup(w http.ResponseWriter, r *http.Request) {
+	var expectedRevision uint64
+	if strings.TrimSpace(r.Header.Get("If-Match")) != "" {
+		rev, ok := requireRevision(w, r)
+		if !ok {
+			return
+		}
+		expectedRevision = rev
+	}
+	var req GroupSwitchRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	if req.UpdateDefault && expectedRevision == 0 {
+		if _, ok := requireRevision(w, r); !ok {
+			return
+		}
+	}
+	cleanedSessions := make([]string, 0, len(req.SessionIDs))
+	for _, sid := range req.SessionIDs {
+		if trimmed := strings.TrimSpace(sid); trimmed != "" {
+			cleanedSessions = append(cleanedSessions, trimmed)
+		}
+	}
+	req.SessionIDs = cleanedSessions
+	if !req.UpdateDefault && !req.ApplyAllSessions && len(req.SessionIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "at least one switch target (update_default, apply_all_sessions, or session_ids) is required", nil)
+		return
+	}
+	value, err := h.service.SwitchGroup(r.Context(), r.PathValue("id"), expectedRevision, req)
+	if err == nil {
+		setETag(w, value.Group.Revision)
+	}
+	h.respond(w, value, err, http.StatusOK)
+}
+
 func (h *Handler) listSources(w http.ResponseWriter, r *http.Request) {
 	value, err := h.service.ListSources(r.Context())
 	h.respond(w, map[string]any{"items": value}, err, http.StatusOK)
@@ -266,6 +310,15 @@ func (h *Handler) deleteSource(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) probeSource(w http.ResponseWriter, r *http.Request) {
 	value, err := h.service.ProbeSource(r.Context(), r.PathValue("id"))
+	h.respond(w, value, err, http.StatusOK)
+}
+
+func (h *Handler) probeSourceDraft(w http.ResponseWriter, r *http.Request) {
+	var req SourceProbeDraftRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	value, err := h.service.ProbeSourceDraft(r.Context(), req)
 	h.respond(w, value, err, http.StatusOK)
 }
 
@@ -362,6 +415,11 @@ func (h *Handler) acknowledgeAlarm(w http.ResponseWriter, r *http.Request) {
 	h.respond(w, value, err, http.StatusOK)
 }
 
+func (h *Handler) acknowledgeAllAlarms(w http.ResponseWriter, r *http.Request) {
+	value, err := h.service.AcknowledgeAllAlarms(r.Context())
+	h.respond(w, value, err, http.StatusOK)
+}
+
 func (h *Handler) silenceAlarm(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseInt64Path(w, r.PathValue("id"))
 	if !ok {
@@ -425,7 +483,7 @@ func (h *Handler) exportConfiguration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Disposition", `attachment; filename="rcd-manager-configuration.json"`)
-	writeJSON(w, http.StatusOK, value)
+	h.writeJSON(w, http.StatusOK, value)
 }
 
 func (h *Handler) importConfiguration(w http.ResponseWriter, r *http.Request) {
@@ -475,58 +533,100 @@ func (h *Handler) exportCSV(w http.ResponseWriter, r *http.Request, points bool)
 		return
 	}
 	request.Limit, request.Offset = 1000, 0
-	filename := "rcd-manager-commands.csv"
 	if points {
-		filename = "rcd-manager-points.csv"
-	}
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
-	writer := csv.NewWriter(w)
-	if points {
+		page, pageErr := h.service.ListPoints(r.Context(), request)
+		if pageErr != nil {
+			h.respond(w, nil, pageErr, http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="rcd-manager-points.csv"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+		writer := csv.NewWriter(w)
 		_ = writer.Write([]string{"NodeId", "BrowseName", "GroupId", "SourceId", "NodeClass", "DataType", "Value", "StatusCode", "SourceTimestamp"})
 		for {
-			page, pageErr := h.service.ListPoints(r.Context(), request)
-			if pageErr != nil {
-				return
-			}
 			for _, point := range page.Items {
 				var value, status, sourceTimestamp string
-				if point.Sample != nil {
-					encoded, _ := json.Marshal(point.Sample.Value)
-					value = string(encoded)
+				if point.Node.Class != domain.NodeClassMethod && point.Sample != nil {
+					value = formatCSVSampleValue(point.Sample.Value)
 					status = fmt.Sprintf("0x%08X", uint32(point.Sample.StatusCode))
-					sourceTimestamp = point.Sample.SourceTimestamp.Format(time.RFC3339Nano)
+					if ts := point.Sample.EffectiveTimestamp(); !ts.IsZero() {
+						sourceTimestamp = ts.Format(time.RFC3339Nano)
+					}
 				}
-				_ = writer.Write([]string{point.Node.Key.Identifier, point.Node.BrowseName, point.GroupID, point.SelectedSourceID,
-					string(point.Node.Class), string(point.Node.DataType), value, status, sourceTimestamp})
+				_ = writer.Write([]string{
+					sanitizeCSVCell(point.Node.Key.Identifier),
+					sanitizeCSVCell(point.Node.BrowseName),
+					sanitizeCSVCell(point.GroupID),
+					sanitizeCSVCell(point.SelectedSourceID),
+					string(point.Node.Class),
+					string(point.Node.DataType),
+					value,
+					status,
+					sourceTimestamp,
+				})
 			}
 			request.Offset += len(page.Items)
 			if len(page.Items) == 0 || request.Offset >= page.Total {
+				break
+			}
+			page, pageErr = h.service.ListPoints(r.Context(), request)
+			if pageErr != nil {
+				h.logger.Error("export points CSV interrupted", "offset", request.Offset, "error", pageErr)
 				break
 			}
 		}
-	} else {
-		_ = writer.Write([]string{"Id", "StartedAt", "FinishedAt", "Kind", "State", "GroupId", "SourceId", "Port", "SessionId", "StatusCode", "Error"})
-		for {
-			page, pageErr := h.service.ListCommands(r.Context(), request)
-			if pageErr != nil {
-				return
+		writer.Flush()
+		return
+	}
+
+	page, pageErr := h.service.ListCommands(r.Context(), request)
+	if pageErr != nil {
+		h.respond(w, nil, pageErr, http.StatusOK)
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="rcd-manager-commands.csv"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+	writer := csv.NewWriter(w)
+	_ = writer.Write([]string{"Id", "StartedAt", "FinishedAt", "Kind", "State", "GroupId", "SourceId", "Port", "SessionId", "StatusCode", "Error", "ClientName", "PayloadPreview", "Response"})
+	for {
+		for _, command := range page.Items {
+			startedAt := ""
+			if !command.StartedAt.IsZero() {
+				startedAt = command.StartedAt.Format(time.RFC3339Nano)
 			}
-			for _, command := range page.Items {
-				finishedAt := ""
-				if !command.FinishedAt.IsZero() {
-					finishedAt = command.FinishedAt.Format(time.RFC3339Nano)
-				}
-				_ = writer.Write([]string{command.ID, command.StartedAt.Format(time.RFC3339Nano), finishedAt,
-					command.Kind, string(command.State), command.GroupID, command.SourceID, command.Port, command.SessionID,
-					fmt.Sprintf("0x%08X", uint32(command.StatusCode)), command.Error})
+			finishedAt := ""
+			if !command.FinishedAt.IsZero() {
+				finishedAt = command.FinishedAt.Format(time.RFC3339Nano)
 			}
-			request.Offset += len(page.Items)
-			if len(page.Items) == 0 || request.Offset >= page.Total {
-				break
-			}
+			_ = writer.Write([]string{
+				sanitizeCSVCell(command.ID),
+				startedAt,
+				finishedAt,
+				sanitizeCSVCell(command.Kind),
+				string(command.State),
+				sanitizeCSVCell(command.GroupID),
+				sanitizeCSVCell(command.SourceID),
+				sanitizeCSVCell(command.Port),
+				sanitizeCSVCell(command.SessionID),
+				fmt.Sprintf("0x%08X", uint32(command.StatusCode)),
+				sanitizeCSVCell(command.Error),
+				sanitizeCSVCell(command.ClientName),
+				sanitizeCSVCell(command.PayloadPreview),
+				sanitizeCSVCell(command.Response),
+			})
+		}
+		request.Offset += len(page.Items)
+		if len(page.Items) == 0 || request.Offset >= page.Total {
+			break
+		}
+		page, pageErr = h.service.ListCommands(r.Context(), request)
+		if pageErr != nil {
+			h.logger.Error("export commands CSV interrupted", "offset", request.Offset, "error", pageErr)
+			break
 		}
 	}
 	writer.Flush()
@@ -538,7 +638,7 @@ func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 	if !status.OK {
 		code = http.StatusServiceUnavailable
 	}
-	writeJSON(w, code, status)
+	h.writeJSON(w, code, status)
 }
 
 func (h *Handler) ready(w http.ResponseWriter, r *http.Request) {
@@ -547,12 +647,11 @@ func (h *Handler) ready(w http.ResponseWriter, r *http.Request) {
 	if !status.OK {
 		code = http.StatusServiceUnavailable
 	}
-	writeJSON(w, code, status)
+	h.writeJSON(w, code, status)
 }
 
 func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeError(w, http.StatusInternalServerError, "stream_unsupported", "streaming is not supported", nil)
 		return
 	}
@@ -564,21 +663,52 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 	if subscription.Close != nil {
 		defer subscription.Close()
 	}
+	const sseWriteTimeout = 10 * time.Second
+	rc := http.NewResponseController(w)
+	flush := func() bool {
+		if flushErr := rc.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
+			return false
+		}
+		return true
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, ": connected\n\n")
-	flusher.Flush()
-	heartbeat := time.NewTicker(15 * time.Second)
+	_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	if _, err := io.WriteString(w, "retry: 3000\n\n: connected\n\n"); err != nil {
+		return
+	}
+	if !flush() {
+		return
+	}
+	heartbeat := time.NewTicker(h.heartbeatInterval)
 	defer heartbeat.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			_, _ = io.WriteString(w, ": heartbeat\n\n")
-			flusher.Flush()
+			payload := struct {
+				ServerTime      string `json:"server_time"`
+				LastLowerDataAt string `json:"last_lower_data_at"`
+			}{
+				ServerTime: h.now().UTC().Format(time.RFC3339),
+			}
+			if lastData := h.service.LastLowerDataAt(); !lastData.IsZero() {
+				payload.LastLowerDataAt = lastData.UTC().Format(time.RFC3339)
+			}
+			encoded, marshalErr := json.Marshal(payload)
+			if marshalErr != nil {
+				continue
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+			if _, err := fmt.Fprintf(w, "event: heartbeat\ndata: %s\n\n", encoded); err != nil {
+				return
+			}
+			if !flush() {
+				return
+			}
 		case event, open := <-subscription.Events:
 			if !open {
 				return
@@ -591,18 +721,25 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 				h.logger.Error("encode SSE event", "error", marshalErr, "type", event.Type)
 				continue
 			}
+			_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
 			if event.ID != "" {
-				_, _ = fmt.Fprintf(w, "id: %s\n", sanitizeSSEField(event.ID))
+				if _, err := fmt.Fprintf(w, "id: %s\n", sanitizeSSEField(event.ID)); err != nil {
+					return
+				}
 			}
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", sanitizeSSEField(event.Type), payload)
-			flusher.Flush()
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", sanitizeSSEField(event.Type), payload); err != nil {
+				return
+			}
+			if !flush() {
+				return
+			}
 		}
 	}
 }
 
 func (h *Handler) respond(w http.ResponseWriter, value any, err error, success int) {
 	if err == nil {
-		writeJSON(w, success, value)
+		h.writeJSON(w, success, value)
 		return
 	}
 	status, code, details := mapError(err)
@@ -629,6 +766,10 @@ func mapError(err error) (int, string, any) {
 		return http.StatusConflict, "source_not_selectable", nil
 	case errors.Is(err, domain.ErrSourceNotInGroup), errors.Is(err, domain.ErrInvalid):
 		return http.StatusUnprocessableEntity, "invalid_request", nil
+	case errors.Is(err, ErrTooManySubscribers):
+		return http.StatusServiceUnavailable, "too_many_subscribers", nil
+	case errors.Is(err, domain.ErrTooManyRequests):
+		return http.StatusTooManyRequests, "too_many_requests", nil
 	case errors.Is(err, domain.ErrShuttingDown):
 		return http.StatusServiceUnavailable, "shutting_down", nil
 	default:
@@ -695,8 +836,8 @@ func parseInt64Path(w http.ResponseWriter, value string) (int64, bool) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
-	contentType := r.Header.Get("Content-Type")
-	if mediaType := strings.TrimSpace(strings.Split(contentType, ";")[0]); mediaType != "application/json" {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
 		err := errors.New("Content-Type must be application/json")
 		writeError(w, http.StatusUnsupportedMediaType, "json_required", err.Error(), nil)
 		return err
@@ -718,12 +859,33 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	return nil
 }
 
+func (h *Handler) writeJSON(w http.ResponseWriter, status int, value any) {
+	writeJSONWithLogger(w, h.logger, status, value)
+}
+
 func writeJSON(w http.ResponseWriter, status int, value any) {
+	writeJSONWithLogger(w, slog.Default(), status, value)
+}
+
+func writeJSONWithLogger(w http.ResponseWriter, logger *slog.Logger, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	if status != http.StatusNoContent {
-		_ = json.NewEncoder(w).Encode(value)
+	if status == http.StatusNoContent {
+		w.WriteHeader(status)
+		return
 	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		if logger != nil {
+			logger.Error("encode JSON response", "status", status, "error", err)
+		}
+		w.Header().Del("Content-Disposition")
+		w.Header().Del("ETag")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "{\"error\":{\"code\":\"internal_error\",\"message\":\"internal server error\",\"details\":null}}\n")
+		return
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(append(encoded, '\n'))
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string, details any) {
@@ -734,25 +896,125 @@ func isUnsafe(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
 }
 
+func sanitizeOperator(raw string) string {
+	if decoded, err := url.PathUnescape(raw); err == nil {
+		raw = decoded
+	}
+	var builder strings.Builder
+	builder.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '@' {
+			continue
+		}
+		builder.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(builder.String())
+	runes := []rune(cleaned)
+	if len(runes) > 64 {
+		cleaned = string(runes[:64])
+	}
+	return cleaned
+}
+
+func formatCSVSampleValue(value any) string {
+	if value == nil {
+		return ""
+	}
+	switch v := value.(type) {
+	case string:
+		return sanitizeCSVCell(v)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'g', -1, 32)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	}
+	sanitized := domain.SanitizeJSONValue(value)
+	encoded, err := json.Marshal(sanitized)
+	if err != nil {
+		return sanitizeCSVCell(fmt.Sprint(sanitized))
+	}
+	result := string(encoded)
+	if !isNumericValue(value) {
+		return sanitizeCSVCell(result)
+	}
+	return result
+}
+
+func isNumericValue(value any) bool {
+	switch value.(type) {
+	case int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64:
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeCSVCell(value string) string {
+	if value == "" {
+		return ""
+	}
+	if isCSVFormulaTrigger(value[0]) {
+		return "'" + value
+	}
+	trimmed := strings.TrimLeftFunc(value, unicode.IsSpace)
+	if trimmed != "" && isCSVFormulaTrigger(trimmed[0]) {
+		return "'" + value
+	}
+	return value
+}
+
+func isCSVFormulaTrigger(b byte) bool {
+	switch b {
+	case '=', '+', '-', '@', '\t', '\r', '\n':
+		return true
+	default:
+		return false
+	}
+}
+
 func checkSameOrigin(r *http.Request) error {
 	fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if fetchSite != "" && fetchSite != "same-origin" && fetchSite != "none" {
 		return errors.New("cross-site browser writes are not allowed")
 	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
-		return nil
-	}
-	parsed, err := url.Parse(origin)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return errors.New("invalid Origin header")
+	if rawContentType := strings.TrimSpace(r.Header.Get("Content-Type")); rawContentType != "" {
+		mediaType, _, err := mime.ParseMediaType(rawContentType)
+		if err != nil {
+			mediaType = strings.ToLower(strings.TrimSpace(strings.Split(rawContentType, ";")[0]))
+		}
+		switch strings.ToLower(mediaType) {
+		case "application/x-www-form-urlencoded", "multipart/form-data", "text/plain":
+			if strings.TrimSpace(r.Header.Get("X-RCD-Request")) == "" {
+				return errors.New("browser simple form content-type requires X-RCD-Request header")
+			}
+		}
 	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if !strings.EqualFold(parsed.Scheme, scheme) || !strings.EqualFold(parsed.Host, r.Host) {
-		return errors.New("write Origin does not match request origin")
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return errors.New("invalid Origin header")
+		}
+		if !strings.EqualFold(parsed.Scheme, scheme) || !strings.EqualFold(parsed.Host, r.Host) {
+			return errors.New("write Origin does not match request origin")
+		}
+		return nil
+	}
+	referer := strings.TrimSpace(r.Header.Get("Referer"))
+	if referer != "" {
+		parsed, err := url.Parse(referer)
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil {
+			return errors.New("invalid Referer header")
+		}
+		if !strings.EqualFold(parsed.Scheme, scheme) || !strings.EqualFold(parsed.Host, r.Host) {
+			return errors.New("write Referer does not match request origin")
+		}
 	}
 	return nil
 }

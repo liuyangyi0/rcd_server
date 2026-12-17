@@ -28,7 +28,30 @@ use crate::runtime_cache::LatestStatusCache;
 
 const WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_COMMANDS_PER_CYCLE: usize = 1024;
+const MAX_QUEUED_COMMANDS_PER_PORT: usize = 64;
 const SLOW_RECEIVE_LOG_THRESHOLD: Duration = Duration::from_secs(2);
+const CANCEL_SLEEP_SLICE: Duration = Duration::from_millis(20);
+
+/// 分片休眠并在每个片段检查取消信号，避免优雅退出被长时间 `sleep` 阻塞。
+pub(super) fn sleep_with_cancel(duration: Duration, cancel: &CancellationToken) -> bool {
+    if cancel.is_cancelled() {
+        return true;
+    }
+    if duration.is_zero() {
+        return false;
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(CANCEL_SLEEP_SLICE));
+    }
+}
 
 enum CycleResult {
     Idle,
@@ -72,7 +95,15 @@ pub fn spawn_serial_worker(
             run_on,
             current_run,
             system_record,
+            &cancel,
         );
+        if cancel.is_cancelled() {
+            info!(
+                "串口 {} worker 启动等待期间收到取消信号，立即退出",
+                port_name
+            );
+            return;
+        }
 
         info!(
             "串口 {} worker 已启动，当前角色: {:?}，设备数: {}，端口启用: {}",
@@ -112,10 +143,9 @@ pub fn spawn_serial_worker(
                     ));
                     manager.prepare_worker_restart();
                     reject_queued_commands(&mut manager, None, &ack_status_tx, "worker_panic");
-                    if cancel.is_cancelled() {
+                    if sleep_with_cancel(Duration::from_secs(1), &cancel) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_secs(1));
                     manager.reconnect();
                     info!(
                         "[串口worker重启] port={} restart_count={} action=resume_polling",
@@ -138,8 +168,8 @@ fn run_worker_loop(
     poll_interval: Duration,
     command_retry_count: u32,
 ) {
-    let mut last_idle_log = Instant::now() - WORKER_HEARTBEAT_INTERVAL;
-    let mut last_heartbeat_log = Instant::now() - WORKER_HEARTBEAT_INTERVAL;
+    let mut last_idle_log: Option<Instant> = None;
+    let mut last_heartbeat_log: Option<Instant> = None;
 
     loop {
         log_worker_heartbeat(manager, port_name, &mut last_heartbeat_log);
@@ -157,20 +187,28 @@ fn run_worker_loop(
                 &mut last_idle_log,
                 "端口被上层设置为禁用，暂停轮询发送",
             );
-            std::thread::sleep(Duration::from_millis(100));
+            if sleep_with_cancel(Duration::from_millis(100), cancel) {
+                info!("串口 {} worker 收到取消信号，退出", port_name);
+                return;
+            }
             continue;
         }
 
         if manager.port_config.devices.is_empty() {
             log_idle_reason(port_name, &mut last_idle_log, "没有设备配置，暂停轮询发送");
-            std::thread::sleep(Duration::from_millis(100));
+            if sleep_with_cancel(Duration::from_millis(100), cancel) {
+                info!("串口 {} worker 收到取消信号，退出", port_name);
+                return;
+            }
             continue;
         }
 
         let cycle_result = match manager.current_run {
-            RunLocation::Primary => run_primary_cycle(manager, ack_status_tx, command_retry_count),
+            RunLocation::Primary => {
+                run_primary_cycle(manager, ack_status_tx, command_retry_count, cancel)
+            }
             RunLocation::Secondary => {
-                run_secondary_cycle(manager, ack_status_tx, command_retry_count)
+                run_secondary_cycle(manager, ack_status_tx, command_retry_count, cancel)
             }
         };
 
@@ -232,7 +270,10 @@ fn run_worker_loop(
         if manager.current_run == RunLocation::Primary {
             manager.index = (manager.index + 1) % manager.port_config.devices.len();
         }
-        std::thread::sleep(poll_interval);
+        if sleep_with_cancel(poll_interval, cancel) {
+            info!("串口 {} worker 收到取消信号，退出", port_name);
+            return;
+        }
     }
 }
 
@@ -246,15 +287,21 @@ fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn log_idle_reason(port_name: &str, last_log: &mut Instant, reason: &str) {
-    if last_log.elapsed() >= WORKER_HEARTBEAT_INTERVAL {
+fn should_emit_periodic_log(last_log: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last_log.is_none_or(|last| now.saturating_duration_since(last) >= interval)
+}
+
+fn log_idle_reason(port_name: &str, last_log: &mut Option<Instant>, reason: &str) {
+    let now = Instant::now();
+    if should_emit_periodic_log(*last_log, now, WORKER_HEARTBEAT_INTERVAL) {
         debug!("串口 {} worker 正常运行但未发送: {}", port_name, reason);
-        *last_log = Instant::now();
+        *last_log = Some(now);
     }
 }
 
-fn log_worker_heartbeat(manager: &SerialManager, port_name: &str, last_log: &mut Instant) {
-    if last_log.elapsed() < WORKER_HEARTBEAT_INTERVAL {
+fn log_worker_heartbeat(manager: &SerialManager, port_name: &str, last_log: &mut Option<Instant>) {
+    let now = Instant::now();
+    if !should_emit_periodic_log(*last_log, now, WORKER_HEARTBEAT_INTERVAL) {
         return;
     }
 
@@ -281,7 +328,7 @@ fn log_worker_heartbeat(manager: &SerialManager, port_name: &str, last_log: &mut
         timeout_count,
         queued_commands
     );
-    *last_log = Instant::now();
+    *last_log = Some(now);
 }
 
 /// 处理接收通道中的所有待处理命令。
@@ -316,6 +363,7 @@ fn process_incoming_commands(
                 manager.port_config.status = status.device_status;
                 if previous != status.device_status {
                     if status.device_status {
+                        manager.on_port_enabled();
                         info!(
                             "[串口已启用] port={} action=wait_for_valid_device_frames",
                             manager.serial_config.port_name
@@ -349,6 +397,7 @@ fn process_incoming_commands(
                     manager.device_states[index].is_enabled = setting.device_status;
                     if previous != setting.device_status {
                         if setting.device_status {
+                            manager.on_device_enabled(index);
                             info!(
                                 "[串口设备已启用] port={} device_id={} index={} action=wait_for_valid_frame",
                                 manager.serial_config.port_name,
@@ -422,19 +471,35 @@ fn enqueue_or_reject_command(
         return;
     }
 
-    manager
-        .command_queue
-        .lock()
-        .unwrap_or_else(|e| {
+    let queue_full = {
+        let mut queue = manager.command_queue.lock().unwrap_or_else(|e| {
             warn!("命令队列锁中毒，恢复: {}", e);
             e.into_inner()
-        })
-        .push_back(QueuedCommand {
-            data,
-            report_ack,
-            ack_id,
-            expires_at,
         });
+        if queue.len() >= MAX_QUEUED_COMMANDS_PER_PORT {
+            true
+        } else {
+            queue.push_back(QueuedCommand {
+                data: data.clone(),
+                report_ack,
+                ack_id,
+                expires_at,
+            });
+            false
+        }
+    };
+    if queue_full {
+        warn!(
+            "[串口命令拒绝] port={} device_id={} reason=queue_full limit={} report_ack={} action=drop_command",
+            manager.serial_config.port_name,
+            data.device_id,
+            MAX_QUEUED_COMMANDS_PER_PORT,
+            report_ack,
+        );
+        if report_ack {
+            send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Failed);
+        }
+    }
 }
 
 /// 丢弃因端口或设备被禁用而不再允许执行的命令，并立即结束其 ACK 等待状态。
@@ -491,6 +556,7 @@ fn run_primary_cycle(
     manager: &mut SerialManager,
     ack_status_tx: &Sender<CommandAckUpdate>,
     command_retry_count: u32,
+    cancel: &CancellationToken,
 ) -> CycleResult {
     let mut queue = manager.command_queue.lock().unwrap_or_else(|e| {
         warn!("命令队列锁中毒，恢复: {}", e);
@@ -498,7 +564,7 @@ fn run_primary_cycle(
     });
     if let Some(cmd) = queue.pop_front() {
         drop(queue);
-        execute_queued_command(manager, cmd, ack_status_tx, command_retry_count);
+        execute_queued_command(manager, cmd, ack_status_tx, command_retry_count, cancel);
         return CycleResult::CommandHandled;
     }
     drop(queue);
@@ -515,13 +581,13 @@ fn run_primary_cycle(
             manager.device_states[idx].current_round = 0;
         } else {
             manager.device_states[idx].current_round += 1;
-            std::thread::sleep(Duration::from_millis(10));
+            let _ = sleep_with_cancel(Duration::from_millis(10), cancel);
             return CycleResult::Idle;
         }
     }
 
     if !manager.device_states[idx].is_enabled {
-        std::thread::sleep(Duration::from_millis(20));
+        let _ = sleep_with_cancel(Duration::from_millis(20), cancel);
         return CycleResult::Idle;
     }
 
@@ -570,6 +636,7 @@ fn run_secondary_cycle(
     manager: &mut SerialManager,
     ack_status_tx: &Sender<CommandAckUpdate>,
     command_retry_count: u32,
+    cancel: &CancellationToken,
 ) -> CycleResult {
     let mut queue = manager.command_queue.lock().unwrap_or_else(|e| {
         warn!("命令队列锁中毒，恢复: {}", e);
@@ -578,7 +645,12 @@ fn run_secondary_cycle(
     if let Some(cmd) = queue.pop_front() {
         drop(queue);
         let report_ack = cmd.report_ack;
-        execute_queued_command(manager, cmd, ack_status_tx, command_retry_count);
+        if report_ack {
+            // 下发需要 ACK 的命令前会清空 RX；先把 rx_pending 中已经完整的转发帧消费掉，
+            // 避免备机多帧粘包场景下无故丢失已收到的状态数据。
+            manager.drain_buffered_forwarded_frames();
+        }
+        execute_queued_command(manager, cmd, ack_status_tx, command_retry_count, cancel);
         if report_ack {
             return CycleResult::CommandHandled;
         }
@@ -592,7 +664,20 @@ fn execute_queued_command(
     command: QueuedCommand,
     ack_status_tx: &Sender<CommandAckUpdate>,
     command_retry_count: u32,
+    cancel: &CancellationToken,
 ) -> bool {
+    if cancel.is_cancelled() {
+        if command.report_ack {
+            send_ack_status(
+                manager,
+                ack_status_tx,
+                command.ack_id,
+                CommandAckStatus::Failed,
+            );
+        }
+        return false;
+    }
+
     if command
         .expires_at
         .is_some_and(|deadline| Instant::now() >= deadline)
@@ -623,6 +708,7 @@ fn execute_queued_command(
         command.expires_at,
         ack_status_tx,
         command_retry_count,
+        cancel,
     )
 }
 
@@ -633,9 +719,18 @@ fn execute_command_with_ack(
     expires_at: Option<Instant>,
     ack_status_tx: &Sender<CommandAckUpdate>,
     command_retry_count: u32,
+    cancel: &CancellationToken,
 ) -> bool {
     let attempts = command_retry_count.max(1);
     for attempt in 1..=attempts {
+        if cancel.is_cancelled() {
+            warn!(
+                "[串口命令取消] port={} device_id={} ack_id={:?} attempt={} action=stop_retrying",
+                manager.serial_config.port_name, command.device_id, ack_id, attempt,
+            );
+            send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Failed);
+            return false;
+        }
         if expires_at.is_some_and(|deadline| Instant::now() >= deadline) {
             warn!(
                 "[串口命令过期] port={} device_id={} ack_id={:?} attempt={} action=stop_retrying",
@@ -648,15 +743,32 @@ fn execute_command_with_ack(
             "串口 {} 下发命令 ACK 尝试 {}/{}",
             manager.serial_config.port_name, attempt, attempts
         );
+        manager.prepare_command_ack_send(command.device_id, ack_id, attempt);
+        if expires_at.is_some_and(|deadline| Instant::now() >= deadline) {
+            warn!(
+                "[串口命令过期] port={} device_id={} ack_id={:?} attempt={} action=stop_before_send",
+                manager.serial_config.port_name, command.device_id, ack_id, attempt,
+            );
+            send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Failed);
+            return false;
+        }
         if !manager.send_command(command.clone()) {
             send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Failed);
             return false;
         }
 
         send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Waiting);
-        if manager.receive_command_ack() {
+        if manager.receive_command_ack(expires_at) {
             send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Received);
             return true;
+        }
+        if cancel.is_cancelled() {
+            warn!(
+                "[串口命令取消] port={} device_id={} ack_id={:?} attempt={} action=stop_retrying",
+                manager.serial_config.port_name, command.device_id, ack_id, attempt,
+            );
+            send_ack_status(manager, ack_status_tx, ack_id, CommandAckStatus::Failed);
+            return false;
         }
     }
 
@@ -690,5 +802,523 @@ fn send_ack_status(
             "串口 {} 命令 ACK 状态回写通道发送失败: {:?}",
             manager.serial_config.port_name, e
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::{self, Read, Write};
+    use std::sync::mpsc;
+
+    use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, StopBits};
+
+    struct ClearingAckPortState {
+        rx_queue: VecDeque<u8>,
+        post_write_replies: VecDeque<Vec<u8>>,
+        input_clears: usize,
+        writes: usize,
+        timeout: Duration,
+        timeout_sleep: Duration,
+    }
+
+    struct ClearingAckPort {
+        state: Arc<Mutex<ClearingAckPortState>>,
+    }
+
+    impl ClearingAckPort {
+        fn new(
+            initial_stale_rx: Vec<u8>,
+            post_write_replies: Vec<Vec<u8>>,
+        ) -> (Self, Arc<Mutex<ClearingAckPortState>>) {
+            let state = Arc::new(Mutex::new(ClearingAckPortState {
+                rx_queue: initial_stale_rx.into(),
+                post_write_replies: post_write_replies.into(),
+                input_clears: 0,
+                writes: 0,
+                timeout: Duration::from_millis(20),
+                timeout_sleep: Duration::ZERO,
+            }));
+            (
+                Self {
+                    state: state.clone(),
+                },
+                state,
+            )
+        }
+    }
+
+    impl Read for ClearingAckPort {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut state = self.state.lock().unwrap();
+            if state.rx_queue.is_empty() {
+                let sleep_for = state.timeout_sleep.min(state.timeout);
+                drop(state);
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no ack reply"));
+            }
+            let count = state.rx_queue.len().min(buf.len());
+            for slot in buf.iter_mut().take(count) {
+                *slot = state.rx_queue.pop_front().unwrap();
+            }
+            Ok(count)
+        }
+    }
+
+    impl Write for ClearingAckPort {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut state = self.state.lock().unwrap();
+            state.writes += 1;
+            if let Some(reply) = state.post_write_replies.pop_front() {
+                state.rx_queue.extend(reply);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SerialPort for ClearingAckPort {
+        fn name(&self) -> Option<String> {
+            Some("clearing-ack-port".to_string())
+        }
+
+        fn baud_rate(&self) -> serialport::Result<u32> {
+            Ok(9_600)
+        }
+
+        fn data_bits(&self) -> serialport::Result<DataBits> {
+            Ok(DataBits::Eight)
+        }
+
+        fn flow_control(&self) -> serialport::Result<FlowControl> {
+            Ok(FlowControl::None)
+        }
+
+        fn parity(&self) -> serialport::Result<Parity> {
+            Ok(Parity::None)
+        }
+
+        fn stop_bits(&self) -> serialport::Result<StopBits> {
+            Ok(StopBits::One)
+        }
+
+        fn timeout(&self) -> Duration {
+            self.state.lock().unwrap().timeout
+        }
+
+        fn set_baud_rate(&mut self, _baud_rate: u32) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_data_bits(&mut self, _data_bits: DataBits) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_flow_control(&mut self, _flow_control: FlowControl) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_parity(&mut self, _parity: Parity) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_stop_bits(&mut self, _stop_bits: StopBits) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn set_timeout(&mut self, timeout: Duration) -> serialport::Result<()> {
+            self.state.lock().unwrap().timeout = timeout;
+            Ok(())
+        }
+
+        fn write_request_to_send(&mut self, _level: bool) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn write_data_terminal_ready(&mut self, _level: bool) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+
+        fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+
+        fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+
+        fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
+            Ok(false)
+        }
+
+        fn bytes_to_read(&self) -> serialport::Result<u32> {
+            Ok(self.state.lock().unwrap().rx_queue.len() as u32)
+        }
+
+        fn bytes_to_write(&self) -> serialport::Result<u32> {
+            Ok(0)
+        }
+
+        fn clear(&self, buffer_to_clear: ClearBuffer) -> serialport::Result<()> {
+            if matches!(buffer_to_clear, ClearBuffer::Input | ClearBuffer::All) {
+                let mut state = self.state.lock().unwrap();
+                state.input_clears += 1;
+                state.rx_queue.clear();
+            }
+            Ok(())
+        }
+
+        fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+            Err(serialport::Error::new(
+                serialport::ErrorKind::Unknown,
+                "mock cannot be cloned",
+            ))
+        }
+
+        fn set_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
+
+        fn clear_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn periodic_log_fires_immediately_when_never_logged_without_instant_subtraction() {
+        let now = Instant::now();
+        assert!(should_emit_periodic_log(
+            None,
+            now,
+            WORKER_HEARTBEAT_INTERVAL
+        ));
+        assert!(!should_emit_periodic_log(
+            Some(now),
+            now,
+            WORKER_HEARTBEAT_INTERVAL
+        ));
+        assert!(!should_emit_periodic_log(
+            Some(now),
+            now + WORKER_HEARTBEAT_INTERVAL - Duration::from_millis(1),
+            WORKER_HEARTBEAT_INTERVAL
+        ));
+        assert!(should_emit_periodic_log(
+            Some(now),
+            now + WORKER_HEARTBEAT_INTERVAL,
+            WORKER_HEARTBEAT_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn stale_ack_in_rx_buffer_before_command_send_does_not_trigger_false_positive_ack() {
+        let mut manager = SerialManager::new_for_test(RunLocation::Primary, RunLocation::Primary);
+        manager.serial_config.read_timeout = Duration::from_millis(20);
+        manager.rx_pending = vec![0x00, 0x50, 0x50];
+        let (port, state) = ClearingAckPort::new(vec![0x00, 0x50, 0x50], vec![]);
+        manager.port = Some(Box::new(port));
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let command = SendData {
+            device_id: 1,
+            command: vec![0x01, 0x02, 0x03],
+        };
+
+        let cancel = CancellationToken::new();
+        let ok =
+            execute_command_with_ack(&mut manager, command, Some(77), None, &ack_tx, 2, &cancel);
+
+        assert!(!ok, "历史残留的 00 50 50 绝不能触发误判 ACK");
+        assert!(manager.rx_pending.is_empty());
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.input_clears, 2,
+            "首次下发和每次重试前都应清理输入缓冲"
+        );
+        assert_eq!(state.writes, 2);
+        drop(state);
+
+        let statuses: Vec<CommandAckStatus> = std::iter::from_fn(|| ack_rx.try_recv().ok())
+            .map(|u| u.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                CommandAckStatus::Waiting,
+                CommandAckStatus::Waiting,
+                CommandAckStatus::Failed,
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_clears_stale_rx_and_accepts_fresh_ack_after_resend() {
+        let mut manager = SerialManager::new_for_test(RunLocation::Primary, RunLocation::Primary);
+        manager.serial_config.read_timeout = Duration::from_millis(20);
+        // 首次发送前有残留 ACK；首次发送后设备无回复；第二次发送后设备回复真实 ACK。
+        let (port, state) =
+            ClearingAckPort::new(vec![0x00, 0x50, 0x50], vec![vec![], vec![0x00, 0x50, 0x50]]);
+        manager.port = Some(Box::new(port));
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let command = SendData {
+            device_id: 1,
+            command: vec![0x01, 0x02, 0x03],
+        };
+
+        let cancel = CancellationToken::new();
+        let ok =
+            execute_command_with_ack(&mut manager, command, Some(88), None, &ack_tx, 2, &cancel);
+
+        assert!(ok, "第二次发送后收到的真实 ACK 应成功");
+        let state = state.lock().unwrap();
+        assert_eq!(state.input_clears, 2);
+        assert_eq!(state.writes, 2);
+        drop(state);
+
+        let statuses: Vec<CommandAckStatus> = std::iter::from_fn(|| ack_rx.try_recv().ok())
+            .map(|u| u.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                CommandAckStatus::Waiting,
+                CommandAckStatus::Waiting,
+                CommandAckStatus::Received,
+            ]
+        );
+    }
+
+    #[test]
+    fn execute_command_with_ack_stops_retrying_immediately_when_cancelled() {
+        let mut manager = SerialManager::new_for_test(RunLocation::Primary, RunLocation::Primary);
+        manager.serial_config.read_timeout = Duration::from_millis(20);
+        let (port, state) = ClearingAckPort::new(vec![], vec![]);
+        manager.port = Some(Box::new(port));
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let command = SendData {
+            device_id: 1,
+            command: vec![0x01, 0x02, 0x03],
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let ok =
+            execute_command_with_ack(&mut manager, command, Some(91), None, &ack_tx, 5, &cancel);
+
+        assert!(!ok);
+        let state = state.lock().unwrap();
+        assert_eq!(state.writes, 0, "已取消时不应继续发送命令重试");
+        drop(state);
+        let statuses: Vec<CommandAckStatus> = std::iter::from_fn(|| ack_rx.try_recv().ok())
+            .map(|u| u.status)
+            .collect();
+        assert_eq!(statuses, vec![CommandAckStatus::Failed]);
+    }
+
+    #[test]
+    fn sleep_with_cancel_returns_promptly_when_cancelled() {
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let cancelled = sleep_with_cancel(Duration::from_secs(5), &cancel);
+        handle.join().unwrap();
+
+        assert!(cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn secondary_cycle_drains_buffered_forwarded_frame_before_ack_command_clears_rx() {
+        let mut manager =
+            SerialManager::new_for_test(RunLocation::Secondary, RunLocation::Secondary);
+        manager.serial_config.read_timeout = Duration::from_millis(20);
+        let (port, state) = ClearingAckPort::new(vec![], vec![vec![0x00, 0x50, 0x50]]);
+        manager.port = Some(Box::new(port));
+
+        // 构造一帧已完整暂存在 rx_pending 中的备机转发帧（匹配 test_device data_len=3）
+        let mut header = vec![1u8, 0x08, 0x02, 0x30, 0x10, 0x03];
+        header.push(get_sum(&header));
+        let mut payload = vec![1u8, 0x08, 0x03, 0x11, 0x22, 0x33, 0x44];
+        payload.push(get_sum(&payload));
+        let mut forwarded = header;
+        forwarded.extend_from_slice(&[0x00, 0x00]);
+        forwarded.extend_from_slice(&payload);
+        manager.rx_pending = forwarded;
+
+        manager
+            .command_queue
+            .lock()
+            .unwrap()
+            .push_back(QueuedCommand {
+                data: SendData {
+                    device_id: 1,
+                    command: vec![0x01, 0x02, 0x03],
+                },
+                report_ack: true,
+                ack_id: Some(55),
+                expires_at: None,
+            });
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let result = run_secondary_cycle(&mut manager, &ack_tx, 1, &cancel);
+        assert!(matches!(result, CycleResult::CommandHandled));
+
+        // 转发帧必须在 clear_rx_input 前被消费并写入 latest_status_cache
+        let snapshot = manager.latest_status_cache.snapshot_statuses();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].device_id, 1);
+        assert!(snapshot[0].device_status);
+        assert_eq!(snapshot[0].raw_data, payload);
+
+        // ACK 命令仍然正常执行并收到 ACK
+        assert_eq!(state.lock().unwrap().writes, 1);
+        let statuses: Vec<CommandAckStatus> = std::iter::from_fn(|| ack_rx.try_recv().ok())
+            .map(|u| u.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![CommandAckStatus::Waiting, CommandAckStatus::Received]
+        );
+    }
+
+    #[test]
+    fn execute_command_with_ack_does_not_transmit_after_expiration() {
+        let mut manager = SerialManager::new_for_test(RunLocation::Primary, RunLocation::Primary);
+        manager.serial_config.read_timeout = Duration::from_millis(20);
+        let (port, state) = ClearingAckPort::new(vec![], vec![]);
+        manager.port = Some(Box::new(port));
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let command = SendData {
+            device_id: 1,
+            command: vec![0x01, 0x02, 0x03],
+        };
+        let cancel = CancellationToken::new();
+        let expired = Instant::now() - Duration::from_millis(1);
+
+        let ok = execute_command_with_ack(
+            &mut manager,
+            command,
+            Some(101),
+            Some(expired),
+            &ack_tx,
+            3,
+            &cancel,
+        );
+
+        assert!(!ok);
+        assert_eq!(
+            state.lock().unwrap().writes,
+            0,
+            "已过期命令绝不能发送硬件帧"
+        );
+        let statuses: Vec<CommandAckStatus> = std::iter::from_fn(|| ack_rx.try_recv().ok())
+            .map(|u| u.status)
+            .collect();
+        assert_eq!(statuses, vec![CommandAckStatus::Failed]);
+    }
+
+    #[test]
+    fn execute_command_with_ack_stops_before_second_retry_when_deadline_elapses() {
+        let mut manager = SerialManager::new_for_test(RunLocation::Primary, RunLocation::Primary);
+        manager.serial_config.read_timeout = Duration::from_secs(2);
+        let (port, state) = ClearingAckPort::new(vec![], vec![]);
+        state.lock().unwrap().timeout_sleep = Duration::from_millis(50);
+        manager.port = Some(Box::new(port));
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let command = SendData {
+            device_id: 1,
+            command: vec![0x01, 0x02, 0x03],
+        };
+        let cancel = CancellationToken::new();
+        let expires_at = Instant::now() + Duration::from_millis(40);
+
+        let started = Instant::now();
+        let ok = execute_command_with_ack(
+            &mut manager,
+            command,
+            Some(102),
+            Some(expires_at),
+            &ack_tx,
+            3,
+            &cancel,
+        );
+
+        assert!(!ok);
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(
+            state.lock().unwrap().writes,
+            1,
+            "首轮等待受 expires_at 截断后已过期，绝不能继续发送第 2 轮硬件帧"
+        );
+        let statuses: Vec<CommandAckStatus> = std::iter::from_fn(|| ack_rx.try_recv().ok())
+            .map(|u| u.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![CommandAckStatus::Waiting, CommandAckStatus::Failed]
+        );
+    }
+
+    #[test]
+    fn enqueue_or_reject_command_enforces_per_port_queue_bound() {
+        let mut manager = SerialManager::new_for_test(RunLocation::Primary, RunLocation::Primary);
+        let (ack_tx, ack_rx) = mpsc::channel();
+
+        for i in 0..MAX_QUEUED_COMMANDS_PER_PORT {
+            enqueue_or_reject_command(
+                &mut manager,
+                SendData {
+                    device_id: 1,
+                    command: vec![0x01, 0x02, (i & 0xFF) as u8],
+                },
+                false,
+                None,
+                None,
+                &ack_tx,
+            );
+        }
+        assert_eq!(
+            manager.command_queue.lock().unwrap().len(),
+            MAX_QUEUED_COMMANDS_PER_PORT
+        );
+
+        // 超出上限的新 ACK 命令应被拒绝并立即回报 Failed
+        enqueue_or_reject_command(
+            &mut manager,
+            SendData {
+                device_id: 1,
+                command: vec![0x01, 0x02, 0x03],
+            },
+            true,
+            Some(999),
+            None,
+            &ack_tx,
+        );
+        assert_eq!(
+            manager.command_queue.lock().unwrap().len(),
+            MAX_QUEUED_COMMANDS_PER_PORT
+        );
+        let update = ack_rx.try_recv().expect("队列满时应立即回报 Failed");
+        assert_eq!(update.ack_id, Some(999));
+        assert_eq!(update.status, CommandAckStatus::Failed);
     }
 }

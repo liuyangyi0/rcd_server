@@ -49,3 +49,30 @@ func TestCatalogIndexUnionRetiresOnlyWhenEverySourceRetires(t *testing.T) {
 		})
 	}
 }
+
+func TestCatalogIndexFilteredPointsPreservesWhitespaceAndSeparatesFields(t *testing.T) {
+	index, err := buildCatalogIndex([]domain.SourceCatalog{
+		{
+			SourceID: "s1",
+			GroupID:  "g",
+			State:    domain.CatalogReady,
+			Nodes: []domain.CatalogNode{
+				{Key: domain.NodeKey{NamespaceURI: "urn:SerialServer", Identifier: "KKS"}, BrowseName: "KKS", Class: domain.NodeClassVariable, DataType: domain.DataTypeDouble, ValueRank: -1},
+				{Key: domain.NodeKey{NamespaceURI: "urn:SerialServer", Identifier: "KKS "}, BrowseName: "TrailingSpaceBrowse", Class: domain.NodeClassVariable, DataType: domain.DataTypeDouble, ValueRank: -1},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildCatalogIndex() error = %v", err)
+	}
+
+	got := index.filteredPoints("g", "", "", "KKS ")
+	if len(got) != 1 || got[0].Node.Key.Identifier != "KKS " {
+		t.Fatalf("filteredPoints(\"KKS \") = %#v, want only \"KKS \"", got)
+	}
+
+	gotBrowse := index.filteredPoints("g", "", "", "trailingspace")
+	if len(gotBrowse) != 1 || gotBrowse[0].Node.Key.Identifier != "KKS " {
+		t.Fatalf("filteredPoints(browse) = %#v, want only \"KKS \"", gotBrowse)
+	}
+}

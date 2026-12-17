@@ -76,8 +76,8 @@ pub async fn handle_tcp_client(
             },
             // ---- 推送串口数据给客户端 ----
             data = rx_local.recv() => match data {
-                Ok(status) => {
-                    let msg = MessageType::DeviceStatus(status);
+                Ok(entry) => {
+                    let msg = MessageType::DeviceStatus(entry.status);
                     match bincode::serialize(&msg) {
                         Ok(serialized) => {
                             if timeout(Duration::from_secs(1), framed.send(Bytes::from(serialized))).await.is_err() {

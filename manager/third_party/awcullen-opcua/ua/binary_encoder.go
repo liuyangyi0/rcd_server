@@ -705,7 +705,10 @@ func (enc *BinaryEncoder) WriteExpandedNodeID(value ExpandedNodeID) error {
 			return BadEncodingError
 		}
 	default:
-		if err := enc.WriteUInt16(0); err != nil {
+		if err := enc.WriteByte(0x00 | b); err != nil {
+			return BadEncodingError
+		}
+		if err := enc.WriteByte(0x00); err != nil {
 			return BadEncodingError
 		}
 	}
@@ -783,7 +786,17 @@ func (enc *BinaryEncoder) WriteExtensionObject(value ExtensionObject) error {
 	if !ok {
 		return BadEncodingError
 	}
-	if err := enc.WriteNodeID(ToNodeID(id, enc.ec.NamespaceURIs())); err != nil {
+	var nsURIs []string
+	if enc.ec != nil {
+		nsURIs = enc.ec.NamespaceURIs()
+	} else {
+		nsURIs = []string{"http://opcfoundation.org/UA/"}
+	}
+	nodeID := ToNodeID(id, nsURIs)
+	if nodeID == nil {
+		return BadEncodingError
+	}
+	if err := enc.WriteNodeID(nodeID); err != nil {
 		return BadEncodingError
 	}
 	if err := enc.WriteByte(0x01); err != nil {
@@ -1051,25 +1064,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]bool:
-		if err := enc.WriteByte(VariantTypeBoolean | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteBooleanArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeBoolean, v1, enc.WriteBooleanArray)
 	case [][][]bool:
-		if err := enc.WriteByte(VariantTypeBoolean | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteBooleanArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeBoolean, v1, enc.WriteBooleanArray)
 	case []int8:
 		if err := enc.WriteByte(VariantTypeSByte | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1078,25 +1075,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]int8:
-		if err := enc.WriteByte(VariantTypeSByte | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteSByteArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeSByte, v1, enc.WriteSByteArray)
 	case [][][]int8:
-		if err := enc.WriteByte(VariantTypeSByte | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteSByteArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeSByte, v1, enc.WriteSByteArray)
 	case []uint8:
 		if err := enc.WriteByte(VariantTypeByte | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1105,25 +1086,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]uint8:
-		if err := enc.WriteByte(VariantTypeByte | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteByteArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeByte, v1, enc.WriteByteArray)
 	case [][][]uint8:
-		if err := enc.WriteByte(VariantTypeByte | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteByteArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeByte, v1, enc.WriteByteArray)
 	case []int16:
 		if err := enc.WriteByte(VariantTypeInt16 | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1132,25 +1097,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]int16:
-		if err := enc.WriteByte(VariantTypeInt16 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt16Array(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeInt16, v1, enc.WriteInt16Array)
 	case [][][]int16:
-		if err := enc.WriteByte(VariantTypeInt16 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt16Array(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeInt16, v1, enc.WriteInt16Array)
 	case []uint16:
 		if err := enc.WriteByte(VariantTypeUInt16 | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1159,25 +1108,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]uint16:
-		if err := enc.WriteByte(VariantTypeUInt16 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteUInt16Array(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeUInt16, v1, enc.WriteUInt16Array)
 	case [][][]uint16:
-		if err := enc.WriteByte(VariantTypeUInt16 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteUInt16Array(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeUInt16, v1, enc.WriteUInt16Array)
 	case []int32:
 		if err := enc.WriteByte(VariantTypeInt32 | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1186,25 +1119,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]int32:
-		if err := enc.WriteByte(VariantTypeInt32 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeInt32, v1, enc.WriteInt32Array)
 	case [][][]int32:
-		if err := enc.WriteByte(VariantTypeInt32 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeInt32, v1, enc.WriteInt32Array)
 	case []uint32:
 		if err := enc.WriteByte(VariantTypeUInt32 | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1213,25 +1130,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]uint32:
-		if err := enc.WriteByte(VariantTypeUInt32 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteUInt32Array(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeUInt32, v1, enc.WriteUInt32Array)
 	case [][][]uint32:
-		if err := enc.WriteByte(VariantTypeUInt32 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteUInt32Array(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeUInt32, v1, enc.WriteUInt32Array)
 	case []int64:
 		if err := enc.WriteByte(VariantTypeInt64 | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1240,25 +1141,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]int64:
-		if err := enc.WriteByte(VariantTypeInt64 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt64Array(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeInt64, v1, enc.WriteInt64Array)
 	case [][][]int64:
-		if err := enc.WriteByte(VariantTypeInt64 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt64Array(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeInt64, v1, enc.WriteInt64Array)
 	case []uint64:
 		if err := enc.WriteByte(VariantTypeUInt64 | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1267,25 +1152,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]uint64:
-		if err := enc.WriteByte(VariantTypeUInt64 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteUInt64Array(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeUInt64, v1, enc.WriteUInt64Array)
 	case [][][]uint64:
-		if err := enc.WriteByte(VariantTypeUInt64 | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteUInt64Array(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeUInt64, v1, enc.WriteUInt64Array)
 	case []float32:
 		if err := enc.WriteByte(VariantTypeFloat | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1294,25 +1163,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]float32:
-		if err := enc.WriteByte(VariantTypeFloat | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteFloatArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeFloat, v1, enc.WriteFloatArray)
 	case [][][]float32:
-		if err := enc.WriteByte(VariantTypeFloat | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteFloatArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeFloat, v1, enc.WriteFloatArray)
 	case []float64:
 		if err := enc.WriteByte(VariantTypeDouble | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1321,25 +1174,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]float64:
-		if err := enc.WriteByte(VariantTypeDouble | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteDoubleArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeDouble, v1, enc.WriteDoubleArray)
 	case [][][]float64:
-		if err := enc.WriteByte(VariantTypeDouble | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteDoubleArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeDouble, v1, enc.WriteDoubleArray)
 	case []string:
 		if err := enc.WriteByte(VariantTypeString | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1348,25 +1185,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]string:
-		if err := enc.WriteByte(VariantTypeString | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteStringArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeString, v1, enc.WriteStringArray)
 	case [][][]string:
-		if err := enc.WriteByte(VariantTypeString | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteStringArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeString, v1, enc.WriteStringArray)
 	case []time.Time:
 		if err := enc.WriteByte(VariantTypeDateTime | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1375,25 +1196,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]time.Time:
-		if err := enc.WriteByte(VariantTypeDateTime | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteDateTimeArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeDateTime, v1, enc.WriteDateTimeArray)
 	case [][][]time.Time:
-		if err := enc.WriteByte(VariantTypeDateTime | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteDateTimeArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeDateTime, v1, enc.WriteDateTimeArray)
 	case []uuid.UUID:
 		if err := enc.WriteByte(VariantTypeGUID | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1402,25 +1207,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]uuid.UUID:
-		if err := enc.WriteByte(VariantTypeGUID | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteGUIDArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeGUID, v1, enc.WriteGUIDArray)
 	case [][][]uuid.UUID:
-		if err := enc.WriteByte(VariantTypeGUID | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteGUIDArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeGUID, v1, enc.WriteGUIDArray)
 	case []ByteString:
 		if err := enc.WriteByte(VariantTypeByteString | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1429,25 +1218,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]ByteString:
-		if err := enc.WriteByte(VariantTypeByteString | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteByteStringArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeByteString, v1, enc.WriteByteStringArray)
 	case [][][]ByteString:
-		if err := enc.WriteByte(VariantTypeByteString | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteByteStringArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeByteString, v1, enc.WriteByteStringArray)
 	case []XMLElement:
 		if err := enc.WriteByte(VariantTypeXMLElement | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1456,25 +1229,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]XMLElement:
-		if err := enc.WriteByte(VariantTypeXMLElement | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteXMLElementArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeXMLElement, v1, enc.WriteXMLElementArray)
 	case [][][]XMLElement:
-		if err := enc.WriteByte(VariantTypeXMLElement | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteXMLElementArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeXMLElement, v1, enc.WriteXMLElementArray)
 	case []NodeID:
 		if err := enc.WriteByte(VariantTypeNodeID | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1483,25 +1240,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]NodeID:
-		if err := enc.WriteByte(VariantTypeNodeID | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteNodeIDArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeNodeID, v1, enc.WriteNodeIDArray)
 	case [][][]NodeID:
-		if err := enc.WriteByte(VariantTypeNodeID | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteNodeIDArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeNodeID, v1, enc.WriteNodeIDArray)
 	case []ExpandedNodeID:
 		if err := enc.WriteByte(VariantTypeExpandedNodeID | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1510,25 +1251,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]ExpandedNodeID:
-		if err := enc.WriteByte(VariantTypeExpandedNodeID | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteExpandedNodeIDArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeExpandedNodeID, v1, enc.WriteExpandedNodeIDArray)
 	case [][][]ExpandedNodeID:
-		if err := enc.WriteByte(VariantTypeExpandedNodeID | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteExpandedNodeIDArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeExpandedNodeID, v1, enc.WriteExpandedNodeIDArray)
 
 	case []StatusCode:
 		if err := enc.WriteByte(VariantTypeStatusCode | VariantTypeArray); err != nil {
@@ -1538,25 +1263,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]StatusCode:
-		if err := enc.WriteByte(VariantTypeStatusCode | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteStatusCodeArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeStatusCode, v1, enc.WriteStatusCodeArray)
 	case [][][]StatusCode:
-		if err := enc.WriteByte(VariantTypeStatusCode | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteStatusCodeArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeStatusCode, v1, enc.WriteStatusCodeArray)
 	case []QualifiedName:
 		if err := enc.WriteByte(VariantTypeQualifiedName | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1565,25 +1274,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]QualifiedName:
-		if err := enc.WriteByte(VariantTypeQualifiedName | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteQualifiedNameArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeQualifiedName, v1, enc.WriteQualifiedNameArray)
 	case [][][]QualifiedName:
-		if err := enc.WriteByte(VariantTypeQualifiedName | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteQualifiedNameArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeQualifiedName, v1, enc.WriteQualifiedNameArray)
 	case []LocalizedText:
 		if err := enc.WriteByte(VariantTypeLocalizedText | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1592,25 +1285,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]LocalizedText:
-		if err := enc.WriteByte(VariantTypeLocalizedText | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteLocalizedTextArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeLocalizedText, v1, enc.WriteLocalizedTextArray)
 	case [][][]LocalizedText:
-		if err := enc.WriteByte(VariantTypeLocalizedText | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteLocalizedTextArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeLocalizedText, v1, enc.WriteLocalizedTextArray)
 	case []ExtensionObject:
 		if err := enc.WriteByte(VariantTypeExtensionObject | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1619,25 +1296,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]ExtensionObject:
-		if err := enc.WriteByte(VariantTypeExtensionObject | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteExtensionObjectArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeExtensionObject, v1, enc.WriteExtensionObjectArray)
 	case [][][]ExtensionObject:
-		if err := enc.WriteByte(VariantTypeExtensionObject | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteExtensionObjectArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeExtensionObject, v1, enc.WriteExtensionObjectArray)
 	case []DataValue:
 		if err := enc.WriteByte(VariantTypeDataValue | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1646,25 +1307,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]DataValue:
-		if err := enc.WriteByte(VariantTypeDataValue | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteDataValueArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeDataValue, v1, enc.WriteDataValueArray)
 	case [][][]DataValue:
-		if err := enc.WriteByte(VariantTypeDataValue | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteDataValueArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeDataValue, v1, enc.WriteDataValueArray)
 	case []Variant:
 		if err := enc.WriteByte(VariantTypeVariant | VariantTypeArray); err != nil {
 			return BadEncodingError
@@ -1673,25 +1318,9 @@ func (enc *BinaryEncoder) WriteVariant(value Variant) error {
 			return BadEncodingError
 		}
 	case [][]Variant:
-		if err := enc.WriteByte(VariantTypeVariant | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteVariantArray(flatten2D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims2D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix2D(enc, VariantTypeVariant, v1, enc.WriteVariantArray)
 	case [][][]Variant:
-		if err := enc.WriteByte(VariantTypeVariant | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteVariantArray(flatten3D(v1)); err != nil {
-			return BadEncodingError
-		}
-		if err := enc.WriteInt32Array(dims3D(v1)); err != nil {
-			return BadEncodingError
-		}
+		return writeMatrix3D(enc, VariantTypeVariant, v1, enc.WriteVariantArray)
 	default:
 		switch v2 := reflect.ValueOf(value); v2.Kind() {
 		case reflect.Struct:
@@ -2174,54 +1803,94 @@ func (enc *BinaryEncoder) WriteDiagnosticInfoArray(value []DiagnosticInfo) error
 	return nil
 }
 
-// flatten2D returns a new slice concatenating the elements of the passed in slice.
-func flatten2D[S [][]E, E any](slice S) []E {
-	size := 0
-	for _, s := range slice {
-		size += len(s)
+func writeMatrix2D[E any](enc *BinaryEncoder, variantType byte, slice [][]E, writeArray func([]E) error) error {
+	flat, dims, err := flatten2DRect(slice)
+	if err != nil {
+		return err
 	}
-	newslice := make([]E, 0, size)
-	for _, s := range slice {
-		newslice = append(newslice, s...)
+	if err := enc.WriteByte(variantType | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
+		return BadEncodingError
 	}
-	return newslice
+	if err := writeArray(flat); err != nil {
+		return BadEncodingError
+	}
+	if err := enc.WriteInt32Array(dims); err != nil {
+		return BadEncodingError
+	}
+	return nil
 }
 
-// flatten3D returns a new slice concatenating the elements of the passed in slice.
-func flatten3D[S [][][]E, E any](slice S) []E {
-	size := 0
-	for _, s := range slice {
-		for _, s2 := range s {
-			size += len(s2)
+func writeMatrix3D[E any](enc *BinaryEncoder, variantType byte, slice [][][]E, writeArray func([]E) error) error {
+	flat, dims, err := flatten3DRect(slice)
+	if err != nil {
+		return err
+	}
+	if err := enc.WriteByte(variantType | VariantTypeArray | VariantTypeMultiDimensionArray); err != nil {
+		return BadEncodingError
+	}
+	if err := writeArray(flat); err != nil {
+		return BadEncodingError
+	}
+	if err := enc.WriteInt32Array(dims); err != nil {
+		return BadEncodingError
+	}
+	return nil
+}
+
+// flatten2DRect validates that slice is rectangular and returns its flattened elements and dimensions.
+func flatten2DRect[S [][]E, E any](slice S) ([]E, []int32, error) {
+	rows := len(slice)
+	if rows == 0 {
+		return []E{}, []int32{0, 0}, nil
+	}
+	cols := len(slice[0])
+	if cols == 0 || rows > math.MaxInt32 || cols > math.MaxInt32 || int64(rows)*int64(cols) > math.MaxInt32 {
+		return nil, nil, BadEncodingError
+	}
+	for i := 1; i < rows; i++ {
+		if len(slice[i]) != cols {
+			return nil, nil, BadEncodingError
 		}
 	}
-	newslice := make([]E, 0, size)
-	for _, s := range slice {
-		for _, s2 := range s {
-			newslice = append(newslice, s2...)
+	flat := make([]E, 0, rows*cols)
+	for _, row := range slice {
+		flat = append(flat, row...)
+	}
+	return flat, []int32{int32(rows), int32(cols)}, nil
+}
+
+// flatten3DRect validates that slice is rectangular and returns its flattened elements and dimensions.
+func flatten3DRect[S [][][]E, E any](slice S) ([]E, []int32, error) {
+	d0 := len(slice)
+	if d0 == 0 {
+		return []E{}, []int32{0, 0, 0}, nil
+	}
+	d1 := len(slice[0])
+	if d1 == 0 {
+		return nil, nil, BadEncodingError
+	}
+	d2 := len(slice[0][0])
+	if d2 == 0 || d0 > math.MaxInt32 || d1 > math.MaxInt32 || d2 > math.MaxInt32 {
+		return nil, nil, BadEncodingError
+	}
+	if int64(d0)*int64(d1) > math.MaxInt32 || int64(d0)*int64(d1)*int64(d2) > math.MaxInt32 {
+		return nil, nil, BadEncodingError
+	}
+	for i := 0; i < d0; i++ {
+		if len(slice[i]) != d1 {
+			return nil, nil, BadEncodingError
+		}
+		for j := 0; j < d1; j++ {
+			if len(slice[i][j]) != d2 {
+				return nil, nil, BadEncodingError
+			}
 		}
 	}
-	return newslice
-}
-
-// dims2D returns a slice concatenating the dimensions of the passed in slice.
-func dims2D[S [][]E, E any](slice S) []int32 {
-	size := int32(len(slice))
-	if size == 0 {
-		return []int32{0, 0}
+	flat := make([]E, 0, d0*d1*d2)
+	for _, plane := range slice {
+		for _, row := range plane {
+			flat = append(flat, row...)
+		}
 	}
-	return []int32{size, int32(len(slice[0]))}
-}
-
-// dims3D returns a slice concatenating the dimensions of the passed in slice.
-func dims3D[S [][][]E, E any](slice S) []int32 {
-	size := int32(len(slice))
-	if size == 0 {
-		return []int32{0, 0, 0}
-	}
-	size2 := int32(len(slice[0]))
-	if size2 == 0 {
-		return []int32{0, 0, 0}
-	}
-	return []int32{size, size2, int32(len(slice[0][0]))}
+	return flat, []int32{int32(d0), int32(d1), int32(d2)}, nil
 }

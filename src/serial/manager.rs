@@ -15,14 +15,18 @@ use bounded_vec_deque::BoundedVecDeque;
 use chrono::{DateTime, Local};
 use log::{error, info, warn};
 use serialport::{ClearBuffer, DataBits, Parity, SerialPort, StopBits};
+use tokio_util::sync::CancellationToken;
 
-use super::port_config::SerialPortConfig;
+use super::port_config::{zero_values_for_records, SerialPortConfig};
 use crate::broadcast::Broadcaster;
 use crate::config::RunLocation;
 use crate::logging;
 use crate::model::{DeviceStatus, SendData};
 use crate::protocol::{self, threshold};
 use crate::runtime_cache::LatestStatusCache;
+
+/// 自定义下行命令帧的最大允许字节数（含末尾 1 字节校验和）。
+pub const MAX_CUSTOM_COMMAND_LEN: usize = 512;
 
 const COMMAND_ACK_BYTES: [u8; 3] = [0x00, 0x50, 0x50];
 const FORWARD_HEADER_LEN: usize = 7;
@@ -37,6 +41,9 @@ const FAILURE_LOG_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const BAD_FRAME_LOG_MAX_BYTES: usize = 64;
 const TRANSMIT_SETTLE_MARGIN: Duration = Duration::from_millis(25);
 const MAX_TRANSMIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SECONDARY_STALE_SCAN_CYCLES: u32 = 2;
+const SECONDARY_PER_DEVICE_POLL_OVERHEAD: Duration = Duration::from_millis(50);
+const SECONDARY_MAX_STALE_THRESHOLD: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeviceFailureKind {
@@ -83,6 +90,7 @@ enum ReceiveDataOutcome {
     Retryable(QueryFailure),
     TransportHandled,
     UnattributedHandled,
+    DisabledDeviceIgnored,
 }
 
 #[derive(Clone, Debug)]
@@ -417,6 +425,12 @@ pub(crate) struct DeviceRuntimeState {
     same_count: u32,
     /// 是否处于轮询读取状态。
     pub(crate) is_enabled: bool,
+    /// 最近一次收到合法有效帧的时间（备机模式按设备静默离线判定用）。
+    pub(crate) last_valid_at: Option<Instant>,
+    /// 本次进入备机监测/启用状态的起始时间（防止启动或刚切换时过早标离线）。
+    pub(crate) secondary_tracking_since: Instant,
+    /// 备机模式下是否已因静默超时发布离线，避免重复广播和刷日志。
+    pub(crate) secondary_stale_offline: bool,
     /// 当前设备通信故障周期的限频日志状态。
     failure_log: DeviceFailureLogState,
     /// 查询需要补发才能成功时的限频日志状态。
@@ -425,6 +439,7 @@ pub(crate) struct DeviceRuntimeState {
 
 impl DeviceRuntimeState {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
             timeout_count: 0,
             current_round: 0,
@@ -434,6 +449,9 @@ impl DeviceRuntimeState {
             last_device_status: None,
             same_count: 0,
             is_enabled: true,
+            last_valid_at: None,
+            secondary_tracking_since: now,
+            secondary_stale_offline: false,
             failure_log: DeviceFailureLogState::default(),
             query_retry_log: QueryRetryLogState::default(),
         }
@@ -474,6 +492,16 @@ impl DeviceRuntimeState {
 // ============================================================
 
 /// 管理单个串口上所有设备的轮询与数据收发。
+struct RxInputClearReport {
+    clear_result: &'static str,
+    clear_error: Option<serialport::Error>,
+    queued_before: Option<u32>,
+    queued_after: Option<u32>,
+    pending_len: usize,
+    pending_hex: String,
+    pending_truncated: bool,
+}
+
 pub(crate) struct QueuedCommand {
     pub(crate) data: SendData,
     pub(crate) report_ack: bool,
@@ -502,7 +530,7 @@ pub(crate) struct SerialManager {
     /// 复用的读取缓冲区，避免每次 receive_data 堆分配。
     read_buf: Vec<u8>,
     /// 尚未消费的串口输入。备机一次 read 收到多帧时保留后续完整帧。
-    rx_pending: Vec<u8>,
+    pub(crate) rx_pending: Vec<u8>,
     /// 上次重连尝试的时间，用于冷却控制。
     last_reconnect: Instant,
     /// 当前端口掉线状态是否已向全部设备发布，避免重连冷却期间重复广播。
@@ -513,10 +541,13 @@ pub(crate) struct SerialManager {
     unattributed_failure_log: DeviceFailureLogState,
     /// 串口接收尝试序号，仅用于把交错的多端口诊断日志关联到同一次 read/组帧。
     receive_sequence: u64,
+    /// 进入备机监听模式的起始时间。
+    secondary_started_at: Instant,
 }
 
 impl SerialManager {
     /// 创建管理器并尝试打开串口。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         serial_config: SerialConfig,
         port_config: SerialPortConfig,
@@ -525,40 +556,49 @@ impl SerialManager {
         run_on: RunLocation,
         current_run: RunLocation,
         system_record: Arc<Mutex<BoundedVecDeque<String>>>,
+        cancel: &CancellationToken,
     ) -> Self {
-        // 首次启动等待设备就绪
-        std::thread::sleep(Duration::from_millis(2000));
-
-        let opened = open_serial_port(
-            &serial_config.port_name,
-            serial_config.baud_rate,
-            serial_config.data_bits,
-            serial_config.stop_bits,
-            serial_config.parity,
-            serial_config.read_timeout,
-        );
+        // 首次启动等待设备就绪（可被取消信号中断，避免启动阶段退出阻塞 2 秒）
+        let cancelled = super::worker::sleep_with_cancel(Duration::from_millis(2000), cancel);
 
         let mut reconnect_failure_log = ReconnectFailureLogState::default();
-        let (port, initial_open_error) = match opened {
-            Ok(port) => (Some(port), None),
-            Err(error) => {
-                let error_text = format!("{error:?}");
-                let _ = reconnect_failure_log.record_failure(&error_text, Instant::now());
-                error!(
-                    "[串口打开失败] port={} baud_rate={} affected_devices={} error={:?}",
-                    serial_config.port_name,
-                    serial_config.baud_rate,
-                    port_config.devices.len(),
-                    error_text,
-                );
-                (None, Some(error_text))
+        let (port, initial_open_error) = if cancelled {
+            (None, None)
+        } else {
+            let opened = open_serial_port(
+                &serial_config.port_name,
+                serial_config.baud_rate,
+                serial_config.data_bits,
+                serial_config.stop_bits,
+                serial_config.parity,
+                serial_config.read_timeout,
+            );
+            match opened {
+                Ok(port) => (Some(port), None),
+                Err(error) => {
+                    let error_text = format!("{error:?}");
+                    let _ = reconnect_failure_log.record_failure(&error_text, Instant::now());
+                    error!(
+                        "[串口打开失败] port={} baud_rate={} affected_devices={} error={:?}",
+                        serial_config.port_name,
+                        serial_config.baud_rate,
+                        port_config.devices.len(),
+                        error_text,
+                    );
+                    (None, Some(error_text))
+                }
             }
         };
 
+        let now = Instant::now();
         let device_states = port_config
             .devices
             .iter()
-            .map(|_| DeviceRuntimeState::new())
+            .map(|_| {
+                let mut state = DeviceRuntimeState::new();
+                state.secondary_tracking_since = now;
+                state
+            })
             .collect();
 
         let mut manager = Self {
@@ -577,11 +617,12 @@ impl SerialManager {
             system_record,
             read_buf: vec![0u8; 1024],
             rx_pending: Vec::new(),
-            last_reconnect: Instant::now(),
+            last_reconnect: now,
             port_offline_published: false,
             reconnect_failure_log,
             unattributed_failure_log: DeviceFailureLogState::default(),
             receive_sequence: 0,
+            secondary_started_at: now,
         };
 
         if let Some(error) = initial_open_error {
@@ -590,6 +631,11 @@ impl SerialManager {
         }
 
         manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(run_on: RunLocation, current_run: RunLocation) -> Self {
+        tests::test_manager(run_on, current_run)
     }
 
     // ---- 连接管理 ----
@@ -623,6 +669,7 @@ impl SerialManager {
             Ok(port) => {
                 self.port = Some(port);
                 self.port_offline_published = false;
+                self.reset_secondary_staleness_window(now);
                 if let Some(stats) = self.reconnect_failure_log.recover(now) {
                     let message = format!(
                         "串口重新连接成功: duration_ms={} attempts={} last_error={:?}",
@@ -691,7 +738,7 @@ impl SerialManager {
                 return;
             };
             let zero_data = vec![0u8; dev.config.data_len as usize];
-            let parsed = protocol::parse_status(&zero_data, &dev.records);
+            let parsed = zero_values_for_records(&dev.records);
             let status = DeviceStatus {
                 id: dev.config.com_index as u64,
                 device_id: dev.config.device_id,
@@ -703,14 +750,37 @@ impl SerialManager {
             };
             (zero_data, status)
         };
-        self.latest_status_cache.update(status.clone());
+        let seq = self.latest_status_cache.update(status.clone());
 
         if self
             .device_states
             .get_mut(index)
             .is_some_and(|state| state.should_broadcast(&zero_data, com_status, device_status))
         {
-            self.broadcaster.broadcast(status);
+            self.broadcaster.broadcast_sequenced(seq, status);
+        }
+    }
+
+    /// 重置当前端口及所有设备的备机静默跟踪窗口（重连、切回备机或端口启用时调用）。
+    fn reset_secondary_staleness_window(&mut self, now: Instant) {
+        self.secondary_started_at = now;
+        for state in &mut self.device_states {
+            state.secondary_tracking_since = now;
+            state.secondary_stale_offline = false;
+        }
+    }
+
+    /// 上层重新启用端口时重置备机静默跟踪起点，避免尚未收到首轮转发帧前即被标离线。
+    pub(crate) fn on_port_enabled(&mut self) {
+        self.reset_secondary_staleness_window(Instant::now());
+    }
+
+    /// 上层重新启用单个设备时重置其备机静默跟踪起点。
+    pub(crate) fn on_device_enabled(&mut self, index: usize) {
+        if let Some(state) = self.device_states.get_mut(index) {
+            state.last_valid_at = None;
+            state.secondary_tracking_since = Instant::now();
+            state.secondary_stale_offline = false;
         }
     }
 
@@ -721,6 +791,9 @@ impl SerialManager {
         }
         self.port_offline_published = true;
 
+        for state in &mut self.device_states {
+            state.secondary_stale_offline = false;
+        }
         for index in 0..self.port_config.devices.len() {
             self.send_zero_status_for_index(index, false, false);
         }
@@ -729,6 +802,9 @@ impl SerialManager {
     /// 上层主动禁用端口时立即撤销该端口全部 OPC 有效值。
     /// 这是管理状态变化，不占用物理串口掉线周期的去重标记。
     pub(crate) fn publish_port_disabled(&mut self) {
+        for state in &mut self.device_states {
+            state.secondary_stale_offline = false;
+        }
         for index in 0..self.port_config.devices.len() {
             self.send_zero_status_for_index(index, false, false);
         }
@@ -753,6 +829,9 @@ impl SerialManager {
         else {
             return;
         };
+        if let Some(state) = self.device_states.get_mut(index) {
+            state.secondary_stale_offline = false;
+        }
         self.send_zero_status_for_index(index, self.port.is_some(), false);
         info!(
             "[串口设备已禁用] port={} device_id={} index={} action=publish_zero_bad_no_communication",
@@ -771,18 +850,15 @@ impl SerialManager {
         self.publish_port_offline_once();
     }
 
-    /// 主机自动查询发送前清除上一轮迟到数据和驱动接收状态。
-    ///
-    /// 该操作只清输入队列；当前查询尚未发送，因此不会丢弃本轮响应，也不会影响
-    /// 输出缓冲、命令下发或备机被动监听。
-    pub(crate) fn prepare_automatic_query(&mut self, device_id: u8, index: usize) {
-        let frame_diagnostics = logging::serial_frame_logs_enabled();
+    /// 清理驱动输入队列与内存 `rx_pending`，返回用于诊断日志的快照。
+    fn clear_rx_input(&mut self, frame_diagnostics: bool) -> RxInputClearReport {
         let pending_len = self.rx_pending.len();
         let (pending_hex, pending_truncated) =
             format_hex_preview(&self.rx_pending, BAD_FRAME_LOG_MAX_BYTES);
         let mut queued_before = None;
         let mut queued_after = None;
         let mut clear_result = "port_not_open";
+        let mut clear_error = None;
 
         if let Some(port) = self.port.as_ref() {
             if frame_diagnostics {
@@ -790,10 +866,7 @@ impl SerialManager {
             }
             if let Err(error) = port.clear(ClearBuffer::Input) {
                 clear_result = "failed";
-                warn!(
-                    "[串口查询前清理失败] port={} device_id={} index={} error={:?} action=continue_query",
-                    self.serial_config.port_name, device_id, index, error,
-                );
+                clear_error = Some(error);
             } else {
                 clear_result = "success";
             }
@@ -803,18 +876,79 @@ impl SerialManager {
         }
         self.rx_pending.clear();
 
+        RxInputClearReport {
+            clear_result,
+            clear_error,
+            queued_before,
+            queued_after,
+            pending_len,
+            pending_hex,
+            pending_truncated,
+        }
+    }
+
+    /// 主机自动查询发送前清除上一轮迟到数据和驱动接收状态。
+    ///
+    /// 该操作只清输入队列；当前查询尚未发送，因此不会丢弃本轮响应，也不会影响
+    /// 输出缓冲、命令下发或备机被动监听。
+    pub(crate) fn prepare_automatic_query(&mut self, device_id: u8, index: usize) {
+        let frame_diagnostics = logging::serial_frame_logs_enabled();
+        let report = self.clear_rx_input(frame_diagnostics);
+
+        if let Some(error) = report.clear_error {
+            warn!(
+                "[串口查询前清理失败] port={} device_id={} index={} error={:?} action=continue_query",
+                self.serial_config.port_name, device_id, index, error,
+            );
+        }
+
         if frame_diagnostics {
             info!(
                 "[串口查询前清理诊断] port={} device_id={} index={} result={} kernel_bytes_before={:?} kernel_bytes_after={:?} pending_len={} pending_hex={:?} pending_truncated={} action=clear_input_before_first_send",
                 self.serial_config.port_name,
                 device_id,
                 index,
-                clear_result,
-                queued_before,
-                queued_after,
-                pending_len,
-                pending_hex,
-                pending_truncated,
+                report.clear_result,
+                report.queued_before,
+                report.queued_after,
+                report.pending_len,
+                report.pending_hex,
+                report.pending_truncated,
+            );
+        }
+    }
+
+    /// 下发需要 ACK 的命令前（首次与每次重试）清除残留输入缓冲，
+    /// 防止历史迟到字节（如恰好包含 `00 50 50`）被误判为本次命令的 ACK。
+    pub(crate) fn prepare_command_ack_send(
+        &mut self,
+        device_id: u32,
+        ack_id: Option<u64>,
+        attempt: u32,
+    ) {
+        let frame_diagnostics = logging::serial_frame_logs_enabled();
+        let report = self.clear_rx_input(frame_diagnostics);
+
+        if let Some(error) = report.clear_error {
+            warn!(
+                "[串口ACK命令前清理失败] port={} device_id={} ack_id={:?} attempt={} error={:?} action=continue_send",
+                self.serial_config.port_name, device_id, ack_id, attempt, error,
+            );
+        }
+
+        if frame_diagnostics {
+            info!(
+                "[串口ACK命令前清理诊断] port={} device_id={} ack_id={:?} attempt={} result={} kernel_bytes_before={:?} kernel_bytes_after={:?} pending_len={} pending_hex={:?} pending_truncated={} action=clear_input_before_ack_send",
+                self.serial_config.port_name,
+                device_id,
+                ack_id,
+                attempt,
+                report.clear_result,
+                report.queued_before,
+                report.queued_after,
+                report.pending_len,
+                report.pending_hex,
+                report.pending_truncated,
             );
         }
     }
@@ -842,6 +976,16 @@ impl SerialManager {
             warn!(
                 "[串口发送失败] port={} device_id={} phase=validate cause=empty_command action=drop_command",
                 self.serial_config.port_name, command.device_id
+            );
+            return false;
+        }
+        if command.command.len() > MAX_CUSTOM_COMMAND_LEN {
+            warn!(
+                "[串口发送失败] port={} device_id={} phase=validate cause=frame_exceeds_max_len frame_len={} limit_bytes={} action=drop_command",
+                self.serial_config.port_name,
+                command.device_id,
+                command.command.len(),
+                MAX_CUSTOM_COMMAND_LEN,
             );
             return false;
         }
@@ -1084,7 +1228,7 @@ impl SerialManager {
     /// 该路径只用于客户端下发命令后的 ACK 判断，不进入采集帧解析，也不更新
     /// 设备超时或解析失败计数。普通 ACK 超时和内容不匹配不改变缓存或广播状态；
     /// 串口未打开或发生非超时 I/O 错误时会进入重连流程并发布整口离线状态。
-    pub(crate) fn receive_command_ack(&mut self) -> bool {
+    pub(crate) fn receive_command_ack(&mut self, expires_at: Option<Instant>) -> bool {
         if self.port.is_none() {
             warn!(
                 "[串口ACK读取失败] port={} phase=before_read cause=port_not_open action=publish_all_offline_reconnect",
@@ -1095,7 +1239,19 @@ impl SerialManager {
             return false;
         }
 
-        let deadline = Instant::now() + self.serial_config.read_timeout;
+        let now = Instant::now();
+        let read_deadline = now + self.serial_config.read_timeout;
+        let deadline = match expires_at {
+            Some(limit) => read_deadline.min(limit),
+            None => read_deadline,
+        };
+        if deadline <= now {
+            warn!(
+                "[串口ACK超时] port={} timeout_ms=0 cause=command_expired action=stop_waiting",
+                self.serial_config.port_name,
+            );
+            return false;
+        }
         let mut received = Vec::with_capacity(self.read_buf.len());
         let read_result = loop {
             let result = {
@@ -1175,6 +1331,44 @@ impl SerialManager {
         }
     }
 
+    /// 消费 `rx_pending` 中已经完整的备机转发帧（不触发新的串口读取）。
+    ///
+    /// 备机被动监听一次 `read()` 可能收到多帧转发数据并暂存在 `rx_pending`；
+    /// 在执行会清理 RX 的 ACK 命令前先消费这些已就绪的完整转发帧，避免丢失已收到的状态数据。
+    pub(crate) fn drain_buffered_forwarded_frames(&mut self) -> usize {
+        let mut drained = 0usize;
+        while self.current_run == RunLocation::Secondary {
+            resync_secondary_rx_pending(&mut self.rx_pending, &self.port_config);
+            if validated_forward_data_start(&self.rx_pending).is_none() {
+                break;
+            }
+            let configured_min = configured_response_frame_len(
+                &self.rx_pending,
+                &self.port_config,
+                self.index,
+                &self.current_run,
+                &self.run_on,
+            );
+            if complete_frame_len(
+                &self.rx_pending,
+                &self.current_run,
+                &self.run_on,
+                configured_min,
+            )
+            .is_none()
+            {
+                break;
+            }
+            let before = self.rx_pending.len();
+            self.receive_data();
+            if self.current_run != RunLocation::Secondary || self.rx_pending.len() >= before {
+                break;
+            }
+            drained += 1;
+        }
+        drained
+    }
+
     /// 接收主机自动查询响应，首轮读取超时或协议解析失败时向同一设备补发一次。
     pub(crate) fn receive_query_with_retry(&mut self, query: SendData) {
         let query_index = self.index;
@@ -1187,9 +1381,9 @@ impl SerialManager {
         let first_failure = match self.receive_data_attempt(1) {
             ReceiveDataOutcome::Success => return,
             ReceiveDataOutcome::Retryable(failure) => failure,
-            ReceiveDataOutcome::TransportHandled | ReceiveDataOutcome::UnattributedHandled => {
-                return
-            }
+            ReceiveDataOutcome::TransportHandled
+            | ReceiveDataOutcome::UnattributedHandled
+            | ReceiveDataOutcome::DisabledDeviceIgnored => return,
         };
 
         // 临时主机在接收期间可能因检测到有效转发头切回备机，此时禁止主动补发。
@@ -1272,7 +1466,8 @@ impl SerialManager {
             ReceiveDataOutcome::TransportHandled => {
                 // 非超时 I/O 错误已在读取路径中完成重连和离线广播，不重复提交设备故障。
             }
-            ReceiveDataOutcome::UnattributedHandled => {}
+            ReceiveDataOutcome::UnattributedHandled | ReceiveDataOutcome::DisabledDeviceIgnored => {
+            }
         }
     }
 
@@ -1330,7 +1525,17 @@ impl SerialManager {
         // 防止设备持续零星发送字节时每次 read 都重新获得一个完整超时窗口。
         let deadline = Instant::now() + self.serial_config.read_timeout;
         let mut read_call = 0u32;
+        let mut discarded_secondary_noise = 0usize;
         let raw_frame = loop {
+            if self.current_run == RunLocation::Secondary {
+                discarded_secondary_noise = discarded_secondary_noise.saturating_add(
+                    resync_secondary_rx_pending(&mut self.rx_pending, &self.port_config),
+                );
+                if discarded_secondary_noise >= self.read_buf.len() {
+                    break std::mem::take(&mut self.rx_pending);
+                }
+            }
+
             if let Some(frame_len) = complete_frame_len(
                 &self.rx_pending,
                 &self.current_run,
@@ -1346,10 +1551,17 @@ impl SerialManager {
                 break self.rx_pending.drain(..frame_len).collect::<Vec<_>>();
             }
 
-            if is_complete_short_direct_candidate(&self.rx_pending, &self.current_run, &self.run_on)
-            {
-                // 临时主机的短直连帧可能与转发头前半段重合。只在驱动队列确实为空时
-                // 提前结束，否则继续读取完整转发前缀。
+            let direct_configured_min = self.port_config.devices.get(self.index).map(|device| {
+                configured_protocol_frame_len(&self.rx_pending, 0, device.config.data_len as usize)
+            });
+            if is_complete_short_direct_candidate(
+                &self.rx_pending,
+                &self.current_run,
+                &self.run_on,
+                direct_configured_min,
+            ) {
+                // 临时主机的短直连帧或巧合命中转发前缀的直连帧，只在驱动队列确实为空时
+                // 提前结束，否则继续读取完整转发帧。
                 std::thread::sleep(FORWARD_PREFIX_GRACE);
                 let no_more_bytes = self
                     .port
@@ -1588,8 +1800,48 @@ impl SerialManager {
             return ReceiveDataOutcome::UnattributedHandled;
         }
 
-        // ---- 解析数据帧 ----
-        match protocol::parse_data_packet(&frame) {
+        // 备机模式下已禁用设备的转发帧直接忽略，不广播也不将其标记在线（P3-4）。
+        if self.current_run == RunLocation::Secondary
+            && self
+                .device_states
+                .get(self.index)
+                .is_some_and(|state| !state.is_enabled)
+        {
+            let configured_data_len = self
+                .port_config
+                .devices
+                .get(self.index)
+                .map(|dev| dev.config.data_len as usize);
+            let frame_valid = configured_data_len
+                .map(|data_len| is_valid_direct_frame_for_data_len(&frame, data_len))
+                .unwrap_or_else(|| {
+                    !is_all_zero(&frame) && protocol::parse_data_packet(&frame).is_ok()
+                });
+            if frame_valid {
+                let now = Instant::now();
+                self.log_unattributed_recovery(now, frame.len());
+                self.time_out_count = 0;
+                self.parse_fail_count = 0;
+                self.check_secondary_device_staleness(now);
+            }
+            return ReceiveDataOutcome::DisabledDeviceIgnored;
+        }
+
+        // ---- 解析并校验数据帧（拒绝全零帧和短于配置长度的直连帧）----
+        let parse_result = protocol::parse_data_packet(&frame).and_then(|packet| {
+            if is_all_zero(&frame) {
+                return Err("全零无效帧");
+            }
+            if let Some(dev) = self.port_config.devices.get(self.index) {
+                let min_len =
+                    configured_protocol_frame_len(&frame, 0, dev.config.data_len as usize);
+                if frame.len() < min_len {
+                    return Err("数据帧短于配置长度");
+                }
+            }
+            Ok(packet)
+        });
+        match parse_result {
             Ok(packet) => {
                 if frame_diagnostics {
                     info!(
@@ -1643,6 +1895,8 @@ impl SerialManager {
         self.time_out_count = 0;
         self.device_states[self.index].parse_fail_count = 0;
         self.parse_fail_count = 0;
+        self.device_states[self.index].last_valid_at = Some(now);
+        self.device_states[self.index].secondary_stale_offline = false;
 
         let dev = &self.port_config.devices[self.index];
         let parsed = protocol::parse_status(&packet.status, &dev.records);
@@ -1661,43 +1915,70 @@ impl SerialManager {
             value: parsed,
             raw_data: frame,
         };
-        self.latest_status_cache.update(status.clone());
+        let seq = self.latest_status_cache.update(status.clone());
 
         if self.device_states[self.index].should_broadcast(&packet.status, true, true) {
-            self.broadcaster.broadcast(status);
+            self.broadcaster.broadcast_sequenced(seq, status);
+        }
+
+        if self.current_run == RunLocation::Secondary {
+            self.check_secondary_device_staleness(now);
         }
     }
 
     /// 从一段完整原始帧中提取协议数据帧。
     ///
     /// 备机模式下会解析转发头以更新 `index`，并剥离前缀。
-    /// 如果当前由备机临时升级为主机，检测到有效转发头说明真正主机已恢复，
-    /// 则自动切回备机。
+    /// 如果当前由备机临时升级为主机，仅当原始帧本身不是合法直连帧、且剥离 9 字节转发前缀后
+    /// 匹配已配置设备并能通过完整数据包校验时，才判定真正主机已恢复并切回备机。
     fn extract_frame(&mut self, raw_frame: &[u8]) -> (Vec<u8>, bool) {
-        let accepts_forwarded_frame =
-            self.current_run == RunLocation::Secondary || self.run_on == RunLocation::Secondary;
-        let forwarded = if accepts_forwarded_frame {
-            validated_forward_data_start(raw_frame).and_then(|data_start| {
+        if self.current_run == RunLocation::Primary && self.run_on == RunLocation::Secondary {
+            let is_valid_direct = self
+                .port_config
+                .devices
+                .get(self.index)
+                .map(|dev| {
+                    is_valid_direct_frame_for_data_len(raw_frame, dev.config.data_len as usize)
+                })
+                .unwrap_or_else(|| {
+                    !is_all_zero(raw_frame) && protocol::parse_data_packet(raw_frame).is_ok()
+                });
+            if is_valid_direct {
+                return (raw_frame.to_vec(), true);
+            }
+
+            if let Some((data_start, device_index)) = validated_forward_data_start(raw_frame)
+                .and_then(|data_start| {
+                    let device_addr = raw_frame[0];
+                    self.port_config
+                        .devices
+                        .iter()
+                        .position(|dev| dev.config.device_id == device_addr)
+                        .map(|device_index| (data_start, device_index))
+                })
+            {
+                let payload = &raw_frame[data_start..];
+                let forwarded_data_len =
+                    self.port_config.devices[device_index].config.data_len as usize;
+                if is_valid_direct_frame_for_data_len(payload, forwarded_data_len) {
+                    self.switch_role(RunLocation::Secondary, "检测到主机转发帧，切回备机");
+                    self.index = device_index;
+                    return (payload.to_vec(), true);
+                }
+            }
+
+            return (raw_frame.to_vec(), true);
+        }
+
+        if self.current_run == RunLocation::Secondary {
+            let forwarded = validated_forward_data_start(raw_frame).and_then(|data_start| {
                 let device_addr = raw_frame[0];
                 self.port_config
                     .devices
                     .iter()
                     .position(|dev| dev.config.device_id == device_addr)
                     .map(|device_index| (data_start, device_index))
-            })
-        } else {
-            None
-        };
-
-        // 回切检测：备机临时充当主机时，若收到转发头说明真正主机已恢复
-        if self.current_run == RunLocation::Primary
-            && self.run_on == RunLocation::Secondary
-            && forwarded.is_some()
-        {
-            self.switch_role(RunLocation::Secondary, "检测到主机转发帧，切回备机");
-        }
-
-        if self.current_run == RunLocation::Secondary {
+            });
             if let Some((data_start, device_index)) = forwarded {
                 self.index = device_index;
                 let data = &raw_frame[data_start..];
@@ -1760,6 +2041,10 @@ impl SerialManager {
             FailureLogAction::Suppressed => {}
         }
 
+        if self.current_run == RunLocation::Secondary {
+            self.check_secondary_device_staleness(now);
+        }
+
         if self.time_out_count > threshold::PORT_FAILOVER_TIMEOUT
             && self.current_run == RunLocation::Secondary
             && self.run_on == RunLocation::Secondary
@@ -1802,6 +2087,10 @@ impl SerialManager {
         context: Option<&QueryFailureContext>,
         com_status: bool,
     ) {
+        if self.current_run == RunLocation::Secondary {
+            self.handle_secondary_read_timeout(Instant::now());
+            return;
+        }
         self.handle_device_failure(
             DeviceFailureKind::ReadTimeout,
             None,
@@ -1810,6 +2099,83 @@ impl SerialManager {
             context,
             com_status,
         );
+    }
+
+    /// 备机模式下读取超时只累加端口级超时计数用于主机失联切换，绝不误归因到 `self.index`。
+    fn handle_secondary_read_timeout(&mut self, now: Instant) {
+        self.time_out_count += 1;
+        self.check_secondary_device_staleness(now);
+
+        if self.time_out_count > threshold::PORT_FAILOVER_TIMEOUT
+            && self.current_run == RunLocation::Secondary
+            && self.run_on == RunLocation::Secondary
+        {
+            self.switch_role(RunLocation::Primary, "超时过多，备机升级为主机");
+        }
+    }
+
+    /// 备机模式下单台设备静默离线判定阈值。
+    pub(crate) fn secondary_device_stale_threshold(&self) -> Duration {
+        let enabled_devices = self
+            .device_states
+            .iter()
+            .filter(|state| state.is_enabled)
+            .count()
+            .max(1) as u32;
+        let per_device_budget = self
+            .serial_config
+            .read_timeout
+            .saturating_mul(2)
+            .saturating_add(SECONDARY_PER_DEVICE_POLL_OVERHEAD);
+        let full_scan = per_device_budget.saturating_mul(enabled_devices);
+        full_scan
+            .saturating_mul(SECONDARY_STALE_SCAN_CYCLES)
+            .min(SECONDARY_MAX_STALE_THRESHOLD)
+    }
+
+    /// 备机模式下周期性检查启用设备的静默时长，仅将真正超过扫描阈值的静默设备标为离线。
+    pub(crate) fn check_secondary_device_staleness(&mut self, now: Instant) {
+        if self.current_run != RunLocation::Secondary
+            || !self.port_config.status
+            || self.port.is_none()
+        {
+            return;
+        }
+        let threshold = self.secondary_device_stale_threshold();
+        let com_status = self.port.is_some();
+
+        for index in 0..self.device_states.len() {
+            if !self.device_states[index].is_enabled
+                || self.device_states[index].secondary_stale_offline
+            {
+                continue;
+            }
+            let tracking_since = self.device_states[index].secondary_tracking_since;
+            let reference = self.device_states[index]
+                .last_valid_at
+                .map_or(tracking_since, |last_valid| last_valid.max(tracking_since));
+            let silence = now.saturating_duration_since(reference);
+            if silence >= threshold {
+                self.device_states[index].secondary_stale_offline = true;
+                let device_id = self.port_config.devices[index].config.device_id;
+                warn!(
+                    "[备机设备静默离线] port={} device_id={} index={} silence_ms={} threshold_ms={} had_valid_frame={} action=publish_zero_bad_no_communication",
+                    self.serial_config.port_name,
+                    device_id,
+                    index,
+                    silence.as_millis(),
+                    threshold.as_millis(),
+                    self.device_states[index].last_valid_at.is_some(),
+                );
+                self.log_record(format!(
+                    "备机设备静默离线: device_id={} silence_ms={} threshold_ms={}",
+                    device_id,
+                    silence.as_millis(),
+                    threshold.as_millis(),
+                ));
+                self.send_zero_status_for_index(index, com_status, false);
+            }
+        }
     }
 
     fn commit_query_failure(
@@ -2101,11 +2467,19 @@ impl SerialManager {
         self.current_run = new_role;
 
         // 重置所有故障计数器，避免切换后立即再次触发
+        let now = Instant::now();
         self.time_out_count = 0;
         self.parse_fail_count = 0;
+        if self.current_run == RunLocation::Secondary {
+            self.secondary_started_at = now;
+        }
         for state in &mut self.device_states {
             state.timeout_count = 0;
             state.parse_fail_count = 0;
+            if self.current_run == RunLocation::Secondary {
+                state.secondary_tracking_since = now;
+                state.secondary_stale_offline = false;
+            }
         }
     }
 }
@@ -2249,10 +2623,11 @@ fn complete_frame_len(
     if buf.len() < 3 {
         return None;
     }
-    let expected = configured_minimum
-        .map(|minimum| expected_frame_len(buf, current_run, run_on).max(minimum))
-        .unwrap_or_else(|| expected_frame_len(buf, current_run, run_on));
-    (buf.len() >= expected).then_some(expected)
+    let expected = expected_frame_len(buf, current_run, run_on)?;
+    let target = configured_minimum
+        .map(|minimum| expected.max(minimum))
+        .unwrap_or(expected);
+    (buf.len() >= target).then_some(target)
 }
 
 fn configured_response_frame_len(
@@ -2318,7 +2693,12 @@ fn configured_protocol_frame_len(
 /// 根据已读数据估算期望的完整帧长度。
 ///
 /// 帧格式 `[Addr][CMD][Len][Status×(Len+1)][CRC]`，总长 = Len + 5。
-fn expected_frame_len(buf: &[u8], current_run: &RunLocation, run_on: &RunLocation) -> usize {
+/// 备机模式下仅认可有效转发前缀，绝不回退到直连帧 `buf[2] + 5` 切片。
+fn expected_frame_len(
+    buf: &[u8],
+    current_run: &RunLocation,
+    run_on: &RunLocation,
+) -> Option<usize> {
     let total = buf.len();
     let accepts_forwarded_frame =
         *current_run == RunLocation::Secondary || *run_on == RunLocation::Secondary;
@@ -2327,46 +2707,109 @@ fn expected_frame_len(buf: &[u8], current_run: &RunLocation, run_on: &RunLocatio
         if let Some(data_start) = validated_forward_data_start(buf) {
             if data_start + 3 <= total {
                 let len_byte = buf[data_start + 2] as usize;
-                return data_start + len_byte + 5;
+                return Some(data_start + len_byte + 5);
             }
-            return total + 1;
+            return None;
         }
 
-        // 在收齐固定长度的转发头前不能把头部第 3 字节误当成数据帧长度。
+        // 备机模式绝不回退到直连帧 `buf[2] + 5` 切片。
+        if *current_run == RunLocation::Secondary {
+            return None;
+        }
+
+        // 临时主机在收齐固定长度的转发头前不能把头部第 3 字节误当成数据帧长度。
         if total < FORWARD_PREFIX_LEN {
-            return FORWARD_PREFIX_LEN;
+            return None;
         }
     }
 
     // 普通直连帧：直接取 buf[2] 作为 Len。
     let len_byte = buf[2] as usize;
-    len_byte + 5
+    Some(len_byte + 5)
+}
+
+fn is_all_zero(data: &[u8]) -> bool {
+    data.iter().all(|&byte| byte == 0)
+}
+
+fn is_valid_direct_frame_for_data_len(frame: &[u8], configured_data_len: usize) -> bool {
+    if frame.len() < 4 || is_all_zero(frame) {
+        return false;
+    }
+    let min_len = configured_protocol_frame_len(frame, 0, configured_data_len);
+    frame.len() >= min_len && protocol::parse_data_packet(frame).is_ok()
 }
 
 fn is_complete_short_direct_candidate(
     buf: &[u8],
     current_run: &RunLocation,
     run_on: &RunLocation,
+    configured_minimum: Option<usize>,
 ) -> bool {
     if *current_run != RunLocation::Primary || *run_on != RunLocation::Secondary || buf.len() < 3 {
         return false;
     }
 
     let expected = buf[2] as usize + 5;
-    expected < FORWARD_PREFIX_LEN
-        && buf.len() == expected
-        && protocol::verify_checksum(&buf[..expected])
+    if buf.len() != expected {
+        return false;
+    }
+    let needs_direct_disambiguation =
+        expected < FORWARD_PREFIX_LEN || validated_forward_data_start(buf).is_some();
+    if !needs_direct_disambiguation {
+        return false;
+    }
+    if configured_minimum.is_some_and(|min_len| expected < min_len) {
+        return false;
+    }
+    let candidate = &buf[..expected];
+    !is_all_zero(candidate) && protocol::parse_data_packet(candidate).is_ok()
 }
 
-/// 仅接受固定的 `[7字节有效校验头][00 00]` 转发前缀。
+/// 仅接受固定的 `[7字节非全零有效校验头][00 00]` 转发前缀。
 fn validated_forward_data_start(buf: &[u8]) -> Option<usize> {
     if buf.len() < FORWARD_PREFIX_LEN
+        || is_all_zero(&buf[..FORWARD_HEADER_LEN])
         || buf[FORWARD_HEADER_LEN..FORWARD_PREFIX_LEN] != [0, 0]
         || !protocol::verify_checksum(&buf[..FORWARD_HEADER_LEN])
     {
         return None;
     }
     Some(FORWARD_PREFIX_LEN)
+}
+
+fn matches_configured_forward_header(slice: &[u8], port_config: &SerialPortConfig) -> bool {
+    validated_forward_data_start(slice).is_some()
+        && port_config
+            .devices
+            .iter()
+            .any(|dev| dev.config.device_id == slice[0])
+}
+
+/// 备机模式下对 `rx_pending` 执行转发前缀重同步。
+///
+/// 若偏移 0 不是已配置设备的有效转发前缀，则向后扫描最早的有效转发前缀并丢弃前导噪声；
+/// 若缓冲区内不存在任何有效转发前缀，则最多保留尾部 `FORWARD_PREFIX_LEN - 1` 字节
+/// 以承接跨两次 `read()` 到达的半截前缀，丢弃更早的噪声字节。
+fn resync_secondary_rx_pending(rx_pending: &mut Vec<u8>, port_config: &SerialPortConfig) -> usize {
+    if rx_pending.len() < FORWARD_PREFIX_LEN {
+        return 0;
+    }
+    let max_offset = rx_pending.len() - FORWARD_PREFIX_LEN;
+    for offset in 0..=max_offset {
+        if matches_configured_forward_header(&rx_pending[offset..], port_config) {
+            if offset > 0 {
+                rx_pending.drain(..offset);
+            }
+            return offset;
+        }
+    }
+    let keep = FORWARD_PREFIX_LEN - 1;
+    let discard = rx_pending.len().saturating_sub(keep);
+    if discard > 0 {
+        rx_pending.drain(..discard);
+    }
+    discard
 }
 
 // ============================================================
@@ -2468,7 +2911,7 @@ mod tests {
         }
     }
 
-    fn test_manager(run_on: RunLocation, current_run: RunLocation) -> SerialManager {
+    pub(super) fn test_manager(run_on: RunLocation, current_run: RunLocation) -> SerialManager {
         let device = test_device(1);
 
         SerialManager {
@@ -2499,6 +2942,7 @@ mod tests {
             reconnect_failure_log: ReconnectFailureLogState::default(),
             unattributed_failure_log: DeviceFailureLogState::default(),
             receive_sequence: 0,
+            secondary_started_at: Instant::now(),
         }
     }
 
@@ -3139,16 +3583,19 @@ mod tests {
             &frame,
             &RunLocation::Primary,
             &RunLocation::Secondary,
+            Some(7),
         ));
         assert!(!is_complete_short_direct_candidate(
             &frame,
             &RunLocation::Secondary,
             &RunLocation::Secondary,
+            Some(7),
         ));
         assert!(!is_complete_short_direct_candidate(
             &frame,
             &RunLocation::Primary,
             &RunLocation::Primary,
+            Some(7),
         ));
     }
 
@@ -3181,8 +3628,8 @@ mod tests {
         manager.receive_data();
         manager.receive_data();
 
-        let first = rx.try_recv().expect("第一帧应广播");
-        let second = rx.try_recv().expect("粘连的第二帧应在下一轮广播");
+        let first = rx.try_recv().expect("第一帧应广播").status;
+        let second = rx.try_recv().expect("粘连的第二帧应在下一轮广播").status;
         assert_eq!((first.device_id, second.device_id), (1, 2));
         assert!(first.device_status && second.device_status);
         assert!(manager.rx_pending.is_empty());
@@ -3315,7 +3762,7 @@ mod tests {
 
         assert_eq!(manager.time_out_count, 1);
         assert_eq!(manager.device_states[0].timeout_count, 1);
-        let status = rx.try_recv().expect("离线状态应立即广播");
+        let status = rx.try_recv().expect("离线状态应立即广播").status;
         assert!(!status.device_status);
         assert!(!manager.latest_status_cache.snapshot_statuses()[0].device_status);
     }
@@ -3329,7 +3776,7 @@ mod tests {
 
         assert_eq!(manager.time_out_count, 1);
         assert_eq!(manager.device_states[0].timeout_count, 1);
-        let status = rx.try_recv().expect("首次超时仍应立即广播离线状态");
+        let status = rx.try_recv().expect("首次超时仍应立即广播离线状态").status;
         assert!(status.com_status);
         assert!(!status.device_status);
         assert!(!manager.latest_status_cache.snapshot_statuses()[0].device_status);
@@ -3365,8 +3812,8 @@ mod tests {
             .all(|state| state.timeout_count == 0 && state.parse_fail_count == 0));
 
         let mut offline = Vec::new();
-        while let Ok(status) = rx.try_recv() {
-            offline.push(status);
+        while let Ok(entry) = rx.try_recv() {
+            offline.push(entry.status);
         }
         offline.sort_by_key(|status| status.device_id);
         assert_eq!(offline.len(), 3);
@@ -3403,10 +3850,10 @@ mod tests {
         assert!(!manager.send_command(status_query()));
 
         let mut device_ids = Vec::new();
-        while let Ok(status) = rx.try_recv() {
-            assert!(!status.com_status);
-            assert!(!status.device_status);
-            device_ids.push(status.device_id);
+        while let Ok(entry) = rx.try_recv() {
+            assert!(!entry.status.com_status);
+            assert!(!entry.status.device_status);
+            device_ids.push(entry.status.device_id);
         }
         device_ids.sort_unstable();
         assert_eq!(device_ids, vec![1, 2, 3]);
@@ -3419,14 +3866,14 @@ mod tests {
         manager.last_reconnect = Instant::now();
         install_scripted_port(&mut manager, vec![ReadStep::IoError], vec![]);
 
-        assert!(!manager.receive_command_ack());
+        assert!(!manager.receive_command_ack(None));
         assert!(manager.port.is_none());
 
         let mut device_ids = Vec::new();
-        while let Ok(status) = rx.try_recv() {
-            assert!(!status.com_status);
-            assert!(!status.device_status);
-            device_ids.push(status.device_id);
+        while let Ok(entry) = rx.try_recv() {
+            assert!(!entry.status.com_status);
+            assert!(!entry.status.device_status);
+            device_ids.push(entry.status.device_id);
         }
         device_ids.sort_unstable();
         assert_eq!(device_ids, vec![1, 2]);
@@ -3470,7 +3917,9 @@ mod tests {
 
         manager.publish_port_disabled();
 
-        let statuses: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let statuses: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|entry| entry.status)
+            .collect();
         assert_eq!(statuses.len(), 2);
         assert!(statuses
             .iter()
@@ -3529,7 +3978,7 @@ mod tests {
         assert_eq!(manager.device_states[0].parse_fail_count, 0);
         assert!(manager.system_record.lock().unwrap().is_empty());
 
-        let status = rx.try_recv().expect("补发成功应广播有效值");
+        let status = rx.try_recv().expect("补发成功应广播有效值").status;
         assert!(status.com_status);
         assert!(status.device_status);
         assert_eq!(status.raw_data, valid_status_frame(1, cmd::READ_STATUS));
@@ -3595,7 +4044,7 @@ mod tests {
         assert_eq!(manager.device_states[0].failure_log.timeouts, 1);
         assert_eq!(manager.device_states[0].failure_log.bad_frames, 0);
         assert_eq!(manager.system_record.lock().unwrap().len(), 1);
-        let status = rx.try_recv().expect("两次超时后应只广播一次离线");
+        let status = rx.try_recv().expect("两次超时后应只广播一次离线").status;
         assert!(status.com_status);
         assert!(!status.device_status);
         assert!(matches!(
@@ -3625,7 +4074,12 @@ mod tests {
         assert_eq!(manager.device_states[0].parse_fail_count, 1);
         assert_eq!(manager.device_states[0].failure_log.timeouts, 0);
         assert_eq!(manager.device_states[0].failure_log.bad_frames, 1);
-        assert!(!rx.try_recv().expect("两次坏帧后应广播离线").device_status);
+        assert!(
+            !rx.try_recv()
+                .expect("两次坏帧后应广播离线")
+                .status
+                .device_status
+        );
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -3675,7 +4129,7 @@ mod tests {
         assert_eq!(manager.time_out_count, 1);
         assert_eq!(manager.parse_fail_count, 0);
         assert_eq!(manager.device_states[0].failure_log.timeouts, 1);
-        let status = rx.try_recv().expect("补发写入失败不能丢失离线通知");
+        let status = rx.try_recv().expect("补发写入失败不能丢失离线通知").status;
         assert!(!status.com_status);
         assert!(!status.device_status);
         let cached = manager.latest_status_cache.snapshot_statuses();
@@ -3764,12 +4218,412 @@ mod tests {
         manager.receive_data();
 
         assert!(manager.system_record.lock().unwrap().is_empty());
-        let offline = rx.try_recv().expect("缺失串口应立即发布离线状态");
+        let offline = rx.try_recv().expect("缺失串口应立即发布离线状态").status;
         assert!(!offline.com_status);
         assert!(!offline.device_status);
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    // ---- P1-6: 临时主机回切防护 ----
+
+    #[test]
+    fn temporary_primary_stays_primary_on_valid_direct_frame_matching_forward_prefix() {
+        // 构造 data_len=9（帧长 14）的合法直连响应，使其字节 [0..9] 巧合满足：
+        // raw[6] == sum(raw[0..6]) 且 raw[7..9] == [0, 0]。
+        let mut manager = test_manager(RunLocation::Secondary, RunLocation::Primary);
+        manager.port_config.devices[0].config.data_len = 9;
+
+        let prefix6 = vec![1u8, cmd::READ_STATUS, 9, 0x10, 0x20, 0x30];
+        let sum6 = crate::model::get_sum(&prefix6);
+        let mut raw_body = prefix6;
+        raw_body.push(sum6); // raw[6] == sum(raw[0..6])
+        raw_body.extend_from_slice(&[0x00, 0x00]); // raw[7..9] == [0, 0]
+        raw_body.extend_from_slice(&[0x40, 0x50, 0x60, 0x70]);
+        let direct_frame = with_checksum(raw_body);
+        assert_eq!(direct_frame.len(), 14);
+        assert_eq!(validated_forward_data_start(&direct_frame), Some(9));
+        assert!(protocol::parse_data_packet(&direct_frame).is_ok());
+
+        // 直接调用 extract_frame 不得回切备机
+        let (extracted, attributed) = manager.extract_frame(&direct_frame);
+        assert_eq!(extracted, direct_frame);
+        assert!(attributed);
+        assert_eq!(manager.current_run, RunLocation::Primary);
+
+        // 完整走 receive_data_attempt 也应保持 Primary 并发布 Good
+        install_scripted_port(
+            &mut manager,
+            vec![ReadStep::Data(direct_frame.clone())],
+            vec![],
+        );
+        let outcome = manager.receive_data_attempt(1);
+        assert_eq!(outcome, ReceiveDataOutcome::Success);
+        assert_eq!(manager.current_run, RunLocation::Primary);
+        let cached = manager.latest_status_cache.snapshot_statuses();
+        assert_eq!(cached.len(), 1);
+        assert!(cached[0].device_status);
+        assert_eq!(cached[0].raw_data, direct_frame);
+    }
+
+    #[test]
+    fn temporary_primary_does_not_failback_on_corrupted_forwarded_payload() {
+        let mut manager = test_manager(RunLocation::Secondary, RunLocation::Primary);
+        let header = with_checksum(vec![1, 2, 3, 4, 5, 6]);
+        let mut bad_payload = valid_status_frame(1, cmd::READ_STATUS);
+        *bad_payload.last_mut().unwrap() ^= 0xFF;
+        let mut frame = header;
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&bad_payload);
+
+        let (_extracted, attributed) = manager.extract_frame(&frame);
+        assert!(attributed);
+        assert_eq!(
+            manager.current_run,
+            RunLocation::Primary,
+            "剥离转发头后负载未通过校验，临时主机不得误切回备机"
+        );
+    }
+
+    // ---- P1-7 & P3-3 & P3-4: 备机超时归属、静默设备离线、禁用忽略与排空守卫 ----
+
+    #[test]
+    fn secondary_read_timeout_does_not_mark_last_active_device_offline() {
+        let mut manager = test_manager_with_devices(2);
+        manager.run_on = RunLocation::Secondary;
+        manager.current_run = RunLocation::Secondary;
+        install_scripted_port(
+            &mut manager,
+            vec![ReadStep::Data(forwarded_status_frame(1)), ReadStep::Timeout],
+            vec![],
+        );
+
+        // 先收到设备 1 的有效转发帧，此时 self.index == 0
+        manager.receive_data();
+        assert_eq!(manager.index, 0);
+        assert!(manager.device_states[0].last_valid_at.is_some());
+
+        // 随后发生一次串口读取超时：绝不能把超时归咎于设备 1 或将其标离线
+        manager.receive_data();
+        assert_eq!(manager.time_out_count, 1);
+        assert_eq!(manager.device_states[0].timeout_count, 0);
+        assert_eq!(manager.device_states[1].timeout_count, 0);
+        let cached = manager.latest_status_cache.snapshot_statuses();
+        let dev1 = cached.iter().find(|s| s.device_id == 1).unwrap();
+        assert!(dev1.com_status && dev1.device_status);
+    }
+
+    #[test]
+    fn secondary_marks_only_truly_silent_device_offline_after_stale_threshold() {
+        let mut manager = test_manager_with_devices(2);
+        manager.run_on = RunLocation::Secondary;
+        manager.current_run = RunLocation::Secondary;
+        install_scripted_port(
+            &mut manager,
+            vec![
+                ReadStep::Data(forwarded_status_frame(1)),
+                ReadStep::Data(forwarded_status_frame(2)),
+            ],
+            vec![],
+        );
+
+        manager.receive_data();
+        manager.receive_data();
+        let threshold = manager.secondary_device_stale_threshold();
+        let now = Instant::now();
+
+        // 启动刚满半个阈值时，两台设备均不应被过早标离线
+        manager.check_secondary_device_staleness(now + threshold / 2);
+        let cached = manager.latest_status_cache.snapshot_statuses();
+        assert!(cached.iter().all(|s| s.device_status));
+
+        // 模拟设备 1 持续活跃（刚刚刷新），设备 2 静默超过阈值
+        let later = now + threshold + Duration::from_millis(10);
+        manager.device_states[0].last_valid_at = Some(later);
+        manager.check_secondary_device_staleness(later);
+
+        let cached = manager.latest_status_cache.snapshot_statuses();
+        let dev1 = cached.iter().find(|s| s.device_id == 1).unwrap();
+        let dev2 = cached.iter().find(|s| s.device_id == 2).unwrap();
+        assert!(dev1.device_status, "活跃同口设备必须保持在线");
+        assert!(dev2.com_status, "端口仍在线");
+        assert!(!dev2.device_status, "静默超过阈值的设备必须转离线");
+    }
+
+    #[test]
+    fn secondary_ignores_forwarded_frames_for_disabled_devices() {
+        let mut manager = test_manager_with_devices(2);
+        manager.run_on = RunLocation::Secondary;
+        manager.current_run = RunLocation::Secondary;
+        manager.device_states[0].is_enabled = false;
+        manager.time_out_count = 5;
+        install_scripted_port(
+            &mut manager,
+            vec![ReadStep::Data(forwarded_status_frame(1))],
+            vec![],
+        );
+        let mut rx = manager.broadcaster.subscribe();
+
+        manager.receive_data();
+
+        assert!(
+            manager.latest_status_cache.is_empty(),
+            "备机不得为已禁用设备写入在线缓存"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            manager.time_out_count, 0,
+            "主机仍在正常转发有效帧，应重置端口级失联超时计数"
+        );
+    }
+
+    #[test]
+    fn drain_buffered_forwarded_frames_stops_immediately_when_role_leaves_secondary() {
+        let mut manager = test_manager_with_devices(2);
+        manager.run_on = RunLocation::Secondary;
+        manager.current_run = RunLocation::Primary;
+        let mut combined = forwarded_status_frame(1);
+        combined.extend_from_slice(&forwarded_status_frame(2));
+        manager.rx_pending = combined.clone();
+
+        let drained = manager.drain_buffered_forwarded_frames();
+
+        assert_eq!(drained, 0);
+        assert_eq!(manager.rx_pending, combined);
+    }
+
+    // ---- P1-8: 备机 rx_pending 帧头重同步 ----
+
+    #[test]
+    fn secondary_resyncs_leading_noise_without_direct_len_slicing_or_failover() {
+        let mut manager = test_manager_with_devices(2);
+        manager.run_on = RunLocation::Secondary;
+        manager.current_run = RunLocation::Secondary;
+        let mut rx = manager.broadcaster.subscribe();
+
+        // 单字节噪声 + 合法转发帧 + 多字节噪声 + 第二台设备的合法转发帧
+        let mut noisy = vec![0xFF];
+        noisy.extend_from_slice(&forwarded_status_frame(1));
+        noisy.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x05]);
+        noisy.extend_from_slice(&forwarded_status_frame(2));
+        install_scripted_port(&mut manager, vec![ReadStep::Data(noisy)], vec![]);
+
+        manager.receive_data();
+        manager.receive_data();
+
+        let first = rx.try_recv().expect("重同步后第一帧应成功解析").status;
+        let second = rx.try_recv().expect("重同步后第二帧应成功解析").status;
+        assert_eq!((first.device_id, second.device_id), (1, 2));
+        assert!(first.device_status && second.device_status);
+        assert_eq!(manager.time_out_count, 0);
+        assert_eq!(manager.parse_fail_count, 0);
+        assert!(manager.rx_pending.is_empty());
+    }
+
+    #[test]
+    fn secondary_resync_retains_trailing_partial_forward_prefix_across_reads() {
+        let mut manager = test_manager(RunLocation::Secondary, RunLocation::Secondary);
+        let full = forwarded_status_frame(1);
+        // 第一次 read：12 字节噪声 + 转发前缀的前 4 字节；第二次 read：剩余字节
+        let mut chunk1 = vec![0xAA; 12];
+        chunk1.extend_from_slice(&full[..4]);
+        let chunk2 = full[4..].to_vec();
+        install_scripted_port(
+            &mut manager,
+            vec![ReadStep::Data(chunk1), ReadStep::Data(chunk2)],
+            vec![],
+        );
+
+        manager.receive_data();
+
+        assert_eq!(manager.time_out_count, 0);
+        assert_eq!(manager.parse_fail_count, 0);
+        let cached = manager.latest_status_cache.snapshot_statuses();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].device_id, 1);
+        assert!(cached[0].device_status);
+    }
+
+    #[test]
+    fn secondary_expected_frame_len_never_falls_back_to_direct_slicing() {
+        // 长度 >= 9 但不是有效转发头的数据，在备机模式下绝不能按 buf[2] + 5 切片
+        let noise = vec![0xAA, 0xBB, 0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        assert_eq!(
+            expected_frame_len(&noise, &RunLocation::Secondary, &RunLocation::Secondary),
+            None
+        );
+        assert_eq!(
+            complete_frame_len(
+                &noise,
+                &RunLocation::Secondary,
+                &RunLocation::Secondary,
+                None
+            ),
+            None
+        );
+    }
+
+    // ---- P1-9: 拒绝全零帧与短于配置长度的直连帧 ----
+
+    #[test]
+    fn all_zero_five_byte_frame_is_rejected_as_bad_frame_and_never_publishes_good() {
+        let zero_five = vec![0u8; 5];
+        assert!(!is_complete_short_direct_candidate(
+            &zero_five,
+            &RunLocation::Primary,
+            &RunLocation::Secondary,
+            Some(5),
+        ));
+
+        for run_on in [RunLocation::Primary, RunLocation::Secondary] {
+            let mut manager = test_manager(run_on, RunLocation::Primary);
+            install_scripted_port(
+                &mut manager,
+                vec![ReadStep::Data(zero_five.clone()), ReadStep::Timeout],
+                vec![],
+            );
+
+            let outcome = manager.receive_data_attempt(1);
+            assert!(
+                matches!(
+                    outcome,
+                    ReceiveDataOutcome::Retryable(QueryFailure::BadFrame { .. })
+                ),
+                "[0, 0, 0, 0, 0] 必须被拒收为 BadFrame，实际为 {:?}",
+                outcome
+            );
+            assert!(
+                manager.latest_status_cache.is_empty(),
+                "全零 5 字节帧绝不能发布 Good 状态"
+            );
+        }
+    }
+
+    #[test]
+    fn under_length_nonzero_direct_frame_is_rejected_as_bad_frame() {
+        let short_frame = with_checksum(vec![1, cmd::READ_STATUS, 0, 0x11]);
+        assert_eq!(short_frame.len(), 5);
+        assert!(protocol::parse_data_packet(&short_frame).is_ok());
+
+        // device data_len=3（要求至少 7 或 8 字节），5 字节直连帧应被拒收
+        assert!(!is_complete_short_direct_candidate(
+            &short_frame,
+            &RunLocation::Primary,
+            &RunLocation::Secondary,
+            Some(8),
+        ));
+
+        let mut manager = test_manager(RunLocation::Primary, RunLocation::Primary);
+        install_scripted_port(
+            &mut manager,
+            vec![ReadStep::Data(short_frame), ReadStep::Timeout],
+            vec![],
+        );
+
+        let outcome = manager.receive_data_attempt(1);
+        assert!(matches!(
+            outcome,
+            ReceiveDataOutcome::Retryable(QueryFailure::BadFrame { .. })
+        ));
+        assert!(manager.latest_status_cache.is_empty());
+    }
+
+    // ---- P1-10: 按记录生成离线零值（覆盖 byte_index == data_len + 1） ----
+
+    #[test]
+    fn offline_zero_status_includes_record_on_last_status_byte_when_data_len_equals_protocol_len() {
+        let mut manager = test_manager(RunLocation::Primary, RunLocation::Primary);
+        // data_len == 3（协议 Len 约定），实际状态区为 4 字节，最后一条记录位于 byte_index = 4
+        manager.port_config.devices[0].records.push(Record {
+            kks: "POINT_LAST_BYTE".to_string(),
+            type_: "bool".to_string(),
+            _f_type: String::new(),
+            byte_index: 4,
+            bit_index: BitIndex::Single(0),
+            _def: 0,
+            _max: 0,
+            _min: 0,
+            byte_order: 0,
+        });
+
+        manager.send_zero_status(true, false);
+
+        let cached = manager.latest_status_cache.snapshot_statuses();
+        assert_eq!(cached.len(), 1);
+        assert!(!cached[0].device_status);
+        assert_eq!(cached[0].value.get("POINT_1"), Some(&Value::UInt(0)));
+        assert_eq!(
+            cached[0].value.get("POINT_LAST_BYTE"),
+            Some(&Value::Bool(false)),
+            "byte_index == data_len + 1 的点位在离线置零时绝不能被静默丢弃"
+        );
+    }
+
+    // ---- ACK 截止时间截断 & 启动等待可取消 ----
+
+    #[test]
+    fn receive_command_ack_clamps_wait_deadline_to_command_expires_at() {
+        let mut manager = test_manager(RunLocation::Primary, RunLocation::Primary);
+        manager.serial_config.read_timeout = Duration::from_secs(5);
+        install_scripted_port(
+            &mut manager,
+            vec![ReadStep::DelayedData(
+                Duration::from_secs(2),
+                vec![0x00, 0x50, 0x50],
+            )],
+            vec![],
+        );
+
+        let started = Instant::now();
+        let expires_at = started + Duration::from_millis(40);
+        assert!(!manager.receive_command_ack(Some(expires_at)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "receive_command_ack 必须受 expires_at 截断，不应等待完整 5s read_timeout"
+        );
+    }
+
+    #[test]
+    fn serial_manager_new_startup_sleep_is_cancellable() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let manager = SerialManager::new(
+            SerialConfig::new(
+                "NON_EXISTENT_COM_FOR_CANCEL_TEST".to_string(),
+                9_600,
+                DataBits::Eight,
+                StopBits::One,
+                Parity::None,
+                Duration::from_millis(100),
+            ),
+            SerialPortConfig::new(
+                "NON_EXISTENT_COM_FOR_CANCEL_TEST".to_string(),
+                9_600,
+                true,
+                vec![test_device(1)],
+            ),
+            Broadcaster::new(),
+            LatestStatusCache::new(),
+            RunLocation::Primary,
+            RunLocation::Primary,
+            Arc::new(Mutex::new(BoundedVecDeque::new(10))),
+            &cancel,
+        );
+        handle.join().unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(manager.port.is_none());
+        assert!(manager.system_record.lock().unwrap().is_empty());
     }
 }

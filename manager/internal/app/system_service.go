@@ -39,11 +39,14 @@ func (r *Runtime) SystemInfo(ctx context.Context) (api.SystemInfo, error) {
 	dirtyCommands := len(r.dirtyCommands)
 	r.commandMu.Unlock()
 	r.statusPersistMu.Lock()
-	dirtyStatusEvents, dirtyStatusAlarms := len(r.dirtySourceEvents), len(r.dirtyAlarmStatuses)
+	dirtyStatusEvents, dirtyStatusAlarms := len(r.dirtySourceEvents), len(r.dirtyAlarmGen)
 	r.statusPersistMu.Unlock()
+	r.refreshMu.Lock()
+	refreshQueueDepth := len(r.pendingRefreshes)
+	r.refreshMu.Unlock()
 	r.mu.RLock()
 	metrics := api.RuntimeMetrics{Goroutines: goruntime.NumGoroutine(), AllocatedBytes: memory.Alloc, HeapObjects: memory.HeapObjects,
-		RefreshQueueDepth: len(r.refreshQueue), DirtyCatalogs: len(r.dirtyCatalogs), DirtyCommands: dirtyCommands,
+		RefreshQueueDepth: refreshQueueDepth, DirtyCatalogs: len(r.dirtyCatalogs), DirtyCommands: dirtyCommands,
 		DirtyAudits: len(r.dirtyAudits), DirtyStatusEvents: dirtyStatusEvents, DirtyStatusAlarms: dirtyStatusAlarms,
 		EventSubscribers: subscribers, DroppedEventNotifications: dropped}
 	r.mu.RUnlock()
@@ -59,7 +62,9 @@ func (r *Runtime) SystemInfo(ctx context.Context) (api.SystemInfo, error) {
 		diskFree = -1
 	}
 	return api.SystemInfo{
-		OPCEndpoint: r.options.OPCEndpoint, HTTPListen: r.options.HTTPListen, DataDirectory: r.options.DataDir,
+		OPCEndpoint: r.options.OPCEndpoint, OPCListen: r.options.OPCListen, HTTPListen: r.options.HTTPListen,
+		HTTPAllowedHosts: append([]string(nil), r.options.HTTPAllowedHosts...), Development: r.options.Development,
+		StartedAt: r.startedAt, DataDirectory: r.options.DataDir,
 		DatabasePath: r.options.DatabasePath, LogDirectory: r.options.LogDir,
 		CommandTimeoutMS: r.options.CommandTimeout.Milliseconds(), PendingTimeoutMS: r.options.CommandPendingTTL.Milliseconds(),
 		SamplingIntervalMS: r.options.SamplingInterval.Milliseconds(), PublishingIntervalMS: r.options.PublishingInterval.Milliseconds(),
@@ -107,27 +112,51 @@ func (r *Runtime) ImportConfiguration(ctx context.Context, request api.Configura
 		return result, nil
 	}
 
-	// Validate the exact RouteTable shape before committing SQLite.
-	if _, err := domain.NewRouteTable(groups, sources); err != nil {
-		return api.ConfigurationImportResult{}, err
-	}
+	// Validate catalog, upstream address-space, and RouteTable shape BEFORE
+	// writing SQLite, then commit atomically through CommitConfiguration so
+	// database and in-memory state can never diverge on failure.
 	r.configMu.Lock()
 	defer r.configMu.Unlock()
+	if r.closing.Load() {
+		return api.ConfigurationImportResult{}, domain.ErrShuttingDown
+	}
 	if len(r.routes.Groups()) > 0 || len(r.routes.Sources()) > 0 {
 		return api.ConfigurationImportResult{}, fmt.Errorf("configuration changed during import: %w", domain.ErrSourceInUse)
 	}
-	persistedGroups, persistedSources, err := r.repo.ImportEmptyConfiguration(ctx, groups, sources)
+	catalogs := make(map[string]domain.SourceCatalog, len(sources))
+	for _, source := range sources {
+		catalogs[source.ID] = domain.SourceCatalog{SourceID: source.ID, GroupID: source.GroupID, State: domain.CatalogDiscovering}
+	}
+	index, states, conflicts, err := validateCatalogs(catalogs)
 	if err != nil {
 		return api.ConfigurationImportResult{}, err
 	}
-	if err := r.routes.ApplyConfiguration(persistedGroups, persistedSources); err != nil {
+	for i := range sources {
+		if state, ok := states[sources[i].ID]; ok {
+			sources[i].CatalogState = state
+			catalog := catalogs[sources[i].ID]
+			catalog.State = state
+			catalogs[sources[i].ID] = catalog
+		}
+	}
+	if err := r.validateUpstream(index, groups, sources); err != nil {
 		return api.ConfigurationImportResult{}, err
 	}
-	catalogs := make(map[string]domain.SourceCatalog, len(persistedSources))
-	for _, source := range persistedSources {
-		catalogs[source.ID] = domain.SourceCatalog{SourceID: source.ID, GroupID: source.GroupID, State: domain.CatalogDiscovering}
-	}
-	index, _, conflicts, err := validateCatalogs(catalogs)
+	var persistedGroups []domain.Group
+	var persistedSources []domain.Source
+	routeChanges, err := r.routes.CommitConfiguration(groups, sources, func() error {
+		var persistErr error
+		persistedGroups, persistedSources, persistErr = r.repo.ImportEmptyConfiguration(ctx, groups, sources)
+		if persistErr == nil {
+			for _, group := range persistedGroups {
+				replaceGroupInPlace(groups, group)
+			}
+			for _, source := range persistedSources {
+				replaceSourceInPlace(sources, source)
+			}
+		}
+		return persistErr
+	})
 	if err != nil {
 		return api.ConfigurationImportResult{}, err
 	}
@@ -148,6 +177,7 @@ func (r *Runtime) ImportConfiguration(ctx context.Context, request api.Configura
 		}
 	}
 	r.reconcileAfterConfiguration()
+	r.emitSessionRouteChanges(routeChanges)
 	r.audit(ctx, "configuration.import", "manager", 1, map[string]any{"groups": len(groups), "sources": len(sources)})
 	r.broker.Publish(api.Event{Type: "configuration.changed", Data: result})
 	return result, nil
@@ -183,7 +213,7 @@ func (r *Runtime) validateConfigurationDocument(document api.ConfigurationDocume
 		}
 		groupIDs[mutation.ID] = struct{}{}
 		defaults[mutation.ID] = strings.TrimSpace(mutation.DefaultSourceID)
-		groups = append(groups, domain.Group{ID: mutation.ID, Name: mutation.Name, DefaultSourceID: strings.TrimSpace(mutation.DefaultSourceID), Revision: 1})
+		groups = append(groups, domain.Group{ID: mutation.ID, Name: strings.TrimSpace(mutation.Name), DefaultSourceID: strings.TrimSpace(mutation.DefaultSourceID), Revision: 1})
 	}
 	sources := make([]domain.Source, 0, len(document.Sources))
 	sourceGroups := make(map[string]string, len(document.Sources))
@@ -194,18 +224,19 @@ func (r *Runtime) validateConfigurationDocument(document api.ConfigurationDocume
 		if err := validateSourceMutation(mutation); err != nil {
 			return nil, nil, nil, err
 		}
-		if _, duplicate := sourceGroups[exported.ID]; duplicate {
-			return nil, nil, nil, &domain.FieldError{Field: "sources.id", Message: "duplicate " + exported.ID}
+		source := sourceFromMutation(mutation)
+		if _, duplicate := sourceGroups[source.ID]; duplicate {
+			return nil, nil, nil, &domain.FieldError{Field: "sources.id", Message: "duplicate " + source.ID}
 		}
-		if _, exists := groupIDs[exported.GroupID]; !exists {
-			return nil, nil, nil, &domain.FieldError{Field: "sources.group_id", Message: exported.GroupID + " does not exist"}
+		if _, exists := groupIDs[source.GroupID]; !exists {
+			return nil, nil, nil, &domain.FieldError{Field: "sources.group_id", Message: source.GroupID + " does not exist"}
 		}
-		sourceGroups[exported.ID] = exported.GroupID
-		sources = append(sources, domain.Source{ID: exported.ID, GroupID: exported.GroupID, Name: exported.Name,
-			Endpoint: exported.Endpoint, SecurityPolicy: exported.SecurityPolicy, SecurityMode: exported.SecurityMode,
-			Username: exported.Username, Enabled: exported.Enabled, CatalogState: domain.CatalogDiscovering, Revision: 1})
-		if exported.Username != "" {
-			warnings = append(warnings, fmt.Sprintf("来源 %s 的密码不会包含在导出文件中，导入后需要重新填写", exported.ID))
+		sourceGroups[source.ID] = source.GroupID
+		source.CatalogState = domain.CatalogDiscovering
+		source.Revision = 1
+		sources = append(sources, source)
+		if source.Username != "" {
+			warnings = append(warnings, fmt.Sprintf("来源 %s 的密码不会包含在导出文件中，导入后需要重新填写", source.ID))
 		}
 	}
 	for groupID, sourceID := range defaults {
@@ -239,18 +270,32 @@ func (r *Runtime) DiagnosticBundle(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	configuration, _ := r.ExportConfiguration(ctx)
-	alarms, _ := r.ListAlarms(ctx, api.PageRequest{Limit: 200})
-	events, _ := r.ListSourceEvents(ctx, api.PageRequest{Limit: 500})
-	audit, _ := r.ListManagementAudit(ctx, api.PageRequest{Limit: 500})
-	sources, _ := r.ListSources(ctx)
-	groups, _ := r.ListGroups(ctx)
+	entryOrError := func(value any, subErr error) any {
+		if subErr != nil {
+			return map[string]string{"error": subErr.Error()}
+		}
+		return value
+	}
+	configuration, configErr := r.ExportConfiguration(ctx)
+	alarms, alarmsErr := r.ListAlarms(ctx, api.PageRequest{Limit: 200})
+	events, eventsErr := r.ListSourceEvents(ctx, api.PageRequest{Limit: 500})
+	audit, auditErr := r.ListManagementAudit(ctx, api.PageRequest{Limit: 500})
+	sources, sourcesErr := r.ListSources(ctx)
+	groups, groupsErr := r.ListGroups(ctx)
 
 	var buffer bytes.Buffer
 	archive := zip.NewWriter(&buffer)
-	entries := map[string]any{"system.json": system, "overview.json": overview, "configuration.json": configuration,
-		"alarms.json": alarms, "source-events.json": events, "management-audit.json": audit,
-		"sources.json": sources, "groups.json": groups, "health.json": r.Health(ctx)}
+	entries := map[string]any{
+		"system.json":           system,
+		"overview.json":         overview,
+		"configuration.json":    entryOrError(configuration, configErr),
+		"alarms.json":           entryOrError(alarms, alarmsErr),
+		"source-events.json":    entryOrError(events, eventsErr),
+		"management-audit.json": entryOrError(audit, auditErr),
+		"sources.json":          entryOrError(sources, sourcesErr),
+		"groups.json":           entryOrError(groups, groupsErr),
+		"health.json":           r.Health(ctx),
+	}
 	names := make([]string, 0, len(entries))
 	for name := range entries {
 		names = append(names, name)
@@ -262,12 +307,26 @@ func (r *Runtime) DiagnosticBundle(ctx context.Context) ([]byte, error) {
 			_ = archive.Close()
 			return nil, createErr
 		}
-		encoded, _ := json.MarshalIndent(entries[name], "", "  ")
-		_, _ = writer.Write(encoded)
+		encoded, marshalErr := json.MarshalIndent(entries[name], "", "  ")
+		if marshalErr != nil {
+			_ = archive.Close()
+			return nil, marshalErr
+		}
+		if _, writeErr := writer.Write(encoded); writeErr != nil {
+			_ = archive.Close()
+			return nil, writeErr
+		}
 	}
 	if tail, readErr := readTail(filepath.Join(r.options.LogDir, "rcd-manager.log"), 2<<20); readErr == nil && len(tail) > 0 {
-		writer, _ := archive.Create("rcd-manager.log.tail")
-		_, _ = writer.Write(tail)
+		writer, createErr := archive.Create("rcd-manager.log.tail")
+		if createErr != nil {
+			_ = archive.Close()
+			return nil, createErr
+		}
+		if _, writeErr := writer.Write(tail); writeErr != nil {
+			_ = archive.Close()
+			return nil, writeErr
+		}
 	}
 	if err := archive.Close(); err != nil {
 		return nil, err
@@ -286,26 +345,33 @@ func (r *Runtime) PrometheusMetrics(ctx context.Context) (string, error) {
 	}
 	sources, _ := r.ListSources(ctx)
 	var output strings.Builder
-	writeMetric := func(name, help string, value any) {
-		fmt.Fprintf(&output, "# HELP %s %s\n# TYPE %s gauge\n%s %v\n", name, help, name, name, value)
+	writeMetric := func(name, metricType, help string, value any) {
+		fmt.Fprintf(&output, "# HELP %s %s\n# TYPE %s %s\n%s %v\n", name, help, name, metricType, name, value)
 	}
-	writeMetric("rcd_manager_sources_connected", "Connected downstream OPC sources.", overview.ConnectedSources)
-	writeMetric("rcd_manager_alarms_open", "Open unsilenced operational alarms.", overview.OpenAlarms)
-	writeMetric("rcd_manager_points_bad", "Bad-quality points on default routes.", overview.BadPoints)
-	writeMetric("rcd_manager_sessions", "Active upstream OPC sessions.", overview.SessionCount)
-	writeMetric("rcd_manager_event_notifications_dropped_total", "Coalesced SSE invalidations due to a full subscriber queue.", system.Metrics.DroppedEventNotifications)
-	writeMetric("rcd_manager_durable_writes_pending", "Operational records waiting for durable persistence.", system.Metrics.DirtyCatalogs+system.Metrics.DirtyCommands+system.Metrics.DirtyAudits+system.Metrics.DirtyStatusEvents+system.Metrics.DirtyStatusAlarms)
-	writeMetric("rcd_manager_go_goroutines", "Current Go goroutine count.", system.Metrics.Goroutines)
-	writeMetric("rcd_manager_go_alloc_bytes", "Current Go allocated heap bytes.", system.Metrics.AllocatedBytes)
+	writeMetric("rcd_manager_sources_connected", "gauge", "Connected downstream OPC sources.", overview.ConnectedSources)
+	writeMetric("rcd_manager_alarms_open", "gauge", "Open unsilenced operational alarms.", overview.OpenAlarms)
+	writeMetric("rcd_manager_points_bad", "gauge", "Bad-quality points on default routes.", overview.BadPoints)
+	writeMetric("rcd_manager_sessions", "gauge", "Active upstream OPC sessions.", overview.SessionCount)
+	writeMetric("rcd_manager_event_notifications_dropped_total", "counter", "Coalesced SSE invalidations due to a full subscriber queue.", system.Metrics.DroppedEventNotifications)
+	writeMetric("rcd_manager_durable_writes_pending", "gauge", "Operational records waiting for durable persistence.", system.Metrics.DirtyCatalogs+system.Metrics.DirtyCommands+system.Metrics.DirtyAudits+system.Metrics.DirtyStatusEvents+system.Metrics.DirtyStatusAlarms)
+	writeMetric("rcd_manager_go_goroutines", "gauge", "Current Go goroutine count.", system.Metrics.Goroutines)
+	writeMetric("rcd_manager_go_alloc_bytes", "gauge", "Current Go allocated heap bytes.", system.Metrics.AllocatedBytes)
+
+	fmt.Fprintf(&output, "# HELP rcd_manager_source_connected Whether the downstream OPC source is connected (1) or not (0).\n# TYPE rcd_manager_source_connected gauge\n")
 	for _, source := range sources {
 		connected := 0
 		if strings.EqualFold(source.ConnectionState, "Connected") {
 			connected = 1
 		}
-		label := prometheusLabel(source.ID)
-		fmt.Fprintf(&output, "rcd_manager_source_connected{source_id=\"%s\"} %d\n", label, connected)
-		fmt.Fprintf(&output, "rcd_manager_source_bad_points{source_id=\"%s\"} %d\n", label, source.BadPoints)
-		fmt.Fprintf(&output, "rcd_manager_source_reconnects_total{source_id=\"%s\"} %d\n", label, source.ReconnectCount)
+		fmt.Fprintf(&output, "rcd_manager_source_connected{source_id=\"%s\"} %d\n", prometheusLabel(source.ID), connected)
+	}
+	fmt.Fprintf(&output, "# HELP rcd_manager_source_bad_points Number of bad-quality points on the downstream OPC source.\n# TYPE rcd_manager_source_bad_points gauge\n")
+	for _, source := range sources {
+		fmt.Fprintf(&output, "rcd_manager_source_bad_points{source_id=\"%s\"} %d\n", prometheusLabel(source.ID), source.BadPoints)
+	}
+	fmt.Fprintf(&output, "# HELP rcd_manager_source_reconnects_total Total reconnect attempts for the downstream OPC source.\n# TYPE rcd_manager_source_reconnects_total counter\n")
+	for _, source := range sources {
+		fmt.Fprintf(&output, "rcd_manager_source_reconnects_total{source_id=\"%s\"} %d\n", prometheusLabel(source.ID), source.ReconnectCount)
 	}
 	return output.String(), nil
 }
@@ -366,6 +432,9 @@ func fileSize(path string) int64 {
 }
 
 func readTail(path string, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -379,10 +448,10 @@ func readTail(path string, limit int64) ([]byte, error) {
 	if start < 0 {
 		start = 0
 	}
-	if _, err := file.Seek(start, 0); err != nil {
+	if _, err := file.Seek(start, io.SeekStart); err != nil {
 		return nil, err
 	}
-	return io.ReadAll(file)
+	return io.ReadAll(io.LimitReader(file, limit))
 }
 
 func prometheusLabel(value string) string {

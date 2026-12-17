@@ -41,6 +41,8 @@ const (
 	minTokenLifetime uint32 = 300 * 1000
 	// the maximum number of milliseconds that a Token may be used before being renewed by the client. (60 min)
 	maxTokenLifetime uint32 = 3600 * 1000
+	// defaultWriteTimeout bounds socket writes so a blackholed peer cannot stall shutdown or publishing.
+	defaultWriteTimeout = 10 * time.Second
 )
 
 // serverSecureChannel implements a secure channel for binary data over Tcp.
@@ -96,6 +98,7 @@ type serverSecureChannel struct {
 	maxRequestChunkCount   uint32
 	endpointURL            string
 	conn                   net.Conn
+	opened                 bool
 }
 
 // newServerSecureChannel initializes a new instance of the UaTcpSecureChannel.
@@ -196,13 +199,18 @@ func (ch *serverSecureChannel) Open() error {
 	// log.Printf("Opening secure channel.\n")
 	buf := *(ch.bytesPool.Get().(*[]byte))
 	defer ch.bytesPool.Put(&buf)
-	ch.conn.SetDeadline(ch.tokenExpiration)
-	_, err := ch.read(buf)
+	if ch.conn != nil {
+		_ = ch.conn.SetReadDeadline(ch.tokenExpiration)
+	}
+	count, err := ch.read(buf)
 	if err != nil {
-		return ua.BadDecodingError
+		return err
+	}
+	if count == 0 {
+		return io.EOF
 	}
 
-	var reader = bytes.NewReader(buf)
+	var reader = bytes.NewReader(buf[:count])
 	var ec = ua.NewEncodingContext()
 	var dec = ua.NewBinaryDecoder(reader, ec)
 
@@ -212,6 +220,9 @@ func (ch *serverSecureChannel) Open() error {
 	}
 	var msgLen uint32
 	if err := dec.ReadUInt32(&msgLen); err != nil {
+		return ua.BadDecodingError
+	}
+	if int(msgLen) != count {
 		return ua.BadDecodingError
 	}
 
@@ -237,6 +248,9 @@ func (ch *serverSecureChannel) Open() error {
 			return ua.BadDecodingError
 		}
 		if err := dec.ReadString(&ch.endpointURL); err != nil {
+			return ua.BadDecodingError
+		}
+		if cliReceiveBufferSize < 8192 || cliSendBufferSize < 8192 {
 			return ua.BadDecodingError
 		}
 		// log.Printf("-> Hello { ver: %d, rec: %d, snd: %d, msg: %d, chk: %d, ep: %s }\n", remoteProtocolVersion, remoteReceiveBufferSize, remoteSendBufferSize, remoteMaxMessageSize, remoteMaxChunkCount, ch.endpointURL)
@@ -269,7 +283,7 @@ func (ch *serverSecureChannel) Open() error {
 	enc.WriteUInt32(ch.maxRequestChunkCount)
 	_, err = ch.write(writer.Bytes())
 	if err != nil {
-		return ua.BadEncodingError
+		return err
 	}
 	// log.Printf("<- Ack { ver: %d, rec: %d, snd: %d, msg: %d, chk: %d, ep: %s }\n", protocolVersion, ch.receiveBufferSize, ch.sendBufferSize, ch.maxReqMessageSize, ch.maxReqChunkCount, ch.conn.RemoteAddr())
 
@@ -288,19 +302,21 @@ func (ch *serverSecureChannel) Open() error {
 	}
 
 	ch.securityMode = oscr.SecurityMode
-	if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
-		ch.localNonce = getNextNonce(ch.securityPolicy.NonceSize())
-	} else {
-		ch.localNonce = []byte{}
-	}
-	ch.remoteNonce = []byte(oscr.ClientNonce)
 	ch.localEndpoint, err = ch.srv.matchEndpoint(ch.securityPolicyURI, ch.securityMode)
 	// connecting for discovery only
 	if err != ua.Good && ch.securityPolicyURI == ua.SecurityPolicyURINone && ch.securityMode == ua.MessageSecurityModeNone {
 		ch.discoveryOnly = true
+		desc := ch.srv.LocalDescription()
+		endpointURL := ch.srv.EndpointURL()
+		if len(desc.DiscoveryURLs) > 0 && desc.DiscoveryURLs[0] != "" {
+			endpointURL = desc.DiscoveryURLs[0]
+		}
+		if endpointURL == "" {
+			endpointURL = ch.endpointURL
+		}
 		ch.localEndpoint = ua.EndpointDescription{
-			EndpointURL:       ch.srv.localDescription.DiscoveryURLs[0],
-			Server:            ch.srv.localDescription,
+			EndpointURL:       endpointURL,
+			Server:            desc,
 			SecurityMode:      ua.MessageSecurityModeNone,
 			SecurityPolicyURI: ua.SecurityPolicyURINone,
 			UserIdentityTokens: []ua.UserTokenPolicy{
@@ -316,6 +332,19 @@ func (ch *serverSecureChannel) Open() error {
 	} else if err != ua.Good {
 		return err
 	}
+
+	if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
+		if ch.securityPolicy == nil {
+			return ua.BadSecurityPolicyRejected
+		}
+		if len(oscr.ClientNonce) < ch.minClientNonceLength() {
+			return ua.BadNonceInvalid
+		}
+		ch.localNonce = getNextNonce(ch.securityPolicy.NonceSize())
+	} else {
+		ch.localNonce = []byte{}
+	}
+	ch.remoteNonce = []byte(oscr.ClientNonce)
 
 	if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
 		rc := ch.remoteCertificate
@@ -343,8 +372,15 @@ func (ch *serverSecureChannel) Open() error {
 		if err != nil {
 			return err
 		}
+		if len(certs) == 0 {
+			return ua.BadSecurityChecksFailed
+		}
 		cert := certs[0]
-		ch.remotePublicKey = cert.PublicKey.(*rsa.PublicKey)
+		pub, ok := cert.PublicKey.(*rsa.PublicKey)
+		if !ok || pub == nil {
+			return ua.BadSecurityChecksFailed
+		}
+		ch.remotePublicKey = pub
 		if len(cert.URIs) > 0 {
 			ch.remoteApplicationURI = cert.URIs[0].String()
 		}
@@ -379,6 +415,11 @@ func (ch *serverSecureChannel) Open() error {
 	if err != nil {
 		return err
 	}
+	ch.tokenExpiration = ch.pendingTokenExpiration
+	if ch.conn != nil {
+		_ = ch.conn.SetReadDeadline(ch.tokenExpiration)
+	}
+	ch.opened = true
 
 	// log.Printf("Issued security token. %d , lifetime: %d\n", res.SecurityToken.TokenID, res.SecurityToken.RevisedLifetime)
 	return nil
@@ -386,10 +427,9 @@ func (ch *serverSecureChannel) Open() error {
 
 // Close the secure channel.
 func (ch *serverSecureChannel) Close() error {
-	ch.Lock()
-	defer ch.Unlock()
-
-	// log.Printf("Closing secure channel.\n")
+	// ch.conn is immutable after newServerSecureChannel, so closing it without
+	// ch.Lock allows server shutdown to abort an in-flight Open() handshake
+	// immediately instead of waiting for the 20s initial read deadline.
 	if ch.conn != nil {
 		ch.conn.Close()
 	}
@@ -398,8 +438,8 @@ func (ch *serverSecureChannel) Close() error {
 
 // Abort the secure channel.
 func (ch *serverSecureChannel) Abort(reason ua.StatusCode, message string) error {
-	ch.Lock()
-	defer ch.Unlock()
+	ch.sendingSemaphore.Lock()
+	defer ch.sendingSemaphore.Unlock()
 
 	// log.Printf("Aborting secure channel.\n")
 	if ch.conn != nil {
@@ -412,8 +452,7 @@ func (ch *serverSecureChannel) Abort(reason ua.StatusCode, message string) error
 		enc.WriteUInt32(uint32(16 + len(message)))
 		enc.WriteUInt32(uint32(reason))
 		enc.WriteString(message)
-		ch.conn.SetWriteDeadline(time.Now().Add(3000 * time.Millisecond))
-		ch.write(writer.Bytes())
+		_, _ = ch.writeWithTimeout(writer.Bytes(), 3*time.Second)
 		// log.Printf("<- Err { reason: 0x%X, message: %s }\n", uint32(reason), message)
 		ch.conn.Close()
 	}
@@ -1058,8 +1097,16 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 		}
 
 		count, err := ch.read(ch.receiveBuffer)
-		if err != nil || count == 0 {
-			return nil, 0, ua.BadSecureChannelClosed
+		if err != nil {
+			// Preserve the transport error so the embedding server can distinguish
+			// EOF, connection resets and deadline timeouts in its diagnostics. The
+			// previous implementation collapsed every transport failure into
+			// BadSecureChannelClosed, which made field disconnects impossible to
+			// diagnose after the fact.
+			return nil, 0, err
+		}
+		if count == 0 {
+			return nil, 0, io.EOF
 		}
 
 		var stream = bytes.NewReader(ch.receiveBuffer[0:count])
@@ -1080,6 +1127,16 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 
 		switch messageType {
 		case ua.MessageTypeChunk, ua.MessageTypeFinal, ua.MessageTypeCloseFinal:
+			if !ch.opened {
+				return nil, 0, ua.BadDecodingError
+			}
+			if messageType == ua.MessageTypeCloseFinal && chunkCount > 1 {
+				return nil, 0, ua.BadDecodingError
+			}
+			plainHeaderSize = 16
+			if int(messageLength) > count || int(messageLength) < plainHeaderSize+sequenceHeaderSize {
+				return nil, 0, ua.BadDecodingError
+			}
 
 			// header
 			if err := decoder.ReadUInt32(&channelID); err != nil {
@@ -1093,89 +1150,148 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 			if err = decoder.ReadUInt32(&newTokenID); err != nil {
 				return nil, 0, ua.BadDecodingError
 			}
+			if newTokenID == 0 {
+				return nil, 0, ua.BadSecureChannelTokenUnknown
+			}
 
-			// detect new token
-			if ch.tokenID != newTokenID {
+			var symSignatureSize int
+			if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
+				symSignatureSize = ch.securityPolicy.SymSignatureSize()
+				if int(messageLength)-symSignatureSize < plainHeaderSize+sequenceHeaderSize {
+					return nil, 0, ua.BadDecodingError
+				}
+			}
+
+			// Derive candidate keys for a pending token without mutating channel state
+			// until HMAC verification succeeds.
+			switchingToken := ch.tokenID != newTokenID
+			var (
+				useRemoteIV          []byte
+				useDecryptBlock      cipher.Block
+				useVerifyHMAC        hash.Hash
+				nextRemoteSigningKey []byte
+				nextRemoteEncKey     []byte
+				nextRemoteIV         []byte
+				nextLocalSigningKey  []byte
+				nextLocalEncKey      []byte
+				nextLocalIV          []byte
+				nextLocalCipher      cipher.Block
+			)
+			if switchingToken {
 				if newTokenID != ch.pendingTokenID {
 					return nil, 0, ua.BadSecureChannelTokenUnknown
 				}
-				ch.tokenID = ch.pendingTokenID
-				ch.tokenExpiration = ch.pendingTokenExpiration
-				ch.conn.SetDeadline(ch.tokenExpiration)
 				if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
+					nextRemoteSigningKey = make([]byte, ch.securityPolicy.SymSignatureKeySize())
+					nextRemoteEncKey = make([]byte, ch.securityPolicy.SymEncryptionKeySize())
+					nextRemoteIV = make([]byte, ch.securityPolicy.SymEncryptionBlockSize())
 
-					// (re)create security keys for verifying, decrypting
-					ch.remoteSigningKey = make([]byte, ch.securityPolicy.SymSignatureKeySize())
-					ch.remoteEncryptingKey = make([]byte, ch.securityPolicy.SymEncryptionKeySize())
-					ch.remoteInitializationVector = make([]byte, ch.securityPolicy.SymEncryptionBlockSize())
+					remoteSecurityKey := calculatePSHA(ch.localNonce, ch.remoteNonce, len(nextRemoteSigningKey)+len(nextRemoteEncKey)+len(nextRemoteIV), ch.securityPolicyURI)
+					jj := copy(nextRemoteSigningKey, remoteSecurityKey)
+					jj += copy(nextRemoteEncKey, remoteSecurityKey[jj:])
+					copy(nextRemoteIV, remoteSecurityKey[jj:])
 
-					remoteSecurityKey := calculatePSHA(ch.localNonce, ch.remoteNonce, len(ch.remoteSigningKey)+len(ch.remoteEncryptingKey)+len(ch.remoteInitializationVector), ch.securityPolicyURI)
-					jj := copy(ch.remoteSigningKey, remoteSecurityKey)
-					jj += copy(ch.remoteEncryptingKey, remoteSecurityKey[jj:])
-					copy(ch.remoteInitializationVector, remoteSecurityKey[jj:])
-
-					// update verifier and decrypter with new symmetric keys
-					ch.symVerifyHMAC = ch.securityPolicy.SymHMACFactory(ch.remoteSigningKey)
 					if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt {
-						if cipher, err := aes.NewCipher(ch.remoteEncryptingKey); err == nil {
-							ch.symDecryptingBlockCipher = cipher
-						} else {
+						c, err := aes.NewCipher(nextRemoteEncKey)
+						if err != nil {
 							return nil, 0, ua.BadDecodingError
 						}
+						useDecryptBlock = c
 					}
-				}
+					useRemoteIV = nextRemoteIV
+					useVerifyHMAC = ch.securityPolicy.SymHMACFactory(nextRemoteSigningKey)
 
-				ch.sendingSemaphore.Lock()
-				if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
+					nextLocalSigningKey = make([]byte, ch.securityPolicy.SymSignatureKeySize())
+					nextLocalEncKey = make([]byte, ch.securityPolicy.SymEncryptionKeySize())
+					nextLocalIV = make([]byte, ch.securityPolicy.SymEncryptionBlockSize())
 
-					// (re)create security keys for signing, encrypting
-					ch.localSigningKey = make([]byte, ch.securityPolicy.SymSignatureKeySize())
-					ch.localEncryptingKey = make([]byte, ch.securityPolicy.SymEncryptionKeySize())
-					ch.localInitializationVector = make([]byte, ch.securityPolicy.SymEncryptionBlockSize())
+					localSecurityKey := calculatePSHA(ch.remoteNonce, ch.localNonce, len(nextLocalSigningKey)+len(nextLocalEncKey)+len(nextLocalIV), ch.securityPolicyURI)
+					jj = copy(nextLocalSigningKey, localSecurityKey)
+					jj += copy(nextLocalEncKey, localSecurityKey[jj:])
+					copy(nextLocalIV, localSecurityKey[jj:])
 
-					localSecurityKey := calculatePSHA(ch.remoteNonce, ch.localNonce, len(ch.localSigningKey)+len(ch.localEncryptingKey)+len(ch.localInitializationVector), ch.securityPolicyURI)
-					jj := copy(ch.localSigningKey, localSecurityKey)
-					jj += copy(ch.localEncryptingKey, localSecurityKey[jj:])
-					copy(ch.localInitializationVector, localSecurityKey[jj:])
-
-					// update signer and encrypter with new symmetric keys
-					ch.symSignHMAC = ch.securityPolicy.SymHMACFactory(ch.localSigningKey)
 					if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt {
-						if cipher, err := aes.NewCipher(ch.localEncryptingKey); err == nil {
-							ch.symEncryptingBlockCipher = cipher
-						} else {
-							ch.sendingSemaphore.Unlock()
+						c, err := aes.NewCipher(nextLocalEncKey)
+						if err != nil {
 							return nil, 0, ua.BadDecodingError
 						}
+						nextLocalCipher = c
 					}
 				}
-				ch.sendingSemaphore.Unlock()
-
-				// log.Printf("Installed security token %d.\n", ch.sendingTokenID)
+			} else {
+				useRemoteIV = ch.remoteInitializationVector
+				useDecryptBlock = ch.symDecryptingBlockCipher
+				useVerifyHMAC = ch.symVerifyHMAC
 			}
 
-			plainHeaderSize = 16
 			// decrypt
 			if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt {
+				if useDecryptBlock == nil {
+					return nil, 0, ua.BadSecurityChecksFailed
+				}
 				span := ch.receiveBuffer[plainHeaderSize:count]
-				if len(span)%ch.symDecryptingBlockCipher.BlockSize() != 0 {
+				if len(span) == 0 || len(span)%useDecryptBlock.BlockSize() != 0 {
 					return nil, 0, ua.BadDecodingError
 				}
-				symDecryptor := cipher.NewCBCDecrypter(ch.symDecryptingBlockCipher, ch.remoteInitializationVector)
+				symDecryptor := cipher.NewCBCDecrypter(useDecryptBlock, useRemoteIV)
 				symDecryptor.CryptBlocks(span, span)
 			}
 
 			// verify
+			sigEnd := int(messageLength)
+			sigStart := sigEnd - symSignatureSize
 			if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
-				sigEnd := int(messageLength)
-				sigStart := sigEnd - ch.securityPolicy.SymSignatureSize()
-				ch.symVerifyHMAC.Reset()
-				if _, err := ch.symVerifyHMAC.Write(ch.receiveBuffer[:sigStart]); err != nil {
+				if useVerifyHMAC == nil {
+					return nil, 0, ua.BadSecurityChecksFailed
+				}
+				if sigStart < plainHeaderSize+sequenceHeaderSize || sigStart > sigEnd {
 					return nil, 0, ua.BadDecodingError
 				}
-				sig := ch.symVerifyHMAC.Sum(nil)
+				useVerifyHMAC.Reset()
+				if _, err := useVerifyHMAC.Write(ch.receiveBuffer[:sigStart]); err != nil {
+					return nil, 0, ua.BadDecodingError
+				}
+				sig := useVerifyHMAC.Sum(nil)
 				if !hmac.Equal(sig, ch.receiveBuffer[sigStart:sigEnd]) {
 					return nil, 0, ua.BadSecurityChecksFailed
+				}
+			}
+
+			// Commit pending token and symmetric sending/receiving keys ONLY after HMAC verification succeeds.
+			if switchingToken {
+				if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
+					ch.remoteSigningKey = nextRemoteSigningKey
+					ch.remoteEncryptingKey = nextRemoteEncKey
+					ch.remoteInitializationVector = nextRemoteIV
+					ch.symVerifyHMAC = useVerifyHMAC
+					if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt {
+						ch.symDecryptingBlockCipher = useDecryptBlock
+					}
+
+					// Switch tokenID together with sending keys under sendingSemaphore so
+					// concurrent sendServiceResponse never tags old-key frames with the new tokenID.
+					ch.sendingSemaphore.Lock()
+					ch.localSigningKey = nextLocalSigningKey
+					ch.localEncryptingKey = nextLocalEncKey
+					ch.localInitializationVector = nextLocalIV
+					ch.symSignHMAC = ch.securityPolicy.SymHMACFactory(ch.localSigningKey)
+					if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt {
+						ch.symEncryptingBlockCipher = nextLocalCipher
+					}
+					ch.tokenID = ch.pendingTokenID
+					ch.sendingSemaphore.Unlock()
+				} else {
+					ch.sendingSemaphore.Lock()
+					ch.tokenID = ch.pendingTokenID
+					ch.sendingSemaphore.Unlock()
+				}
+
+				ch.Lock()
+				ch.tokenExpiration = ch.pendingTokenExpiration
+				expiration := ch.tokenExpiration
+				ch.Unlock()
+				if ch.conn != nil {
+					_ = ch.conn.SetReadDeadline(expiration)
 				}
 			}
 
@@ -1191,21 +1307,31 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 
 			// body
 			var symEncryptionBlockSize = ch.securityPolicy.SymEncryptionBlockSize()
-			var symSignatureSize = ch.securityPolicy.SymSignatureSize()
 			if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt {
 				if symEncryptionBlockSize > 256 {
 					paddingHeaderSize = 2
-					start := int(messageLength) - symSignatureSize - paddingHeaderSize
+					start := sigStart - paddingHeaderSize
+					if start < plainHeaderSize+sequenceHeaderSize {
+						return nil, 0, ua.BadDecodingError
+					}
 					paddingSize = int(binary.LittleEndian.Uint16(ch.receiveBuffer[start : start+2]))
 				} else {
 					paddingHeaderSize = 1
-					start := int(messageLength) - symSignatureSize - paddingHeaderSize
+					start := sigStart - paddingHeaderSize
+					if start < plainHeaderSize+sequenceHeaderSize {
+						return nil, 0, ua.BadDecodingError
+					}
 					paddingSize = int(ch.receiveBuffer[start])
 				}
-				bodySize = int(messageLength) - plainHeaderSize - sequenceHeaderSize - paddingSize - paddingHeaderSize - symSignatureSize
-
+				if paddingSize < 0 {
+					return nil, 0, ua.BadDecodingError
+				}
+				bodySize = sigStart - plainHeaderSize - sequenceHeaderSize - paddingSize - paddingHeaderSize
 			} else {
-				bodySize = int(messageLength) - plainHeaderSize - sequenceHeaderSize - symSignatureSize
+				bodySize = sigStart - plainHeaderSize - sequenceHeaderSize
+			}
+			if bodySize < 0 || plainHeaderSize+sequenceHeaderSize+bodySize > sigStart {
+				return nil, 0, ua.BadDecodingError
 			}
 
 			m := plainHeaderSize + sequenceHeaderSize
@@ -1216,94 +1342,131 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 			isFinal = messageType != ua.MessageTypeChunk
 
 		case ua.MessageTypeOpenFinal:
+			if chunkCount > 1 {
+				return nil, 0, ua.BadDecodingError
+			}
 			// header
 			if err = decoder.ReadUInt32(&channelID); err != nil {
 				return nil, 0, ua.BadDecodingError
 			}
 			// asymmetric header
-			if err := decoder.ReadString(&ch.securityPolicyURI); err != nil {
+			var securityPolicyURI string
+			if err := decoder.ReadString(&securityPolicyURI); err != nil {
 				return nil, 0, ua.BadDecodingError
 			}
-			if err := decoder.ReadByteArray(&ch.remoteCertificate); err != nil {
+			var remoteCertificate []byte
+			if err := decoder.ReadByteArray(&remoteCertificate); err != nil {
 				return nil, 0, ua.BadDecodingError
 			}
-			if err := decoder.ReadByteArray(&ch.remoteCertificateThumbprint); err != nil {
+			var remoteCertificateThumbprint []byte
+			if err := decoder.ReadByteArray(&remoteCertificateThumbprint); err != nil {
 				return nil, 0, ua.BadDecodingError
 			}
 			plainHeaderSize = count - stream.Len()
 
-			// setSecurityPolicy
-			switch ch.securityPolicyURI {
-			case ua.SecurityPolicyURINone:
-				ch.securityPolicy = new(ua.SecurityPolicyNone)
+			if ch.opened {
+				// Renewal must stay bound to the established channel ID, security policy,
+				// and client certificate without mutating channel security state.
+				if channelID != ch.channelID {
+					return nil, 0, ua.BadSecureChannelIDInvalid
+				}
+				if securityPolicyURI != ch.securityPolicyURI {
+					return nil, 0, ua.BadSecurityPolicyRejected
+				}
+				if ch.securityPolicyURI != ua.SecurityPolicyURINone {
+					if !bytes.Equal(remoteCertificate, ch.remoteCertificate) {
+						return nil, 0, ua.BadSecurityChecksFailed
+					}
+				}
+			} else {
+				// Reject disabled/unconfigured security policies BEFORE touching the
+				// server private key or calling RSADecrypt (blocks Bleichenbacher oracle
+				// on disabled Basic128Rsa15).
+				if ch.srv != nil && !ch.srv.isSecurityPolicyAllowed(securityPolicyURI) {
+					return nil, 0, ua.BadSecurityPolicyRejected
+				}
+				var securityPolicy ua.SecurityPolicy
+				switch securityPolicyURI {
+				case ua.SecurityPolicyURINone:
+					securityPolicy = new(ua.SecurityPolicyNone)
 
-			case ua.SecurityPolicyURIBasic128Rsa15:
-				ch.securityPolicy = new(ua.SecurityPolicyBasic128Rsa15)
+				case ua.SecurityPolicyURIBasic128Rsa15:
+					securityPolicy = new(ua.SecurityPolicyBasic128Rsa15)
 
-			case ua.SecurityPolicyURIBasic256:
-				ch.securityPolicy = new(ua.SecurityPolicyBasic256)
+				case ua.SecurityPolicyURIBasic256:
+					securityPolicy = new(ua.SecurityPolicyBasic256)
 
-			case ua.SecurityPolicyURIBasic256Sha256:
-				ch.securityPolicy = new(ua.SecurityPolicyBasic256Sha256)
+				case ua.SecurityPolicyURIBasic256Sha256:
+					securityPolicy = new(ua.SecurityPolicyBasic256Sha256)
 
-			case ua.SecurityPolicyURIAes128Sha256RsaOaep:
-				ch.securityPolicy = new(ua.SecurityPolicyAes128Sha256RsaOaep)
+				case ua.SecurityPolicyURIAes128Sha256RsaOaep:
+					securityPolicy = new(ua.SecurityPolicyAes128Sha256RsaOaep)
 
-			case ua.SecurityPolicyURIAes256Sha256RsaPss:
-				ch.securityPolicy = new(ua.SecurityPolicyAes256Sha256RsaPss)
+				case ua.SecurityPolicyURIAes256Sha256RsaPss:
+					securityPolicy = new(ua.SecurityPolicyAes256Sha256RsaPss)
 
-			default:
-				return nil, 0, ua.BadSecurityPolicyRejected
+				default:
+					return nil, 0, ua.BadSecurityPolicyRejected
+				}
+
+				if securityPolicyURI != ua.SecurityPolicyURINone {
+					if ch.localCertificate == nil || ch.localPrivateKey == nil || len(remoteCertificate) == 0 {
+						return nil, 0, ua.BadSecurityChecksFailed
+					}
+					crts, err := x509.ParseCertificates(remoteCertificate)
+					if err != nil || len(crts) == 0 {
+						return nil, 0, ua.BadSecurityChecksFailed
+					}
+					pub, ok := crts[0].PublicKey.(*rsa.PublicKey)
+					if !ok || pub == nil {
+						return nil, 0, ua.BadSecurityChecksFailed
+					}
+					ch.remotePublicKey = pub
+				}
+
+				ch.securityPolicyURI = securityPolicyURI
+				ch.securityPolicy = securityPolicy
+				ch.remoteCertificate = remoteCertificate
+				ch.remoteCertificateThumbprint = remoteCertificateThumbprint
 			}
 
-			// decrypt
+			// decrypt & verify
 			if ch.securityPolicyURI != ua.SecurityPolicyURINone {
-
-				if ch.localCertificate == nil {
-					return nil, 0, ua.BadSecurityChecksFailed
-				}
-
-				if ch.localPrivateKey == nil {
-					return nil, 0, ua.BadSecurityChecksFailed
-				}
-
-				if ch.remoteCertificate == nil {
-					return nil, 0, ua.BadSecurityChecksFailed
-				}
-
-				if crts, err := x509.ParseCertificates(ch.remoteCertificate); err == nil && len(crts) > 0 {
-					ch.remotePublicKey = crts[0].PublicKey.(*rsa.PublicKey)
-				}
-
-				if ch.remotePublicKey == nil {
+				if ch.localCertificate == nil || ch.localPrivateKey == nil || ch.remotePublicKey == nil {
 					return nil, 0, ua.BadSecurityChecksFailed
 				}
 
 				cipherTextBlockSize := ch.localPrivateKey.Size()
+				encryptedLen := int(messageLength) - plainHeaderSize
+				if cipherTextBlockSize <= 0 || encryptedLen <= 0 || encryptedLen%cipherTextBlockSize != 0 {
+					return nil, 0, ua.BadDecodingError
+				}
 				cipherText := make([]byte, cipherTextBlockSize)
 				jj := plainHeaderSize
 				for ii := plainHeaderSize; ii < int(messageLength); ii += cipherTextBlockSize {
-					copy(cipherText, ch.receiveBuffer[ii:])
+					copy(cipherText, ch.receiveBuffer[ii:ii+cipherTextBlockSize])
 					// decrypt with local private key.
 					plainText, err := ch.securityPolicy.RSADecrypt(ch.localPrivateKey, cipherText)
 					if err != nil {
-						return nil, 0, err
+						return nil, 0, ua.BadSecurityChecksFailed
 					}
 					jj += copy(ch.receiveBuffer[jj:], plainText)
 				}
 
 				messageLength = uint32(jj) // msg is shorter after decryption
-			}
 
-			// verify
-			if ch.securityPolicyURI != ua.SecurityPolicyURINone {
 				// verify with remote public key.
 				sigEnd := int(messageLength)
 				sigStart := sigEnd - ch.remotePublicKey.Size()
-				err := ch.securityPolicy.RSAVerify(ch.remotePublicKey, ch.receiveBuffer[:sigStart], ch.receiveBuffer[sigStart:sigEnd])
-				if err != nil {
+				if sigStart < plainHeaderSize+sequenceHeaderSize || sigStart > sigEnd {
 					return nil, 0, ua.BadDecodingError
 				}
+				err := ch.securityPolicy.RSAVerify(ch.remotePublicKey, ch.receiveBuffer[:sigStart], ch.receiveBuffer[sigStart:sigEnd])
+				if err != nil {
+					return nil, 0, ua.BadSecurityChecksFailed
+				}
+			} else if plainHeaderSize+sequenceHeaderSize > int(messageLength) {
+				return nil, 0, ua.BadDecodingError
 			}
 
 			// sequence header
@@ -1320,19 +1483,34 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 			if ch.securityPolicyURI != ua.SecurityPolicyURINone {
 				cipherTextBlockSize := ch.localPrivateKey.Size()
 				signatureSize := ch.remotePublicKey.Size()
+				sigStart := int(messageLength) - signatureSize
 				if cipherTextBlockSize > 256 {
 					paddingHeaderSize = 2
-					start := int(messageLength) - signatureSize - paddingHeaderSize
+					start := sigStart - paddingHeaderSize
+					if start < plainHeaderSize+sequenceHeaderSize {
+						return nil, 0, ua.BadDecodingError
+					}
 					paddingSize = int(binary.LittleEndian.Uint16(ch.receiveBuffer[start : start+2]))
 				} else {
 					paddingHeaderSize = 1
-					start := int(messageLength) - signatureSize - paddingHeaderSize
+					start := sigStart - paddingHeaderSize
+					if start < plainHeaderSize+sequenceHeaderSize {
+						return nil, 0, ua.BadDecodingError
+					}
 					paddingSize = int(ch.receiveBuffer[start])
 				}
-				bodySize = int(messageLength) - plainHeaderSize - sequenceHeaderSize - paddingSize - paddingHeaderSize - signatureSize
-
+				if paddingSize < 0 {
+					return nil, 0, ua.BadDecodingError
+				}
+				bodySize = sigStart - plainHeaderSize - sequenceHeaderSize - paddingSize - paddingHeaderSize
+				if bodySize < 0 || plainHeaderSize+sequenceHeaderSize+bodySize > sigStart {
+					return nil, 0, ua.BadDecodingError
+				}
 			} else {
-				bodySize = int(messageLength) - plainHeaderSize - sequenceHeaderSize //- ch.asymRemoteSignatureSize
+				bodySize = int(messageLength) - plainHeaderSize - sequenceHeaderSize
+				if bodySize < 0 || plainHeaderSize+sequenceHeaderSize+bodySize > int(messageLength) {
+					return nil, 0, ua.BadDecodingError
+				}
 			}
 
 			m := plainHeaderSize + sequenceHeaderSize
@@ -1460,6 +1638,9 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 
 	// decode fields from message stream
 	if err := bodyDecoder.Decode(temp); err != nil {
+		if sc, ok := err.(ua.StatusCode); ok {
+			return nil, 0, sc
+		}
 		return nil, 0, ua.BadDecodingError
 	}
 	req = temp.(ua.ServiceRequest)
@@ -1476,8 +1657,17 @@ func (ch *serverSecureChannel) handleOpenSecureChannel(requestid uint32, req *ua
 	if req.RequestType != ua.SecurityTokenRequestTypeRenew {
 		return ua.BadSecurityChecksFailed
 	}
+	if req.SecurityMode != ch.securityMode {
+		return ua.BadSecurityModeRejected
+	}
 
 	if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
+		if ch.securityPolicy == nil {
+			return ua.BadSecurityPolicyRejected
+		}
+		if len(req.ClientNonce) < ch.minClientNonceLength() {
+			return ua.BadNonceInvalid
+		}
 		ch.localNonce = getNextNonce(ch.securityPolicy.NonceSize())
 	} else {
 		ch.localNonce = []byte{}
@@ -1514,6 +1704,23 @@ func (ch *serverSecureChannel) handleOpenSecureChannel(requestid uint32, req *ua
 	}
 	// log.Printf("Renewed security token. %d , lifetime: %d\n", res.SecurityToken.TokenID, res.SecurityToken.RevisedLifetime)
 	return nil
+}
+
+func (ch *serverSecureChannel) minClientNonceLength() int {
+	if ch.securityPolicy == nil {
+		return nonceLength
+	}
+	minNonce := ch.securityPolicy.NonceSize()
+	if ch.securityPolicyURI == ua.SecurityPolicyURIBasic128Rsa15 {
+		if minNonce < 16 {
+			return 16
+		}
+		return minNonce
+	}
+	if minNonce < nonceLength {
+		return nonceLength
+	}
+	return minNonce
 }
 
 func (ch *serverSecureChannel) handleCloseSecureChannel(requestid uint32, req *ua.CloseSecureChannelRequest) error {
@@ -1596,39 +1803,68 @@ func (ch *serverSecureChannel) read(p []byte) (int, error) {
 	if ch.conn == nil {
 		return 0, ua.BadSecureChannelClosed
 	}
-
-	var err error
-	num := 0
-	n := 0
-	count := 8
-	for num < count {
-		n, err = ch.conn.Read(p[num:count])
-		if err != nil || n == 0 {
-			return num, err
-		}
-		num += n
+	if len(p) < 8 {
+		return 0, ua.BadDecodingError
 	}
 
-	count = int(binary.LittleEndian.Uint32(p[4:8]))
-	if count > cap(p) {
+	num := 0
+	count := 8
+	headerEOF := false
+	for num < count {
+		n, err := ch.conn.Read(p[num:count])
+		num += n
+		if err != nil {
+			if num == count && err == io.EOF {
+				headerEOF = true
+				break
+			}
+			return num, err
+		}
+		if n == 0 {
+			return num, io.ErrUnexpectedEOF
+		}
+	}
+
+	rawCount := binary.LittleEndian.Uint32(p[4:8])
+	if rawCount < 8 || uint64(rawCount) > uint64(len(p)) {
 		return num, ua.BadDecodingError
 	}
-
-	for num < count {
-		n, err = ch.conn.Read(p[num:count])
-		if err != nil || n == 0 {
-			return num, err
+	count = int(rawCount)
+	if headerEOF {
+		if count > num {
+			return num, io.EOF
 		}
-		num += n
+		return num, nil
 	}
 
-	return num, err
+	for num < count {
+		n, err := ch.conn.Read(p[num:count])
+		num += n
+		if err != nil {
+			if num == count && err == io.EOF {
+				return num, nil
+			}
+			return num, err
+		}
+		if n == 0 {
+			return num, io.ErrUnexpectedEOF
+		}
+	}
+
+	return num, nil
 }
 
 // Write sends a chunk to the remote endpoint.
 func (ch *serverSecureChannel) write(p []byte) (int, error) {
+	return ch.writeWithTimeout(p, defaultWriteTimeout)
+}
+
+func (ch *serverSecureChannel) writeWithTimeout(p []byte, timeout time.Duration) (int, error) {
 	if ch.conn == nil {
 		return 0, ua.BadSecureChannelClosed
 	}
-	return ch.conn.Write(p)
+	_ = ch.conn.SetWriteDeadline(time.Now().Add(timeout))
+	n, err := ch.conn.Write(p)
+	_ = ch.conn.SetWriteDeadline(time.Time{})
+	return n, err
 }
