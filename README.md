@@ -1,6 +1,6 @@
 # RCD 采集与 OPC 管理系统
 
-本仓库包含 Rust 下级串口采集程序和 Go 管理程序。当前开发分支为 `codex/opc-device-groups`；不要把其它 Git worktree 的旧版本目录当作当前发布源码。
+本仓库包含 Rust 下级串口采集程序和 Go 管理程序。当前开发分支为 `main`。不要把其它 Git worktree 的旧版本目录当作当前发布源码。
 
 ## 从这里开始
 
