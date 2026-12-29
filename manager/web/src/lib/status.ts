@@ -1,7 +1,7 @@
 import type { HealthState, Source } from '../api/types';
 
 export function sourceHealth(source?: Source): HealthState {
-  if (!source) return 'unknown';
+  if (!source || !source.enabled) return 'unknown';
   const connection = source.connectionState.toLowerCase();
 	const session = source.sessionState.toLowerCase();
 	const subscription = source.subscriptionState.toLowerCase();

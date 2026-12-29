@@ -13,7 +13,7 @@ const snapshot = (stationRevision: string): AcquisitionSnapshot => ({
   ports: [{ port_id: '/dev/ttyS0', port_name: 'COM-A', enabled: true, applied_enabled: true, open: true, devices: [{ device_id: '7', name: '站7', read_enabled: true, applied_read_enabled: true, communication_ok: true, configured_module_type: 'domestic' }] }],
 });
 
-function mount(state: { current: AcquisitionSnapshot }) {
+function mount(state: { current: AcquisitionSnapshot }, onOpenCsvConfig?: () => void) {
   const fetchMock = vi.fn().mockImplementation((raw: string) => {
     const url = new URL(raw, 'http://localhost');
     if (url.pathname.endsWith('/status')) return Promise.resolve(json(state.current));
@@ -22,9 +22,20 @@ function mount(state: { current: AcquisitionSnapshot }) {
   });
   vi.stubGlobal('fetch', fetchMock);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<QueryClientProvider client={client}><AcquisitionTab target={{ id: 'lower-1', revision: 2 }} writable stationVersions onBusyChange={() => undefined} onDialogChange={() => undefined} /></QueryClientProvider>);
+  render(<QueryClientProvider client={client}><AcquisitionTab target={{ id: 'lower-1', revision: 2 }} writable stationVersions onBusyChange={() => undefined} onDialogChange={() => undefined} onOpenCsvConfig={onOpenCsvConfig} /></QueryClientProvider>);
   return fetchMock;
 }
+
+it('shows restart-persistence / CSV-reset operational note and quick jump button to rcd*.csv configuration', async () => {
+  const state = { current: snapshot('st-1') };
+  const onOpenCsvConfig = vi.fn();
+  mount(state, onOpenCsvConfig);
+  const user = userEvent.setup();
+  expect(await screen.findByText(/重启下级后仍保持停用/)).toBeInTheDocument();
+  expect(screen.getByText(/对应条目的停用状态会被重置为默认启用/)).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: '前往配置查看 rcd*.csv' }));
+  expect(onOpenCsvConfig).toHaveBeenCalledOnce();
+});
 
 it('sends the station revision the operator reviewed and blocks it after a concurrent change', async () => {
   const state = { current: snapshot('st-1') };

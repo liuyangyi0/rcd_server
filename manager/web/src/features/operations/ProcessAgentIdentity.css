@@ -1,4 +1,22 @@
-.process-agent-identity h3 { margin-bottom: 12px; }
-.process-agent-identity dd { overflow-wrap: anywhere; }
-.process-agent-identity .operations-file-meta > div { min-width: 0; }
-.process-agent-identity summary { cursor: pointer; margin-block: 10px; }
+.process-agent-identity h3 {
+  margin-bottom: 12px;
+  color: var(--ink-1, #0f172a);
+}
+
+.process-agent-identity dd {
+  color: var(--ink-2, #334155);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.process-agent-identity .operations-file-meta > div {
+  min-width: 0;
+}
+
+.process-agent-identity summary {
+  cursor: pointer;
+  margin-block: 10px;
+  color: var(--ink-2, #334155);
+  font-size: 12px;
+  font-weight: 500;
+}

@@ -505,4 +505,45 @@ describe('physical process management', () => {
     expect(screen.queryByRole('button', { name: '前往进程页应用已保存配置' })).not.toBeInTheDocument();
     expect(calls.mock.calls.some(([url]) => String(url).endsWith('/actions'))).toBe(false);
   });
+
+  it('validates agent_url (no path/query/userinfo) and instance_id client-side and explains loopback vs remote flags', async () => {
+    const { state, calls } = server();
+    state.binding = { ...state.binding, revision: 0, agent_url: '', instance_id: '' };
+    mount();
+    const user = userEvent.setup();
+    const urlInput = await screen.findByLabelText('守护代理 URL');
+    const idInput = screen.getByLabelText('固定实例 ID');
+    const saveButton = screen.getByRole('button', { name: '保存守护绑定' });
+
+    expect(screen.getByText(/127\.0\.0\.1:8090/)).toBeInTheDocument();
+    expect(screen.getByText(/--http-listen/)).toBeInTheDocument();
+    expect(screen.getByText(/--remote-managers/)).toBeInTheDocument();
+
+    await user.type(urlInput, 'http://user:pass@192.168.10.46:8090');
+    await user.type(idInput, 'rcd-46');
+    expect(screen.getByText(/不能包含用户名或密码/)).toBeInTheDocument();
+    expect(saveButton).toBeDisabled();
+
+    await user.clear(urlInput);
+    await user.type(urlInput, 'http://192.168.10.46:8090/api');
+    expect(screen.getByText(/不能包含路径/)).toBeInTheDocument();
+    expect(saveButton).toBeDisabled();
+
+    await user.clear(urlInput);
+    await user.type(urlInput, 'http://192.168.10.46:8090?foo=1');
+    expect(screen.getByText(/不能包含查询参数/)).toBeInTheDocument();
+    expect(saveButton).toBeDisabled();
+
+    await user.clear(urlInput);
+    await user.type(urlInput, 'http://127.0.0.1:8090');
+    await user.clear(idInput);
+    await user.type(idInput, 'bad id/slash');
+    expect(screen.getByText(/固定实例 ID 仅允许/)).toBeInTheDocument();
+    expect(saveButton).toBeDisabled();
+    expect(calls.mock.calls.every(([, init]) => init.method !== 'PUT')).toBe(true);
+
+    await user.clear(idInput);
+    await user.type(idInput, 'rcd_46:main-1');
+    expect(saveButton).toBeEnabled();
+  });
 });

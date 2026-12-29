@@ -23,4 +23,25 @@ describe('CalculationEditor', () => {
     expect(ref.current?.getValue().startsWith('schema = 1\n')).toBe(true);
     expect(ref.current?.getValue()).toContain('kks_calc = "K205"');
   });
+
+  it('highlights exact error lines in the gutter and triggers onSaveShortcut on Ctrl+S', async () => {
+    const content = 'schema = 1\n[[rules]]\nkks_calc = "K1"\nexpression = "BAD_EXPR"\n';
+    const ref = createRef<CalculationEditorHandle>();
+    const onSaveShortcut = vi.fn();
+    render(
+      <CalculationEditor
+        ref={ref}
+        defaultValue={content}
+        problems={[{ ruleIndex: 1, field: 'expression', message: 'syntax error' }]}
+        onDirty={vi.fn()}
+        onSaveShortcut={onSaveShortcut}
+      />,
+    );
+    expect(document.querySelector('.code-editor-line-num.is-error[data-line="4"]')).not.toBeNull();
+    ref.current?.focusProblem({ ruleIndex: 1, field: 'expression', message: 'syntax error' });
+    await waitFor(() => expect(document.querySelector('.code-editor-line-num.is-highlighted[data-line="4"]')).not.toBeNull());
+
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 's', ctrlKey: true });
+    expect(onSaveShortcut).toHaveBeenCalledOnce();
+  });
 });

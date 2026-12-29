@@ -1,4 +1,5 @@
 import { render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { expect, it } from 'vitest';
 import { CommandTraceBody, commandRefreshInterval, type CommandTraceDetail } from './CommandTraceDrawer';
 import golden from '../../../../../contracts/command-tracking/v1/ack-received.json';
@@ -115,4 +116,43 @@ it.each(['Unknown', 'Expired'])('stops polling a terminal %s unless records need
   expect(commandRefreshInterval({ command, trace: { ...trace, persistence_pending: true } })).toBe(10000);
   expect(commandRefreshInterval({ command, trace: { ...trace, history_gap: true } })).toBe(10000);
   expect(commandRefreshInterval({ command: { ...command, state: 'Waiting' }, trace })).toBe(2000);
+});
+
+it('renders contextual drill-down links and ID copy buttons inside the trace drawer', () => {
+  render(
+    <MemoryRouter>
+      <CommandTraceBody
+        detail={{
+          command: { id: 'cmd-99', source_id: 'lower-x', port: 'ttyWCH0', state: 'Failed' },
+          trace: { protocol: 'tracked', gateway_instance_id: 'gw-1', boot_id: 'boot-1', history_gap: false, snapshot: { ...golden, ack_id: '778899' } },
+        }}
+      />
+    </MemoryRouter>,
+  );
+  expect(screen.getByRole('button', { name: '复制命令编号' })).toHaveAttribute('title', expect.stringContaining('cmd-99'));
+  expect(screen.getByRole('button', { name: '复制下级编号' })).toHaveAttribute('title', expect.stringContaining('778899'));
+  expect(screen.getByRole('link', { name: '异常点位' })).toHaveAttribute('href', '/points?source=lower-x&quality=bad');
+  expect(screen.getByRole('link', { name: '下级日志' })).toHaveAttribute('href', '/lower-logs?source=lower-x');
+  expect(screen.getByRole('link', { name: '下级运维' })).toHaveAttribute('href', '/sources?operations=lower-x');
+  expect(screen.getByRole('link', { name: '串口通信' })).toHaveAttribute('href', '/communication?source=lower-x');
+});
+
+it('downgrades the verdict card to warning when a received command is unconfirmed on a legacy interface', () => {
+  const { container } = render(
+    <CommandTraceBody
+      detail={{
+        command: { id: 'legacy-unconfirmed', source_id: 's', port: 'p', state: 'Received' },
+        trace: {
+          protocol: 'tracked',
+          gateway_instance_id: 'g',
+          boot_id: 'b',
+          history_gap: false,
+          snapshot: { ...golden, phase: 'SentUnconfirmed', audit_incomplete: false },
+        },
+      }}
+    />,
+  );
+  const verdict = container.querySelector('.command-verdict-card');
+  expect(verdict).toHaveClass('verdict-warning');
+  expect(verdict).not.toHaveClass('verdict-good');
 });

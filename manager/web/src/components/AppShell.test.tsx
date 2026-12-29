@@ -3,10 +3,27 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AppShell } from './AppShell';
+import { Drawer } from './Drawer';
+import { useServerOffsetMs } from '../hooks/useServerClock';
 
-const state = vi.hoisted(() => ({ stream: 'connected' }));
+const state = vi.hoisted(() => ({
+  stream: 'connected',
+  managerState: 'running',
+  unacknowledgedAlarms: 0,
+  systemTime: undefined as string | undefined,
+  dataUpdatedAt: 0,
+}));
 vi.mock('../api/queries', () => ({ useOverview: () => ({
-  data: { managerState: 'running', unacknowledgedAlarms: 0, opcEndpoint: 'opc.tcp://manager:4840', sessionCount: 1, subscriptionCount: 2, totalPoints: 3 },
+  data: {
+    managerState: state.managerState,
+    unacknowledgedAlarms: state.unacknowledgedAlarms,
+    opcEndpoint: 'opc.tcp://manager:4840',
+    sessionCount: 1,
+    subscriptionCount: 2,
+    totalPoints: 3,
+    systemTime: state.systemTime,
+  },
+  dataUpdatedAt: state.dataUpdatedAt,
   isPending: false, isError: false,
 }) }));
 vi.mock('../hooks/useEventStream', () => ({ useEventStream: () => state.stream }));
@@ -18,6 +35,10 @@ const mediaListeners = new Set<() => void>();
 beforeEach(() => {
   mobile = true;
   state.stream = 'connected';
+  state.managerState = 'running';
+  state.unacknowledgedAlarms = 0;
+  state.systemTime = undefined;
+  state.dataUpdatedAt = 0;
   mediaListeners.clear();
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
   vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
@@ -128,14 +149,134 @@ it('keeps a visible stale-data notice outside the closed mobile menu until SSE r
   expect(screen.getByRole('heading', { name: '测试页面' })).toBeInTheDocument();
 });
 
-it('groups all 14 routes once and keeps the diagnostic tools adjacent', () => {
+it('groups 12 sidebar routes across 4 sections and exposes topbar monitor link and SSE pill', () => {
   mobile = false;
-  render(app());
+  const { container, rerender } = render(app());
   const nav = within(screen.getByRole('navigation', { name: '主导航' }));
   const routes = nav.getAllByRole('link').map((link) => link.getAttribute('href'));
-  expect(routes).toHaveLength(14);
-  expect(new Set(routes).size).toBe(14);
-  const diagnostics = within(nav.getByRole('group', { name: '通信诊断' }));
-  expect(diagnostics.getAllByRole('link').map((link) => link.getAttribute('href')))
+  expect(routes).toHaveLength(12);
+  expect(new Set(routes).size).toBe(12);
+  expect(routes).not.toContain('/workbench');
+  expect(routes).not.toContain('/flow');
+
+  expect(within(nav.getByRole('group', { name: '运行监视' })).getAllByRole('link').map((link) => link.getAttribute('href')))
+    .toEqual(['/', '/operations', '/points']);
+  expect(within(nav.getByRole('group', { name: '来源与计算' })).getAllByRole('link').map((link) => link.getAttribute('href')))
+    .toEqual(['/sources', '/groups', '/calculations', '/device-versions']);
+  expect(within(nav.getByRole('group', { name: '通信诊断' })).getAllByRole('link').map((link) => link.getAttribute('href')))
     .toEqual(['/communication', '/commands', '/lower-logs']);
+  expect(within(nav.getByRole('group', { name: '系统与帮助' })).getAllByRole('link').map((link) => link.getAttribute('href')))
+    .toEqual(['/settings', '/help']);
+
+  const topbar = within(container.querySelector('.topbar') as HTMLElement);
+  expect(topbar.getByRole('link', { name: /大屏监视/ })).toHaveAttribute('href', '/flow');
+  const pill = container.querySelector('.topbar-stream-pill');
+  expect(pill).toHaveAttribute('data-stream-state', 'connected');
+  expect(pill).toHaveTextContent('实时');
+
+  state.stream = 'connecting';
+  rerender(app());
+  expect(container.querySelector('.topbar-stream-pill')).toHaveAttribute('data-stream-state', 'connecting');
+  expect(container.querySelector('.topbar-stream-pill')).toHaveTextContent('连接中');
+
+  state.stream = 'disconnected';
+  rerender(app());
+  expect(container.querySelector('.topbar-stream-pill')).toHaveAttribute('data-stream-state', 'disconnected');
+  expect(container.querySelector('.topbar-stream-pill')).toHaveTextContent('已断开');
+});
+
+it('provides server clock offset context and links open alarms with range=all', () => {
+  mobile = false;
+  state.dataUpdatedAt = Date.parse('2026-10-22T02:00:00Z');
+  state.systemTime = '2026-10-22T02:00:05Z';
+  function ClockProbe() {
+    const offset = useServerOffsetMs();
+    return <output data-testid="server-offset">{offset}</output>;
+  }
+  render(<MemoryRouter><Routes><Route element={<AppShell />}><Route index element={<ClockProbe />} /></Route></Routes></MemoryRouter>);
+  expect(screen.getByTestId('server-offset')).toHaveTextContent('5000');
+  expect(screen.getByRole('link', { name: '查看未确认告警' })).toHaveAttribute('href', '/operations?tab=alarms&state=Open&range=all');
+});
+
+it('tracks open detail, topology, and operations drawers via explicit state classes on .main-content', () => {
+  mobile = false;
+  function DrawerHarness({ open, className }: { open: boolean; className?: string }) {
+    return (
+      <MemoryRouter>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<Drawer open={open} title="测试抽屉" className={className} onClose={() => {}}>内容</Drawer>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    );
+  }
+  const { container, rerender } = render(<DrawerHarness open={false} />);
+  const main = container.querySelector('main.main-content')!;
+  expect(main).not.toHaveClass('has-open-drawer');
+
+  rerender(<DrawerHarness open />);
+  expect(main).toHaveClass('has-open-drawer');
+  expect(main).not.toHaveClass('has-open-topology-drawer');
+  expect(main).not.toHaveClass('has-open-operations-drawer');
+
+  rerender(<DrawerHarness open className="topology-drawer" />);
+  expect(main).toHaveClass('has-open-drawer');
+  expect(main).toHaveClass('has-open-topology-drawer');
+
+  rerender(<DrawerHarness open className="operations-drawer" />);
+  expect(main).toHaveClass('has-open-drawer');
+  expect(main).toHaveClass('has-open-operations-drawer');
+  expect(main).not.toHaveClass('has-open-topology-drawer');
+
+  rerender(<DrawerHarness open={false} />);
+  expect(main).not.toHaveClass('has-open-drawer');
+  expect(main).not.toHaveClass('has-open-operations-drawer');
+});
+
+it('renders standalone RcdBrandMark, explicit alarm badge states, and accessible skip-to-main navigation', async () => {
+  mobile = false;
+  const user = userEvent.setup();
+  const { container, rerender } = render(app());
+
+  const brandSvg = container.querySelector('.brand-mark svg.brand-mark-svg');
+  expect(brandSvg).not.toBeNull();
+  expect(brandSvg).toHaveAttribute('viewBox', '0 0 32 32');
+  expect(brandSvg).toHaveAttribute('width', '20');
+  expect(brandSvg).toHaveAttribute('height', '20');
+  expect(brandSvg).toHaveAttribute('aria-hidden', 'true');
+  expect(brandSvg).toHaveAttribute('focusable', 'false');
+
+  const skipLink = screen.getByRole('link', { name: '跳至主内容' });
+  expect(skipLink).toHaveClass('skip-to-main');
+  expect(skipLink).toHaveAttribute('href', '#main-content');
+  const main = container.querySelector('main#main-content') as HTMLElement;
+  expect(main).not.toBeNull();
+  expect(main).toHaveAttribute('tabindex', '-1');
+  await user.click(skipLink);
+  expect(main).toHaveFocus();
+
+  const bell = screen.getByRole('link', { name: '查看未确认告警' });
+  expect(bell).not.toHaveClass('has-alarms');
+  expect(bell.querySelector('.notification-count')).toBeNull();
+  const operationsLink = screen.getByRole('link', { name: '告警与审计' });
+  expect(operationsLink.querySelector('.nav-alarm-badge')).toBeNull();
+
+  state.unacknowledgedAlarms = 12;
+  state.managerState = 'stopped';
+  rerender(app());
+
+  expect(bell).toHaveClass('has-alarms');
+  expect(bell.querySelector('.notification-count')).toHaveTextContent('12');
+  expect(screen.getByRole('link', { name: '告警与审计' })).toBe(operationsLink);
+  const navBadge = operationsLink.querySelector('.nav-alarm-badge');
+  expect(navBadge).not.toBeNull();
+  expect(navBadge).toHaveAttribute('aria-hidden', 'true');
+  expect(navBadge).toHaveTextContent('12');
+  expect(container.querySelector('.topbar-telemetry .global-service-state')).toHaveClass('state-offline');
+
+  state.unacknowledgedAlarms = 120;
+  rerender(app());
+  expect(bell.querySelector('.notification-count')).toHaveTextContent('120');
+  expect(operationsLink.querySelector('.nav-alarm-badge')).toHaveTextContent('99+');
 });

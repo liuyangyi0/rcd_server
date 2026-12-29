@@ -54,7 +54,7 @@ describe('independent lower-process API', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/sources/lower%2Fa%20b/process/binding');
     const init = fetchMock.mock.calls[0][1] as RequestInit;
     expect(init.credentials).toBe('same-origin');
-    expect(init.headers).toMatchObject({ 'If-Match': '"0"', 'X-RCD-Operator': '值班员', 'X-RCD-Request': 'web' });
+    expect(init.headers).toMatchObject({ 'If-Match': '"0"', 'X-RCD-Operator': encodeURIComponent('值班员'), 'X-RCD-Request': 'web' });
     expect(JSON.parse(String(init.body))).toEqual({ source_revision: 7, agent_url: 'http://agent:4851', instance_id: 'fixed-a' });
     expect(processTarget(target, { ...binding, agent_url: '', instance_id: '', revision: 0 })).toBeUndefined();
     expect(processTarget({ id: target.id, revision: 7 }, binding)).toEqual(target);

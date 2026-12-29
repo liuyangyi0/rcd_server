@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { queryKeys } from '../api/queries';
 import { processApi, processKeys, useProcessBinding, useProcessStatus, type ProcessBinding } from '../api/process';
 import { TestEventSource } from '../test/eventSource';
-import { eventInvalidatesManagementAudit, eventInvalidatesOperations, eventInvalidatesPoints, eventInvalidatesSourceEvents, useEventStream } from './useEventStream';
+import { eventInvalidatesLowerLogs, eventInvalidatesManagementAudit, eventInvalidatesOperations, eventInvalidatesPoints, eventInvalidatesSourceEvents, useEventStream } from './useEventStream';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -54,6 +54,12 @@ describe('point query invalidation', () => {
     for (const key of [processKeys.log(target, 1024), ['source-operations', 'lower-a', 1, 'config', 'calc.toml'], queryKeys.allPoints]) {
       expect(eventInvalidatesOperations('source.process', key)).toBe(false);
     }
+  });
+
+  it('skips lower-log invalidation for queries with a frozen upper time bound', () => {
+    expect(eventInvalidatesLowerLogs(['lower-logs', 'lower-a', { sourceId: 'lower-a', page: 1 }])).toBe(true);
+    expect(eventInvalidatesLowerLogs(['lower-logs', 'lower-a', { sourceId: 'lower-a', from: '2026-11-01T00:00:00Z' }])).toBe(true);
+    expect(eventInvalidatesLowerLogs(['lower-logs', 'lower-a', { sourceId: 'lower-a', to: '2026-11-01T01:00:00Z' }])).toBe(false);
   });
 });
 
@@ -135,7 +141,7 @@ describe('SSE query refreshes', () => {
   it('refreshes only the matching central lower log query', () => {
     const { invalidate, source } = setup();
     act(() => source.emit('lower_logs_changed', { source_id: 'lower-a', accepted_through: 10 }));
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['lower-logs', 'lower-a'], refetchType: 'active' }, { cancelRefetch: false });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['lower-logs', 'lower-a'], predicate: expect.any(Function), refetchType: 'active' }, { cancelRefetch: false });
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.allPoints, refetchType: 'active' });
   });
 
@@ -151,17 +157,37 @@ describe('SSE query refreshes', () => {
       source.emit('lower_logs_changed', { source_id: 'lower-b' });
     });
     expect(invalidate).toHaveBeenCalledTimes(2);
-    expect(invalidate).toHaveBeenLastCalledWith({ queryKey: ['lower-logs', 'lower-b'], refetchType: 'active' }, { cancelRefetch: false });
+    expect(invalidate).toHaveBeenLastCalledWith({ queryKey: ['lower-logs', 'lower-b'], predicate: expect.any(Function), refetchType: 'active' }, { cancelRefetch: false });
     await act(async () => { resolveRead(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(999); });
     expect(invalidate).toHaveBeenCalledTimes(2);
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(invalidate).toHaveBeenCalledTimes(3);
-    expect(invalidate).toHaveBeenLastCalledWith({ queryKey: ['lower-logs', 'lower-a'], refetchType: 'active' }, { cancelRefetch: false });
+    expect(invalidate).toHaveBeenLastCalledWith({ queryKey: ['lower-logs', 'lower-a'], predicate: expect.any(Function), refetchType: 'active' }, { cancelRefetch: false });
     act(() => source.emit('lower_logs_changed', { source_id: 'lower-a' }));
     hook.unmount();
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     expect(invalidate).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not refetch a frozen-window lower log query on lower_logs_changed events', async () => {
+    vi.stubGlobal('EventSource', TestEventSource);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const frozenRead = vi.fn().mockResolvedValue('frozen snapshot');
+    const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children);
+    const hook = renderHook(() => {
+      useEventStream();
+      return useQuery({
+        queryKey: ['lower-logs', 'lower-a', { sourceId: 'lower-a', from: '2026-11-01T00:00:00Z', to: '2026-11-01T01:00:00Z', page: 1 }],
+        queryFn: () => frozenRead() as Promise<string>,
+      });
+    }, { wrapper });
+    await waitFor(() => expect(hook.result.current.data).toBe('frozen snapshot'));
+    act(() => TestEventSource.instances[0].emit('lower_logs_changed', { source_id: 'lower-a' }));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(frozenRead).toHaveBeenCalledTimes(1);
+    hook.unmount();
+    client.clear();
   });
 
   it('does not abort a slow cached log read and performs a final read after its event burst', async () => {

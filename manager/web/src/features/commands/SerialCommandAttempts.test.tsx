@@ -35,10 +35,10 @@ it('shows three sends as two retries with final ACK success and server-side filt
   await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('offset=25'))).toBe(true));
   expect(screen.queryByText('18446744073709551615')).not.toBeInTheDocument();
   await user.selectOptions(screen.getByRole('combobox', { name: '发送情况' }), 'three');
-  await waitFor(() => expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('command_attempts=three'));
-  expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('offset=0');
+  await waitFor(() => expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1]?.[0])).toContain('command_attempts=three'));
+  expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1]?.[0])).toContain('offset=0');
   await user.selectOptions(screen.getByRole('combobox', { name: '明细来源' }), 'b');
-  await waitFor(() => expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('source_id=b'));
+  await waitFor(() => expect(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1]?.[0])).toContain('source_id=b'));
 });
 
 it('never interprets a malformed or old log as successful single-send data', () => {

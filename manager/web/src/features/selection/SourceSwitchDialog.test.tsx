@@ -98,9 +98,10 @@ describe('SourceSwitchDialog', () => {
   it('allows the global default source to be cleared', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 'fire', default_source_id: '', revision: 5 }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
     vi.stubGlobal('fetch', fetchMock);
+    const onSuccess = vi.fn();
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })}>
-        <SourceSwitchDialog open mode="default" group={group} sources={sources} sessions={sessions} onClose={() => undefined} />
+        <SourceSwitchDialog open mode="default" group={group} sources={sources} sessions={sessions} onClose={() => undefined} onSuccess={onSuccess} />
       </QueryClientProvider>,
     );
     const user = userEvent.setup();
@@ -113,6 +114,9 @@ describe('SourceSwitchDialog', () => {
     expect(url).toBe('/api/v1/groups/fire/default-source');
     expect(init.headers).toMatchObject({ 'If-Match': '"4"' });
     expect(JSON.parse(String(init.body))).toEqual({ source_id: '' });
+    expect(onSuccess).toHaveBeenCalledWith('分组 fire 的默认数据源已清空');
+    expect(screen.getByText(/自动切源默认关闭/)).toBeInTheDocument();
+    expect(screen.queryByText(/离线来源不会触发自动故障转移/)).not.toBeInTheDocument();
   });
 
   it('never invents a target when no explicit Session was provided', () => {

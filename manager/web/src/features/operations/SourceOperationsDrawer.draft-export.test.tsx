@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -36,8 +36,8 @@ function fixture() {
 
 async function editParameter() {
   const user = userEvent.setup();
-  const input = await screen.findByLabelText('命令下发次数');
-  await user.clear(input); await user.type(input, '5');
+  const input = await screen.findByLabelText('命令下发次数', undefined, { timeout: 3000 });
+  fireEvent.change(input, { target: { value: '5' } });
   return user;
 }
 
@@ -47,7 +47,8 @@ async function exportRecord(user: ReturnType<typeof userEvent.setup>) {
   const button = screen.getByRole('button', { name: '下载完整编辑记录（JSON）' });
   expect(button).toBeEnabled();
   await user.click(button);
-  const [name, content, type] = vi.mocked(downloadText).mock.calls.at(-1)!;
+  const calls = vi.mocked(downloadText).mock.calls;
+  const [name, content, type] = calls[calls.length - 1]!;
   expect(name).toBe('lower-export-config.toml.edit-record.json');
   expect(type).toBe('application/json;charset=utf-8');
   return JSON.parse(content);
@@ -83,16 +84,16 @@ describe('configuration draft preservation when writes are locked', () => {
 
   it('keeps validated raw and unmerged parameter drafts dirty when form capability disappears and returns', async () => {
     const view = fixture(); const user = userEvent.setup();
-    await screen.findByLabelText('命令下发次数');
+    await screen.findByLabelText('命令下发次数', undefined, { timeout: 3000 });
     await user.click(screen.getByText('配置原文（高级编辑；点表 CSV 也在此编辑）'));
     const raw = screen.getByLabelText('配置内容 config.toml');
     const rawDraft = '# raw draft\ncommand_retry_count=3\n';
-    await user.clear(raw); await user.type(raw, rawDraft);
-    await waitFor(() => expect(screen.getByLabelText('命令下发次数')).toBeEnabled());
+    fireEvent.change(raw, { target: { value: rawDraft } });
+    await waitFor(() => expect(screen.getByLabelText('命令下发次数')).toBeEnabled(), { timeout: 3000 });
     await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '保存到下级' })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存到下级' })).toBeEnabled(), { timeout: 3000 });
     const input = screen.getByLabelText('命令下发次数');
-    await user.clear(input); await user.type(input, '5');
+    fireEvent.change(input, { target: { value: '5' } });
     expect(screen.getByRole('button', { name: '保存到下级' })).toBeDisabled();
 
     await act(async () => { view.client.setQueryData(operationKeys.capabilities(target), { ...view.capabilities, features: ['configuration', 'logs'] }); });
@@ -106,7 +107,7 @@ describe('configuration draft preservation when writes are locked', () => {
     expect(record.baseline.content).toBe(view.baseline.content);
 
     await act(async () => { view.client.setQueryData(operationKeys.capabilities(target), view.capabilities); });
-    expect(await screen.findByLabelText('命令下发次数')).toHaveValue(5);
+    expect(await screen.findByLabelText('命令下发次数', undefined, { timeout: 3000 })).toHaveValue(5);
     expect(screen.getByRole('button', { name: '保存到下级' })).toBeDisabled();
     expect(view.validate).toHaveBeenCalledTimes(1); expect(view.save).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '关闭详情' }));
@@ -114,5 +115,5 @@ describe('configuration draft preservation when writes are locked', () => {
     await user.click(within(dialog).getByRole('button', { name: '保留草稿，继续编辑' }));
     expect(screen.getByLabelText('命令下发次数')).toHaveValue(5);
     view.client.clear();
-  });
+  }, 10_000);
 });

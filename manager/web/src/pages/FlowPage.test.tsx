@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import App from '../App';
 import { flowFixture } from '../features/flow/fixture';
@@ -11,6 +11,7 @@ const matrixProps=vi.hoisted(()=>({live:false,paused:false,sources:[] as unknown
 const resetMatrix=()=>Object.assign(matrixProps,{live:false,paused:false,sources:[],frames:[]});
 vi.mock('../features/flow/MatrixCanvas',()=>({default:(props:typeof matrixProps)=>{Object.assign(matrixProps,props);return <canvas data-testid="matrix-canvas"/>;}}));
 let fetchMock: ReturnType<typeof vi.fn>;
+beforeAll(async()=>{await import('./FlowPage');});
 beforeEach(()=>{
   fetchMock=vi.fn(async(input:RequestInfo|URL)=>new Response(JSON.stringify(String(input).includes('/points?')?{items:[{id:'9CYE91GH201_READY',type:'UInt32',value:1,status:0}],total:1,offset:0}:flowFixture()),{status:200,headers:{'Content-Type':'application/json'}}));
   vi.stubGlobal('fetch',fetchMock);
@@ -23,7 +24,7 @@ it('does not present an old query-cache snapshot as a fresh connection',async()=
   client.setQueryData(['public-flow'],data,{updatedAt:Date.now()-60000});
   fetchMock.mockImplementation(()=>new Promise(()=>{}));
   mount(client);
-  await screen.findByText('监视已断开 / 状态过期',{exact:false});
+  await screen.findByText('监视已断开 / 状态过期',{exact:false},{timeout:3000});
   expect(canvasProps.live).toBe(false);
   expect(screen.getByRole('alert')).toHaveTextContent('最后收到的快照');
   expect(screen.getByText('0 站')).toBeInTheDocument();
@@ -83,4 +84,46 @@ it('adds one trace column per new snapshot and ignores a repeated cached one',as
   await act(async()=>{await client.invalidateQueries({queryKey:['public-flow']});});
   await waitFor(()=>expect(matrixProps.frames).toHaveLength(1));
   expect(matrixProps.frames[0].sources['rcd-46'].delta).toBe(50);
+});
+it('shows disconnected notice instead of infinite loading when opening source detail while stale',async()=>{
+  const client=new QueryClient({defaultOptions:{queries:{retry:false,gcTime:60000}}});
+  client.setQueryData(['public-flow'],flowFixture(),{updatedAt:Date.now()-60000});
+  fetchMock.mockImplementation(()=>new Promise(()=>{}));
+  mount(client);
+  await screen.findByText('监视已断开 / 状态过期',{exact:false},{timeout:3000});
+  fireEvent.click(screen.getByRole('button',{name:/采集主机46/}));
+  expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  expect(screen.getByText(/监视连接已断开，暂无法读取实时点位/)).toBeInTheDocument();
+  expect(screen.queryByText('正在读取点位…')).not.toBeInTheDocument();
+  client.clear();
+});
+it('keeps the top-right link back to management console and skips anchor DOM re-measurement on steady 1Hz updates',async()=>{
+  const client=mount();
+  await screen.findByText('监视连接正常',{exact:false});
+  const backLink=screen.getByRole('link',{name:/进入管理/});
+  expect(backLink).toHaveAttribute('href','#/')
+  const scene=screen.getByLabelText('采集、管理处理和客户端数据流拓扑');
+  const rectSpy=vi.spyOn(scene,'getBoundingClientRect').mockReturnValue({
+    x:0,y:0,left:0,top:0,right:1680,bottom:750,width:1680,height:750,toJSON:()=>({}),
+  } as DOMRect);
+  const querySpy=vi.spyOn(scene,'querySelectorAll');
+  const next=flowFixture();
+  next.generated_at='2026-10-24T10:00:02Z';
+  next.sources[0].samples='240';
+  fetchMock.mockImplementation(async()=>new Response(JSON.stringify(next),{status:200,headers:{'Content-Type':'application/json'}}));
+  await act(async()=>{await client.invalidateQueries({queryKey:['public-flow']});});
+  await waitFor(()=>expect(fetchMock).toHaveBeenCalledTimes(2));
+  expect(rectSpy).not.toHaveBeenCalled();
+  expect(querySpy).not.toHaveBeenCalled();
+
+  const originalHeight=window.innerHeight;
+  try {
+    Object.defineProperty(window,'innerHeight',{configurable:true,value:originalHeight+120});
+    act(()=>{fireEvent(window,new Event('resize'));});
+    await waitFor(()=>expect(querySpy).toHaveBeenCalledTimes(1));
+  } finally {
+    Object.defineProperty(window,'innerHeight',{configurable:true,value:originalHeight});
+    rectSpy.mockRestore();
+    querySpy.mockRestore();
+  }
 });

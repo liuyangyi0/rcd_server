@@ -1,0 +1,191 @@
+/* Base Typography, Reset, Semantic Utilities & Motion Guardrails */
+:root {
+  font-family: var(--font-sans);
+  color: var(--ink-1);
+  background: var(--bg-canvas);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-width: 320px;
+  min-height: 100%;
+  margin: 0;
+}
+
+html {
+  scroll-padding-top: calc(var(--topbar-height) + 12px);
+}
+
+body {
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--bg-canvas);
+  color: var(--ink-1);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button,
+a,
+input,
+select {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button {
+  color: inherit;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin-top: 0;
+}
+
+i {
+  font-style: normal;
+}
+
+code,
+pre,
+kbd,
+.mono,
+.mono-text,
+.value-cell,
+.fingerprint,
+.version-payload,
+.version-raw,
+.node-id-exact {
+  font-family: var(--font-mono);
+}
+
+/* Global Tabular Numerals for Operational Data & Timestamps */
+.data-table,
+.health-strip,
+.statusbar,
+.pagination,
+.mono,
+.mono-text,
+.topbar-time,
+.notification-count,
+.nav-alarm-badge,
+time,
+.value-cell,
+.stat-primary,
+.calculation-summary,
+.device-version-summary,
+.lower-log-status,
+.quality-attention-strip,
+.session-context-stat {
+  font-variant-numeric: tabular-nums;
+}
+
+:where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Preserved Semantic Text Utilities */
+.text-good {
+  color: var(--ok-text) !important;
+}
+
+.text-bad {
+  color: var(--bad-text) !important;
+}
+
+.text-blue {
+  color: var(--accent) !important;
+}
+
+.text-warning {
+  color: var(--warn-text) !important;
+}
+
+.text-muted {
+  color: var(--ink-3) !important;
+}
+
+.align-right {
+  text-align: right !important;
+}
+
+.visually-hidden,
+.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+.spin {
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Reduced-motion-safe highlight strictly for quality degradation transitions */
+@keyframes quality-degraded-pulse {
+  0% {
+    background-color: var(--bad-bg);
+  }
+  65% {
+    background-color: var(--bad-bg);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.quality-degraded-flash td {
+  animation: quality-degraded-pulse 2.2s ease-out 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  .quality-degraded-flash td {
+    animation: none;
+    background-color: var(--bad-bg);
+  }
+}

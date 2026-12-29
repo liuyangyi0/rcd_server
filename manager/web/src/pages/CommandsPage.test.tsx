@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
+import * as clientAPI from '../api/client';
 import { queryKeys } from '../api/queries';
 import type { CommandAudit, PageResult } from '../api/types';
 import CommandsPage from './CommandsPage';
@@ -161,4 +162,24 @@ it('never shows the previous rows under a new filter while the server is busy', 
   expect(screen.getByText('正在加载…')).toBeVisible();
   await act(async () => next.resolve(commandPage('Failed')));
   expect(await screen.findByRole('row', { name: /ttyWCH5_Send/ })).toHaveTextContent('失败');
+});
+
+it('resets active filters together with search draft and highlights the selected row while the trace drawer is open', async () => {
+  vi.spyOn(api, 'commands').mockResolvedValue(commandPage('Queued'));
+  vi.spyOn(clientAPI, 'request').mockResolvedValue({
+    command: { id: 'command-1', source_id: 'source-1', port: 'ttyWCH5', state: 'Queued' },
+  });
+  const { user } = setup(false, '/commands?q=ttyWCH5&status=Queued');
+  const row = await screen.findByRole('row', { name: /ttyWCH5_Send/ });
+  const search = screen.getByPlaceholderText('搜索命令、来源、端口或 Session');
+  expect(search).toHaveValue('ttyWCH5');
+
+  await user.click(within(row).getByRole('button', { name: '执行过程' }));
+  expect(row).toHaveClass('selected-row');
+  await user.click(screen.getByRole('button', { name: '关闭详情' }));
+  expect(row).not.toHaveClass('selected-row');
+
+  await user.click(screen.getByRole('button', { name: '重置' }));
+  await waitFor(() => expect(screen.getByTestId('command-search-location').textContent).toBe(''));
+  expect(search).toHaveValue('');
 });

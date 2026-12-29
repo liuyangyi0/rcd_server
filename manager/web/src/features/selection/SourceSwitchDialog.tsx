@@ -9,6 +9,7 @@ import { StatusBadge } from '../../components/StatusBadge';
 import { formatNumber, shortSessionId } from '../../lib/format';
 import { sourceHealth, statusLabel } from '../../lib/status';
 import { groupDeviceLabel, sourceHasGroup, sourceSelectableForGroup, sourceUnavailableReason } from '../../lib/sourceGroups';
+import './SelectionLayout.css';
 
 interface SourceSwitchDialogProps {
   open: boolean;
@@ -58,7 +59,7 @@ function SourceSwitchForm({ mode, group, sources: allSources, sessions, initialS
     } else {
       await defaultMutation.mutateAsync({ groupId: group.id, input: { sourceId, revision: editRevision } });
       if (!mounted.current) return;
-      onSuccess?.(`分组 ${group.id} 的默认数据源已设为 ${sourceId}`);
+      onSuccess?.(sourceId ? `分组 ${group.id} 的默认数据源已设为 ${sourceId}` : `分组 ${group.id} 的默认数据源已清空`);
     }
     onClose();
   };
@@ -75,6 +76,7 @@ function SourceSwitchForm({ mode, group, sources: allSources, sessions, initialS
       open
       title={mode === 'default' ? '设置逻辑组默认数据源' : '切换整逻辑设备组'}
       description={`逻辑组 ${group.id} · ${formatNumber(group.totalPoints)} 个并集点位`}
+      tone={group.pendingCommandCount > 0 || unavailable || staleSelection ? 'warning' : undefined}
       onClose={onClose}
       footer={
         <>
@@ -91,13 +93,13 @@ function SourceSwitchForm({ mode, group, sources: allSources, sessions, initialS
           <span className="field-label">目标上级 Session</span>
           <div className="current-source-box">
             <strong>{session ? `${session.clientName || '匿名客户端'} · ${shortSessionId(session.id)}` : '目标 Session 已结束'}</strong>
-            <span>{session?.remoteAddress ?? '请关闭弹窗并重新选择在线 Session。'}</span>
+            <span className="mono">{session?.remoteAddress ?? '请关闭弹窗并重新选择在线 Session。'}</span>
           </div>
         </> : null}
         <span className="field-label">当前{mode === 'default' ? '默认' : '选中'}源</span>
         <div className="current-source-box">
           <StatusBadge state={sourceHealth(currentSource)} label={`${currentSourceId || '未设置'}（${statusLabel(sourceHealth(currentSource))}）`} />
-          <span>{currentSource?.endpoint ?? '未发现该来源'}</span>
+          <span className="mono">{currentSource?.endpoint ?? '未发现该来源'}</span>
         </div>
       </div>
 
@@ -127,13 +129,13 @@ function SourceSwitchForm({ mode, group, sources: allSources, sessions, initialS
               <span className="radio-visual">{selected ? <span /> : null}</span>
               <span className="source-option-content">
                 <span className="source-option-main">
-                  <strong>{source.id}</strong>
+                  <strong className="mono">{source.id}</strong>
                   <StatusBadge state={health} label={statusLabel(health)} compact />
                   <span className={qualityClass}>
                     来源整体 {source.qualityKnown ? `${formatNumber(source.goodPoints)} / ${formatNumber(source.totalPoints)}` : `${formatNumber(source.totalPoints)} 点`} {selectable ? qualityNote : `不可选 · ${unavailableReason}`}
                   </span>
                 </span>
-                <span className="source-option-endpoint">{source.endpoint}</span>
+                <span className="source-option-endpoint mono">{source.endpoint}</span>
                 <span className="source-option-endpoint">本组归属：{groupDeviceLabel(source, group.id)}</span>
               </span>
             </label>
@@ -143,7 +145,7 @@ function SourceSwitchForm({ mode, group, sources: allSources, sessions, initialS
 
       <InlineNotice tone={group.pendingCommandCount > 0 ? 'warning' : 'info'}>
         <strong>{mode === 'session' ? `将当前 Session 的 ${group.id} 整组点位切换到所选来源。` : `默认源只影响之后新激活的 Session。`}</strong>
-        <details className="selection-rules"><summary>查看切换规则</summary><p>{mode === 'session' ? '不是单点切换，也不会改变其他逻辑组或其他 Session；选中来源的质量和源时间戳会原样保留。' : `现有 Session 和其他组保持不变。`}</p><p>执行中命令固定在原来源，待处理期间拒绝切换；离线来源不会触发自动故障转移。</p><p>中央计算始终按各组默认源计算，不跟随 Session 独立选源。</p></details>
+        <details className="selection-rules"><summary>查看切换规则</summary><p>{mode === 'session' ? '不是单点切换，也不会改变其他逻辑组或其他 Session；选中来源的质量和源时间戳会原样保留。' : `现有 Session 和其他组保持不变。`}</p><p>执行中命令固定在原来源，待处理期间拒绝切换；自动切源默认关闭，仅在已启用组自动切源或默认源自动切换策略且满足条件时触发。</p><p>中央计算始终按各组默认源计算，不跟随 Session 独立选源。</p></details>
       </InlineNotice>
       {mode === 'session' && !session ? <InlineNotice tone="warning"><p>原目标 Session 已结束，本次操作已禁用；不会自动切换到其他 Session。</p></InlineNotice> : null}
       {staleSelection && !unavailable ? <InlineNotice tone="warning"><p>该逻辑组的选源版本已变化。请关闭后重新打开弹窗，核对最新路由再提交，不会覆盖其他操作。</p></InlineNotice> : null}

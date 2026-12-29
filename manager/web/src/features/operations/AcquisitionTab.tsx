@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { FileText, RefreshCw } from 'lucide-react';
 import { useAcquisitionMutation, useAcquisitionStatus, useDeviceVersionMutation, type AcquisitionDevice, type AcquisitionPort, type OperationsTarget } from '../../api/operations';
 import type { ModuleType } from '../../api/types';
 import { ErrorState, EmptyState, LoadingState } from '../../components/PageState';
@@ -10,11 +10,11 @@ import { formatDateTime } from '../../lib/format';
 import { humanizeTechnicalMessage } from '../../lib/labels';
 import { operationFailure } from './shared';
 
-interface Props { target: OperationsTarget; writable: boolean; stationVersions: boolean; onBusyChange: (busy: boolean) => void; onDialogChange: (open: boolean) => void }
+interface Props { target: OperationsTarget; writable: boolean; stationVersions: boolean; onBusyChange: (busy: boolean) => void; onDialogChange: (open: boolean) => void; onOpenCsvConfig?: () => void }
 // stationRevision is the version configuration the operator reviewed when opening the dialog; it is the CAS value sent.
 interface VersionTarget { port: AcquisitionPort; device: AcquisitionDevice; action: 'type' | 'query'; moduleType: ModuleType; stationRevision: string }
 
-export function AcquisitionTab({ target, writable, stationVersions, onBusyChange, onDialogChange }: Props) {
+export function AcquisitionTab({ target, writable, stationVersions, onBusyChange, onDialogChange, onOpenCsvConfig }: Props) {
   const [pollUntil, setPollUntil] = useState(0);
   const query = useAcquisitionStatus(target, pollUntil > 0);
   const mutation = useAcquisitionMutation(target);
@@ -83,8 +83,21 @@ export function AcquisitionTab({ target, writable, stationVersions, onBusyChange
   };
 
   return <div className="operations-tab-content">
-    <InlineNotice><p>这里控制此下级的物理采集，不是 OPC Session 选源。关闭串口会停止该串口全部站的采集并释放串口；站点停读只停止数据采集，不禁止控制命令。</p></InlineNotice>
-    <div className="operations-toolbar"><span className="operations-muted">配置目标、已应用状态与实际通信分别显示</span><button className="button button-secondary button-small" type="button" disabled={query.isFetching} onClick={() => void query.refetch()}><RefreshCw size={15} aria-hidden="true" />刷新实际状态</button></div>
+    <InlineNotice>
+      <p>这里控制此下级的物理采集，不是 OPC Session 选源。关闭串口会停止该串口全部站的采集并释放串口；站点停读只停止数据采集，不禁止控制命令。</p>
+      <p>提示：串口停用与站点停读状态会持久化保存，重启下级后仍保持停用；若在 <code>rcd*.csv</code> 中修改了串口路径（<code>com</code>）或站点号（<code>device_id</code>），对应条目的停用状态会被重置为默认启用。</p>
+    </InlineNotice>
+    <div className="operations-toolbar">
+      <span className="operations-muted">配置目标、已应用状态与实际通信分别显示</span>
+      <div className="operations-editor-actions">
+        {onOpenCsvConfig ? (
+          <button className="button button-outline button-small" type="button" disabled={busy} onClick={onOpenCsvConfig}>
+            <FileText size={15} aria-hidden="true" />前往配置查看 rcd*.csv
+          </button>
+        ) : null}
+        <button className="button button-secondary button-small" type="button" disabled={query.isFetching} onClick={() => void query.refetch()}><RefreshCw size={15} aria-hidden="true" />刷新实际状态</button>
+      </div>
+    </div>
     {message ? messageTone === 'warning' ? <InlineNotice tone="warning"><p role="status">{message}</p></InlineNotice> : messageTone === 'error' ? <InlineNotice tone="error"><p role="alert">{message}</p></InlineNotice> : <div className="success-banner" role="status">{message}</div> : null}
     {mutation.error ? <div className="top-error" role="alert">{operationFailure(mutation.error)}</div> : null}
     {versionMutation.error ? <div className="top-error" role="alert">{operationFailure(versionMutation.error)}</div> : null}
@@ -110,13 +123,13 @@ export function AcquisitionTab({ target, writable, stationVersions, onBusyChange
         </tr>)}</tbody></table></div> : <p className="operations-muted">此串口没有配置站点。</p>}
       </section>)}
     </> : null}
-    <Modal open={Boolean(closing)} title="确认关闭物理串口" description="此操作影响所有使用该下级串口的站点和上级客户端，不仅是当前 Session。" onClose={() => !mutation.isPending && setClosing(undefined)} footer={<><button className="button button-secondary" type="button" disabled={mutation.isPending} onClick={() => setClosing(undefined)}>取消</button><button className="button button-danger" type="button" disabled={!confirmed || disabled || !closing || closing.revision !== snapshot?.revision} onClick={() => closing && apply({ revision: closing.revision, portId: closing.port.port_id, enabled: false })}>{mutation.isPending ? '正在提交…' : '确认关闭串口'}</button></>}>
+    <Modal open={Boolean(closing)} tone="danger" title="确认关闭物理串口" description="此操作影响所有使用该下级串口的站点和上级客户端，不仅是当前 Session。" onClose={() => !mutation.isPending && setClosing(undefined)} footer={<><button className="button button-secondary" type="button" disabled={mutation.isPending} onClick={() => setClosing(undefined)}>取消</button><button className="button button-danger" type="button" disabled={!confirmed || disabled || !closing || closing.revision !== snapshot?.revision} onClick={() => closing && apply({ revision: closing.revision, portId: closing.port.port_id, enabled: false })}>{mutation.isPending ? '正在提交…' : '确认关闭串口'}</button></>}>
       <p>串口：<strong>{closing?.port.port_name || closing?.port.port_id}</strong>；涉及 {closing?.port.devices.length ?? 0} 个站点。关闭后将释放该串口。</p>
       <label className="operations-check"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />我确认停止该串口全部站的采集并释放串口</label>
       {closing && closing.revision !== snapshot?.revision ? <p className="text-bad">状态版本已变化，请取消后重新核对。</p> : null}
       {mutation.error ? <p className="text-bad" role="alert">{operationFailure(mutation.error)}</p> : null}
     </Modal>
-    <Modal open={Boolean(versionTarget)} title={versionTarget?.action === 'query' ? '查询通信模块版本' : '设置通信模块类型'} description={`${versionTarget?.port.port_name || versionTarget?.port.port_id || ''} · ${versionTarget?.device.name || versionTarget?.device.device_id || ''}`} onClose={() => !versionMutation.isPending && setVersionTarget(undefined)} footer={<><button className="button button-secondary" type="button" disabled={versionMutation.isPending} onClick={() => setVersionTarget(undefined)}>取消</button><button className="button button-primary" type="button" disabled={disabled || !versionTarget || !versionConfirmed || !versionTarget.stationRevision || versionStale || Boolean(versionQueryBlockReason)} onClick={applyVersion}>{versionMutation.isPending ? '正在提交…' : versionTarget?.action === 'query' ? '确认查询' : '确认保存'}</button></>}>
+    <Modal open={Boolean(versionTarget)} tone={versionTarget?.action === 'query' || versionTarget?.moduleType === 'domestic' ? 'warning' : undefined} title={versionTarget?.action === 'query' ? '查询通信模块版本' : '设置通信模块类型'} description={`${versionTarget?.port.port_name || versionTarget?.port.port_id || ''} · ${versionTarget?.device.name || versionTarget?.device.device_id || ''}`} onClose={() => !versionMutation.isPending && setVersionTarget(undefined)} footer={<><button className="button button-secondary" type="button" disabled={versionMutation.isPending} onClick={() => setVersionTarget(undefined)}>取消</button><button className="button button-primary" type="button" disabled={disabled || !versionTarget || !versionConfirmed || !versionTarget.stationRevision || versionStale || Boolean(versionQueryBlockReason)} onClick={applyVersion}>{versionMutation.isPending ? '正在提交…' : versionTarget?.action === 'query' ? '确认查询' : '确认保存'}</button></>}>
       {versionTarget?.action === 'type' ? <label className="field"><span>模块类型</span><select value={versionTarget.moduleType} disabled={versionMutation.isPending} onChange={(event) => { setVersionConfirmed(false); setVersionTarget((current) => current ? { ...current, moduleType: event.target.value as ModuleType } : current); }}><option value="unknown">未配置（不查询）</option><option value="legacy_russian">俄供原模块（不查询）</option><option value="domestic">国产自研模块</option></select></label> : null}
       <InlineNotice tone="warning">{versionTarget?.action === 'query' || versionTarget?.moduleType === 'domestic' ? '下级将使用现场物理串口发送版本请求，同一串口不会并发。' : '未知和俄供类型不会发送版本查询。'}</InlineNotice>
       {versionStale ? <p className="text-bad">站点版本配置已变化，请取消后重新核对。</p> : null}

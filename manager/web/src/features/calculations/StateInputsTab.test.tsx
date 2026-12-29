@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as client from '../../api/client';
 import { calculationApi } from '../../api/calculations';
@@ -115,4 +115,86 @@ it('does not recreate a binding removed from the newer draft when an old row is 
  expect(screen.getByText('该状态输入已从草稿移除，请刷新列表后再编辑。')).toBeInTheDocument();
  expect(screen.queryByLabelText('变量名')).not.toBeInTheDocument();
  expect(calls.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+});
+
+it('decodes state input status_code with severity styling instead of hardcoding BadConfigurationError', async () => {
+ vi.spyOn(client.api, 'groups').mockResolvedValue([]);
+ vi.spyOn(client.api, 'sources').mockResolvedValue([]);
+ vi.spyOn(calculationApi, 'draft').mockResolvedValue({ revision: 1, content: '', valid: true, hash: '', problems: [] });
+ vi.spyOn(client, 'request').mockImplementation(async (path) => path.includes('limit=500')
+  ? { items: [], total: 0, revision: 1 }
+  : {
+   items: [
+    { name: 'S_GOOD', mode: 'fixed', targets: [], value: 1, state_text: '通信正常', status_code: 0 },
+    { name: 'S_NOCOMM', mode: 'fixed', targets: [], value: 5, state_text: '下级离线', status_code: 0x80310000 },
+    { name: 'S_UNCERTAIN', mode: 'fixed', targets: [], value: 0, state_text: '未知或过期', status_code: 0x40000000 },
+   ],
+   total: 3,
+   revision: 1,
+  });
+ const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+ render(<QueryClientProvider client={qc}><MemoryRouter><StateInputsTab /></MemoryRouter></QueryClientProvider>);
+ expect(await screen.findByText('正常（Good）')).toHaveClass('text-good');
+ expect(screen.getByText('通信中断（BadNoCommunication · 0x80310000）')).toHaveClass('text-bad');
+ expect(screen.getByText('质量不确定（Uncertain · 0x40000000）')).toHaveClass('text-warning');
+ expect(screen.queryByText(/BadConfigurationError/)).not.toBeInTheDocument();
+});
+
+it('syncs search input and query when URL state_q changes', async () => {
+ vi.spyOn(client.api, 'groups').mockResolvedValue([]);
+ vi.spyOn(client.api, 'sources').mockResolvedValue([]);
+ vi.spyOn(calculationApi, 'draft').mockResolvedValue({ revision: 1, content: '', valid: true, hash: '', problems: [] });
+ const calls = vi.spyOn(client, 'request').mockResolvedValue({ items: [], total: 0, revision: 1 });
+ function UrlSyncHarness() {
+  const navigate = useNavigate();
+  return <><button type="button" onClick={() => navigate('?tab=state-inputs&state_q=NEXT_STATE')}>切换URL</button><StateInputsTab /></>;
+ }
+ const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+ render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/calculations?tab=state-inputs&state_q=INIT_STATE']}><UrlSyncHarness /></MemoryRouter></QueryClientProvider>);
+ expect(screen.getByLabelText('搜索状态变量')).toHaveValue('INIT_STATE');
+ await waitFor(() => expect(calls).toHaveBeenCalledWith(expect.stringContaining('q=INIT_STATE'), expect.anything()));
+ await userEvent.setup().click(screen.getByRole('button', { name: '切换URL' }));
+ expect(screen.getByLabelText('搜索状态变量')).toHaveValue('NEXT_STATE');
+ await waitFor(() => expect(calls).toHaveBeenCalledWith(expect.stringContaining('q=NEXT_STATE'), expect.anything()));
+});
+
+it('uses ConfirmModal instead of window.confirm when deleting a state input from draft', async () => {
+ vi.spyOn(client.api, 'groups').mockResolvedValue([]);
+ vi.spyOn(client.api, 'sources').mockResolvedValue([{ id: 'a', name: '来源 A', groupId: 'g' } as never]);
+ vi.spyOn(calculationApi, 'draft').mockResolvedValue({ revision: 4, content: '', valid: true, hash: '', problems: [] });
+ const binding = { name: 'STATE_DEL', mode: 'fixed' as const, targets: [{ source_id: 'a', port_id: 'COM1', device_id: '11' }] };
+ const calls = vi.spyOn(client, 'request').mockImplementation(async (path, init) => {
+  if (path.includes('state-input-candidates')) return { items: [{ ...binding.targets[0], device_name: '站点11' }], total: 1 };
+  if (init?.method === 'PUT') return { valid: true };
+  return { items: [{ ...binding, value: 1, state_text: '通信正常', status_code: 0 }], total: 1, revision: 4 };
+ });
+ const confirmSpy = vi.spyOn(window, 'confirm');
+ const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+ render(<QueryClientProvider client={qc}><MemoryRouter><StateInputsTab /></MemoryRouter></QueryClientProvider>);
+ const user = userEvent.setup();
+ await user.selectOptions(screen.getByLabelText('配置视图'), 'draft');
+ const editButton = await screen.findByRole('button', { name: '编辑' });
+ await waitFor(() => expect(editButton).toBeEnabled());
+ await user.click(editButton);
+ await user.click(screen.getByRole('checkbox'));
+ await user.click(screen.getByRole('button', { name: '从草稿删除' }));
+ expect(confirmSpy).not.toHaveBeenCalled();
+ await user.click(screen.getByRole('button', { name: '确认删除' }));
+ await waitFor(() => expect(calls.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true));
+ const saved = calls.mock.calls.find(([, init]) => init?.method === 'PUT')!;
+ expect(JSON.parse(String(saved[1]?.body)).state_inputs).toEqual([]);
+});
+
+it('clears the active state input search query immediately when clicking FilterBar clear button', async () => {
+ vi.spyOn(client.api, 'groups').mockResolvedValue([]);
+ vi.spyOn(client.api, 'sources').mockResolvedValue([]);
+ vi.spyOn(calculationApi, 'draft').mockResolvedValue({ revision: 1, content: '', valid: true, hash: '', problems: [] });
+ const calls = vi.spyOn(client, 'request').mockResolvedValue({ items: [], total: 0, revision: 1 });
+ const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+ render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/calculations?tab=state-inputs&state_q=ALARM_1']}><StateInputsTab /></MemoryRouter></QueryClientProvider>);
+ await waitFor(() => expect(calls).toHaveBeenCalledWith(expect.stringContaining('q=ALARM_1'), expect.anything()));
+ const user = userEvent.setup();
+ await user.click(screen.getByRole('button', { name: '清除搜索' }));
+ expect(screen.getByLabelText('搜索状态变量')).toHaveValue('');
+ await waitFor(() => expect(calls).toHaveBeenCalledWith(expect.stringContaining('q=&'), expect.anything()));
 });

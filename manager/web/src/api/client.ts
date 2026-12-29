@@ -40,10 +40,56 @@ import type {
   SystemInfo,
   UaSession,
 } from './types';
+import { downloadBlob } from '../lib/download';
 import { getOperatorName } from '../lib/operator';
 
 export const API_BASE = '/api/v1';
 export const isMockMode = import.meta.env.VITE_API_MODE === 'mock';
+
+export interface SourceProbeDraftInput {
+  sourceId?: string;
+  endpoint: string;
+  securityPolicy?: string;
+  securityMode?: string;
+  username?: string;
+  password?: string;
+  clearPassword?: boolean;
+}
+
+export interface FleetComponentStatus {
+  component: string;
+  state: string;
+  running_build?: { version?: string };
+  disk_build?: { version?: string };
+  running_sha256?: string;
+  disk_sha256?: string;
+}
+
+export interface FleetSourceStatus {
+  source_id: string;
+  device_id: string;
+  platform_url?: string;
+  applied_at?: string;
+  error?: string;
+  machine?: {
+    name: string;
+    address: string;
+    agent_url: string;
+    opc_endpoint: string;
+    active_operation_id?: string;
+    last_success_at?: string;
+    components?: FleetComponentStatus[];
+  };
+}
+
+export interface FleetStatusResponse {
+  enabled: boolean;
+  platform_url: string;
+  last_sync_at?: string;
+  last_attempt_at?: string;
+  error?: string;
+  sources: FleetSourceStatus[];
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -100,6 +146,76 @@ async function parseResponse(response: Response): Promise<unknown> {
   return text ? { message: text } : undefined;
 }
 
+function encodeOperatorHeader(value: string): string {
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    return encodeURIComponent(value.replace(/[\uD800-\uDFFF]/g, ''));
+  }
+}
+
+function buildApiError(status: number, body: unknown): ApiError {
+  const envelope = body && typeof body === 'object' ? (body as { error?: ApiFailure }) : {};
+  const failure = envelope.error ?? (body && typeof body === 'object' ? (body as ApiFailure) : {});
+  if (failure.code === 'login_required') window.dispatchEvent(new Event('rcd-auth-expired'));
+  else if (failure.code === 'password_change_required') window.dispatchEvent(new Event('rcd-auth-password-change-required'));
+  if (!failure.detail && failure.details !== undefined && failure.details !== null) {
+    failure.detail = typeof failure.details === 'string' ? failure.details : JSON.stringify(failure.details);
+  }
+  return new ApiError(status, failure, `管理 API 返回 ${status}`);
+}
+
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(header);
+  if (utf8Match) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim());
+      if (decoded) return decoded;
+    } catch {
+      // Fall through to quoted/plain filename parameters.
+    }
+  }
+  const quotedMatch = /filename\s*=\s*"([^"\r\n]+)"/i.exec(header);
+  if (quotedMatch?.[1].trim()) return quotedMatch[1].trim();
+  const plainMatch = /filename\s*=\s*([^;\r\n]+)/i.exec(header);
+  if (plainMatch?.[1].trim()) return plainMatch[1].trim();
+  return fallback;
+}
+
+export async function downloadFromApi(path: string, fallbackName: string): Promise<void> {
+  if (isMockMode) {
+    const { mockRequest } = await import('./mock');
+    const data = await mockRequest(path, { method: 'GET' });
+    const content = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    downloadBlob(fallbackName, new Blob([content], { type: 'application/octet-stream' }));
+    return;
+  }
+
+  let response: Response;
+  try {
+    const operator = getOperatorName();
+    response = await fetch(`${API_BASE}${path}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        ...(operator ? { 'X-RCD-Operator': encodeOperatorHeader(operator) } : {}),
+      },
+    });
+  } catch (error) {
+    throw new ApiError(0, { message: '无法连接管理 API', detail: error instanceof Error ? error.message : undefined }, '无法连接管理 API');
+  }
+
+  if (!response.ok) {
+    const body = await parseResponse(response);
+    throw buildApiError(response.status, body);
+  }
+
+  const filename = filenameFromDisposition(response.headers.get('content-disposition'), fallbackName);
+  const blob = await response.blob();
+  downloadBlob(filename, blob);
+}
+
 export async function request(path: string, init: RequestInit = {}): Promise<unknown> {
   if (isMockMode) {
     const { mockRequest } = await import('./mock');
@@ -114,7 +230,7 @@ export async function request(path: string, init: RequestInit = {}): Promise<unk
       credentials: 'same-origin',
       headers: {
         Accept: 'application/json',
-        ...(operator ? { 'X-RCD-Operator': operator } : {}),
+        ...(operator ? { 'X-RCD-Operator': encodeOperatorHeader(operator) } : {}),
         ...(init.body ? { 'Content-Type': 'application/json', 'X-RCD-Request': 'web' } : {}),
         ...init.headers,
       },
@@ -126,13 +242,7 @@ export async function request(path: string, init: RequestInit = {}): Promise<unk
 
   const body = await parseResponse(response);
   if (!response.ok) {
-    const envelope = body && typeof body === 'object' ? (body as { error?: ApiFailure }) : {};
-    const failure = envelope.error ?? (body && typeof body === 'object' ? (body as ApiFailure) : {});
-    if (failure.code === 'login_required' || failure.code === 'password_change_required') window.dispatchEvent(new Event('rcd-auth-expired'));
-    if (!failure.detail && failure.details !== undefined) {
-      failure.detail = typeof failure.details === 'string' ? failure.details : JSON.stringify(failure.details);
-    }
-    throw new ApiError(response.status, failure, `管理 API 返回 ${response.status}`);
+    throw buildApiError(response.status, body);
   }
   return body;
 }
@@ -188,6 +298,28 @@ export const api = {
 
   async probeSource(sourceId: string): Promise<SourceProbeResult> {
     return normalizeSourceProbe(await request(`/sources/${encodeSegment(sourceId)}/probe`, { method: 'POST' }));
+  },
+
+  async probeSourceDraft(input: SourceProbeDraftInput): Promise<SourceProbeResult> {
+    const body: Record<string, unknown> = {
+      endpoint: input.endpoint.trim(),
+      security_policy: input.securityPolicy ?? 'None',
+      security_mode: input.securityMode ?? 'None',
+    };
+    const sourceId = input.sourceId?.trim();
+    if (sourceId) body.source_id = sourceId;
+    const username = input.username?.trim();
+    if (username) body.username = username;
+    if (input.clearPassword) {
+      body.password = '';
+    } else if (input.password !== undefined) {
+      body.password = input.password;
+    }
+    return normalizeSourceProbe(await request('/sources/probe', { method: 'POST', body: JSON.stringify(body) }));
+  },
+
+  async fleetStatus(signal?: AbortSignal): Promise<FleetStatusResponse> {
+    return await request('/fleet', { signal }) as FleetStatusResponse;
   },
 
   async sourceTopology(sourceId: string): Promise<SourceTopology> {

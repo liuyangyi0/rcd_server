@@ -41,8 +41,13 @@ function text(value: unknown, fallback = ''): string {
 
 function number(value: unknown, fallback = 0): number {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
 }
 
 function bool(value: unknown, fallback = false): boolean {
@@ -323,8 +328,8 @@ export function normalizeDeviceVersion(payload: unknown): DeviceVersion {
 }
 
 function rawVersionValue(value: unknown): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  return number(value);
+  const parsed = number(value, Number.NaN);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 export function normalizeDeviceVersionPage(payload: unknown): DeviceVersionPage {
@@ -597,6 +602,7 @@ export function normalizePage<T>(payload: unknown, mapper: (item: unknown) => T)
 }
 
 function statusCodeName(value: unknown): string {
+  if (value === null || value === undefined || typeof value === 'boolean') return 'Unknown';
   const code = number(value, -1);
   const names = new Map<number, string>([
     [0x00000000, 'Good'], [0x80310000, 'BadNoCommunication'], [0x80320000, 'BadWaitingForInitialData'],
@@ -605,6 +611,6 @@ function statusCodeName(value: unknown): string {
   ]);
   if (names.has(code)) return names.get(code) as string;
   if (code >= 0) return `0x${code.toString(16).padStart(8, '0').toUpperCase()}`;
-  const asText = text(value);
+  const asText = text(value).trim();
   return asText || 'Unknown';
 }

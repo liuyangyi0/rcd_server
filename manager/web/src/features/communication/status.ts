@@ -1,4 +1,5 @@
 import type { CommunicationPoint, CommunicationPort } from '../../api/communication';
+import type { HealthState } from '../../api/types';
 
 const labels: Record<string, string> = {
   Disabled: '已停用',
@@ -37,10 +38,32 @@ const labels: Record<string, string> = {
   space: 'S 固定0',
 };
 export const label = (value: string) => labels[value] || value || '—';
-function candidateReady(port: CommunicationPort) {
+
+export function receiveStateTone(state: string): HealthState {
+  if (state === 'Open') return 'good';
+  if (state === 'Waiting' || state === 'Reconnecting') return 'warning';
+  if (state === 'OpenFailed' || state === 'Disconnected') return 'bad';
+  return 'unknown';
+}
+
+export function frameStateTone(state: string): HealthState {
+  if (state === 'decoded' || state === 'complete') return 'good';
+  if (state === 'writing' || state === 'draining' || state === 'fragment') return 'warning';
+  if (state === 'decode_error' || state === 'envelope_error' || state === 'uncertain') return 'bad';
+  return 'unknown';
+}
+
+export function transmitStateTone(state: string, txResultUnknown: boolean): HealthState {
+  if (txResultUnknown || state === 'uncertain') return 'bad';
+  if (state === 'complete') return 'good';
+  if (state === 'writing' || state === 'draining') return 'warning';
+  return 'unknown';
+}
+
+export function candidateReady(port: CommunicationPort): boolean {
   const tx = port.transmit;
-  return port.enabled && tx?.transmit_enabled && tx.send_ready && !tx.tx_result_unknown &&
-    tx.transmit_state !== 'uncertain' && tx.send_wait_reason !== 'maintenance';
+  return Boolean(port.enabled && tx?.transmit_enabled && tx.send_ready && !tx.tx_result_unknown &&
+    tx.transmit_state !== 'uncertain' && tx.send_wait_reason !== 'maintenance');
 }
 
 // change_pending compares the current candidate bytes with the last completed

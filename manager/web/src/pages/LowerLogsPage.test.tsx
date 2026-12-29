@@ -184,15 +184,73 @@ it('refresh advances the rolling time window and invalid custom times do not fet
   await waitFor(() => expect(screen.getByRole('button', { name: '刷新' })).toBeEnabled());
   const queries = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/lower-logs?')).map(([url]) => new URL(String(url), 'http://localhost'));
   await waitFor(() => expect(queries().length).toBeGreaterThan(0));
-  expect(queries().at(-1)?.searchParams.get('to')).toBe('2026-09-19T02:00:00.000Z');
+  expect(queries()[queries().length - 1]?.searchParams.get('to')).toBe('2026-09-19T02:00:00.000Z');
   vi.setSystemTime(new Date('2026-09-19T03:00:00Z'));
   await user.click(screen.getByRole('button', { name: '刷新' }));
-  await waitFor(() => expect(queries().at(-1)?.searchParams.get('to')).toBe('2026-09-19T03:00:00.000Z'));
+  await waitFor(() => expect(queries()[queries().length - 1]?.searchParams.get('to')).toBe('2026-09-19T03:00:00.000Z'));
   view.unmount(); fetchMock.mockClear();
   render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/lower-logs?source=lower-a&range=custom&from=2026-09-19T04:00:00Z&to=2026-09-19T03:00:00Z']}><LowerLogsPage /></MemoryRouter></QueryClientProvider>);
   expect(screen.getByText('请调整查询时间')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: '刷新' })).toBeDisabled();
   expect(queries()).toHaveLength(0);
+});
+
+it('links directly from header to the selected source raw file logs', async () => {
+  vi.spyOn(api, 'sources').mockResolvedValue([source]);
+  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(json({ items: [], total: 0, limit: 100, offset: 0, push_state: 'stored', ports: [] }))));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/lower-logs?source=lower-a']}><LowerLogsPage /></MemoryRouter></QueryClientProvider>);
+  expect(await screen.findByRole('link', { name: '原始文件日志' })).toHaveAttribute('href', '/sources?operations=lower-a&tab=logs');
+});
+
+it('counts page-level errors on raw items, toggles level filter, and expands detail with HTTP execCommand copy fallback', async () => {
+  vi.spyOn(api, 'sources').mockResolvedValue([source]);
+  const fetchMock = vi.fn((url: string) => {
+    if (String(url).includes('/lower-logs?')) {
+      return Promise.resolve(json({
+        items: [
+          {
+            source_id: source.id, boot_id: 'boot-1', sequence: 10,
+            timestamp: '2026-11-01T01:01:00Z', received_at: '2026-11-01T01:01:01Z',
+            level: 'ERROR', component: 'serial_io', port_id: 'ttyWCH4', device_id: '13',
+            message: '读取超时', fields: { err: 'timeout' },
+          },
+          {
+            source_id: source.id, boot_id: 'boot-1', sequence: 9,
+            timestamp: '2026-11-01T01:00:30Z', received_at: '2026-11-01T01:00:31Z',
+            level: 'ERROR', component: 'serial_io', port_id: 'ttyWCH4', device_id: '13',
+            message: '读取超时', fields: { err: 'timeout' },
+          },
+        ],
+        total: 2, limit: 100, offset: 0, push_state: 'recent',
+      }));
+    }
+    return Promise.resolve(json({ source_id: source.id, source_revision: 1, features: [], ports: [] }));
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const user = userEvent.setup();
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/lower-logs?source=lower-a&range=all']}><LowerLogsPage /></MemoryRouter></QueryClientProvider>);
+
+  const errorPill = await screen.findByRole('button', { name: '本页 ERROR 2' });
+  expect(screen.queryByRole('button', { name: /^本页 WARN/ })).toBeNull();
+  await user.click(errorPill);
+  await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('level=ERROR'))).toBe(true));
+
+  await user.click(await screen.findByRole('button', { name: '结构化字段 (1)' }));
+  expect(screen.getByText(/boot boot-1/)).toBeInTheDocument();
+  expect(screen.getByText(/"err": "timeout"/)).toBeInTheDocument();
+
+  vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(new Error('insecure context'));
+  const execCommand = vi.fn(() => true);
+  Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand });
+  try {
+    await user.click(screen.getByRole('button', { name: '复制' }));
+    expect(await screen.findByText('已复制')).toBeInTheDocument();
+    expect(execCommand).toHaveBeenCalledWith('copy');
+  } finally {
+    Reflect.deleteProperty(document, 'execCommand');
+  }
 });
 
 function json(body: unknown, status = 200) {

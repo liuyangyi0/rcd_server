@@ -1,6 +1,8 @@
 .process-maintenance-notice {
   margin-block: 12px;
   min-width: 0;
+  color: var(--ink-2, #334155);
+  font-size: 12px;
 }
 
 .process-maintenance-notice .inline-notice > div,
@@ -10,4 +12,5 @@
 
 .process-maintenance-notice dd {
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }

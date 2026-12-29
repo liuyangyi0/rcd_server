@@ -1,0 +1,390 @@
+/* Device Versions Page — Scoped Page Styles (Chrome 102 Safe, 400/500/700) */
+
+.device-versions-page .version-guard-pill {
+  font-weight: 500;
+}
+
+/* Unified Single-Row Summary Area: 7 KPI Quick-Filter Buttons + Lower Software Versions */
+.device-versions-page .device-version-summary-area {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(248px, 310px);
+  gap: 0;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.device-versions-page .device-version-summary {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+.device-versions-page .version-kpi-cell {
+  min-height: 58px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 6px 10px;
+  border: 0;
+  border-right: 1px solid var(--border);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.device-versions-page .version-kpi-cell:last-child {
+  border-right: 0;
+}
+
+.device-versions-page .version-kpi-cell:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.device-versions-page .version-kpi-cell:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.device-versions-page .version-kpi-cell:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.device-versions-page .version-kpi-cell.is-active {
+  background: var(--accent-soft);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.device-versions-page .version-kpi-cell span {
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.device-versions-page .version-kpi-cell strong {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 17px;
+  line-height: 1.25;
+  font-weight: 700;
+  color: var(--ink-1);
+}
+
+.device-versions-page .version-kpi-cell[data-tone="warning"] {
+  background: var(--warn-bg);
+  box-shadow: inset 0 2px 0 var(--warn-dot);
+}
+
+.device-versions-page .version-kpi-cell[data-tone="warning"] strong {
+  color: var(--warn-text);
+}
+
+.device-versions-page .version-kpi-cell[data-tone="bad"] {
+  background: var(--bad-bg);
+  box-shadow: inset 0 2px 0 var(--bad-dot);
+}
+
+.device-versions-page .version-kpi-cell[data-tone="bad"] strong {
+  color: var(--bad-text);
+}
+
+.device-versions-page .lower-software-summary {
+  max-height: 76px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-chrome);
+}
+
+.device-versions-page .lower-software-heading {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.device-versions-page .lower-software-heading > span {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-1);
+}
+
+.device-versions-page .lower-software-heading > small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-3);
+}
+
+.device-versions-page .version-multi-badge {
+  min-height: 18px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+
+.device-versions-page .lower-software-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 7px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--ink-2);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.device-versions-page .lower-software-item strong,
+.device-versions-page .lower-software-item code {
+  font-family: var(--font-mono);
+}
+
+.device-versions-page .lower-software-item strong {
+  color: var(--ink-1);
+  font-weight: 700;
+}
+
+/* FilterBar Single-Row Lock at 1366px */
+.device-versions-page .device-version-toolbar .filter-bar-search {
+  flex: 1 1 200px;
+  min-width: 185px;
+  max-width: 280px;
+}
+
+.device-versions-page .device-version-toolbar .filter-bar-fields {
+  gap: 6px;
+}
+
+.device-versions-page .device-version-toolbar .inline-field select {
+  min-width: 92px;
+  max-width: 124px;
+}
+
+/* Integrated Table Panel Head: Batch Controls + Snapshot Status */
+.device-versions-page .device-version-panel-head {
+  min-height: 40px;
+  padding: 6px 12px;
+  gap: 6px 12px;
+}
+
+.device-versions-page .device-version-panel-head.is-selecting {
+  background: var(--accent-soft);
+  border-bottom-color: var(--accent-border);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.device-versions-page .device-version-batch-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.device-versions-page .device-version-batch-group strong {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--ink-1);
+}
+
+.device-versions-page .version-snapshot-meta {
+  margin: 0 0 0 auto;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.device-versions-page .version-snapshot-meta.text-warning {
+  flex: 1 0 100%;
+  margin-left: 0;
+  font-weight: 500;
+}
+
+/* Rebalanced 8-Column Table (Flexible Actions Column) */
+.device-versions-page .device-version-table .selection-column {
+  width: 36px;
+  padding: 7px 4px 7px 10px;
+}
+
+.device-versions-page .device-version-table th:nth-child(2) { width: 12%; }
+.device-versions-page .device-version-table th:nth-child(3) { width: 14%; }
+.device-versions-page .device-version-table th:nth-child(4) { width: 13%; }
+.device-versions-page .device-version-table th:nth-child(5) { width: 17%; }
+.device-versions-page .device-version-table th:nth-child(6) { width: 15%; }
+.device-versions-page .device-version-table th:nth-child(7) { width: 12%; }
+
+.device-versions-page .device-version-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.device-versions-page .version-type-configured {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.device-versions-page .version-pair {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+}
+
+.device-versions-page .version-pair + .version-pair {
+  margin-top: 3px;
+}
+
+.device-versions-page .version-pair > b {
+  width: 28px;
+  flex: 0 0 28px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-3);
+}
+
+.device-versions-page .version-pair > strong {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-1);
+}
+
+.device-versions-page .version-raw {
+  display: inline;
+  margin-top: 0;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--neutral-bg);
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.device-versions-page .version-payload {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-versions-page .version-mismatch-tag {
+  color: var(--bad-text);
+  font-weight: 700;
+}
+
+/* Static Shape Redundancy for Warning/Bad Badges */
+.device-versions-page .status-warning .status-badge-dot {
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+
+.device-versions-page .status-bad .status-badge-dot {
+  border-radius: 2px;
+}
+
+/* Chrome 102 & Mobile Safe 3px Row Alert Bar (No ::before Collision) */
+.device-versions-page .device-version-table .health-row-warning td:first-child::before,
+.device-versions-page .device-version-table .health-row-bad td:first-child::before {
+  display: none;
+}
+
+.device-versions-page .device-version-table .health-row-warning td:first-child {
+  box-shadow: inset 3px 0 0 var(--warn-dot);
+  padding-left: 10px;
+}
+
+.device-versions-page .device-version-table .health-row-bad td:first-child {
+  box-shadow: inset 3px 0 0 var(--bad-dot);
+  padding-left: 10px;
+}
+
+.device-versions-page .device-version-table .selected-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* Responsive Breakpoints */
+@media (max-width: 1220px) {
+  .device-versions-page .device-version-summary-area {
+    grid-template-columns: 1fr;
+  }
+
+  .device-versions-page .lower-software-summary {
+    max-height: none;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 1180px) {
+  .device-versions-page .device-version-summary {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .device-versions-page .device-version-summary .version-kpi-cell:nth-child(4) {
+    border-right: 0;
+  }
+
+  .device-versions-page .device-version-summary .version-kpi-cell:nth-child(n + 5) {
+    border-top: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 820px) {
+  .device-versions-page .device-version-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .device-versions-page .device-version-summary .version-kpi-cell:nth-child(odd) {
+    border-right: 1px solid var(--border);
+  }
+
+  .device-versions-page .device-version-summary .version-kpi-cell:nth-child(even) {
+    border-right: 0;
+  }
+
+  .device-versions-page .device-version-summary .version-kpi-cell:nth-child(n + 3) {
+    border-top: 1px solid var(--border);
+  }
+
+  .device-versions-page .device-version-table .selection-column {
+    width: 100%;
+  }
+
+  .device-versions-page .device-version-table .health-row-warning {
+    box-shadow: inset 3px 0 0 var(--warn-dot);
+  }
+
+  .device-versions-page .device-version-table .health-row-bad {
+    box-shadow: inset 3px 0 0 var(--bad-dot);
+  }
+
+  .device-versions-page .device-version-table .health-row-warning td:first-child,
+  .device-versions-page .device-version-table .health-row-bad td:first-child {
+    box-shadow: none;
+  }
+}

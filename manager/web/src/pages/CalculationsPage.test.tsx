@@ -103,8 +103,11 @@ describe('calculation center', () => {
     await user.click(screen.getByRole('button', { name: '保存草稿' }));
     await waitFor(() => expect(save).toHaveBeenCalledWith(10, '# my unsaved edit\n'));
     expect(screen.getByRole('textbox', { name: /中央计算 TOML/ })).toHaveValue('# my unsaved edit\n');
-    fetchDraft.mockResolvedValue(latest); vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    fetchDraft.mockResolvedValue(latest);
     await user.click(screen.getByRole('button', { name: '重新载入服务器草稿' }));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '确认重新载入' }));
     await waitFor(() => expect(screen.getByRole('textbox', { name: /中央计算 TOML/ })).toHaveValue('# another editor\n'));
     expect(screen.getByRole('button', { name: '保存草稿' })).toBeDisabled();
   });
@@ -200,5 +203,54 @@ describe('calculation center', () => {
     expect(screen.getByText('尚未确认当前活动版本，暂不能恢复历史版本。')).toBeInTheDocument();
     await act(async () => pending.resolve({ routingMode: 'DefaultSources', activeRevision: 0, configHash: '', ruleCount: 0, goodCount: 0, badCount: 0, defaultRouteRevision: 0, lastEvaluationDurationMs: 0, pendingRestart: false }));
     expect(await screen.findByRole('button', { name: '复制并激活历史版本' })).toBeEnabled();
+  });
+
+  it('updates displayed draft byte size continuously while typing after becoming dirty and describes auto-switch accurately', async () => {
+    vi.spyOn(api, 'sources').mockResolvedValue([]);
+    vi.spyOn(calculationApi, 'draft').mockResolvedValue({ revision: 1, content: '# small\n', valid: true, hash: '', problems: [] });
+    setup('/calculations?tab=config');
+    expect(screen.getByText(/自动切源默认关闭，仅在已启用组自动切源且开启默认源自动切换策略时/)).toBeInTheDocument();
+    const editor = await screen.findByRole('textbox', { name: /中央计算 TOML/ });
+    expect(screen.getByText(/草稿 r1 · 1 KiB/)).toBeInTheDocument();
+    fireEvent.change(editor, { target: { value: '# first edit\n' } });
+    expect(screen.getByText(/草稿 r1 · 1 KiB · 未保存/)).toBeInTheDocument();
+    fireEvent.change(editor, { target: { value: 'a'.repeat(3072) } });
+    expect(screen.getByText(/草稿 r1 · 3 KiB · 未保存/)).toBeInTheDocument();
+  });
+
+  it('opens CodeDiffModal against baseline draft and uses ConfirmModal for deactivation instead of window.confirm', async () => {
+    vi.spyOn(api, 'sources').mockResolvedValue([]);
+    vi.spyOn(calculationApi, 'draft').mockResolvedValue({ revision: 5, content: '[[rules]]\nkks_calc="A"\nexpression="1"\n', valid: true, hash: 'h1', problems: [] });
+    const deactivate = vi.spyOn(calculationApi, 'deactivate').mockResolvedValue(undefined);
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    const user = setup('/calculations?tab=config', { activeRevision: 4 });
+    const editor = await screen.findByRole('textbox', { name: /中央计算 TOML/ });
+    fireEvent.change(editor, { target: { value: '[[rules]]\nkks_calc="A"\nexpression="2"\n' } });
+    await user.click(screen.getByRole('button', { name: /对比改动/ }));
+    expect(await screen.findByText('对比 calc.toml 改动')).toBeInTheDocument();
+    expect(screen.getByText('+1 行新增')).toBeInTheDocument();
+    expect(screen.getByText('-1 行删除')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+
+    await user.click(screen.getByRole('button', { name: '停用中央计算' }));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '确认停用' }));
+    await waitFor(() => expect(deactivate).toHaveBeenCalledWith(4));
+  });
+
+  it('renders short quality status badge alongside mono status detail code on abnormal calculation rows', async () => {
+    vi.spyOn(calculationApi, 'results').mockResolvedValue({
+      items: [
+        { nodeId: 'CALC_BAD', dataType: 'Double', expression: 'A + 1', value: 1, statusCode: 0x80310000, communicationInputs: ['A'], dependencyCount: 1, configRevision: 4, defaultRouteRevision: 9 },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    });
+    setup('/calculations', { badCount: 1, goodCount: 0, ruleCount: 1 });
+    const row = await screen.findByRole('row', { name: /CALC_BAD/ });
+    expect(row).toHaveClass('health-row-bad');
+    expect(row.querySelector('.status-badge.status-bad')).toHaveTextContent('通信中断');
+    expect(row.querySelector('.calc-quality-code')).toHaveTextContent('BadNoCommunication · 0x80310000');
   });
 });

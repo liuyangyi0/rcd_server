@@ -15,6 +15,9 @@ func TestValidateBundle(t *testing.T) {
 		{"empty index", fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}, false},
 		{"missing entry", fstest.MapFS{"index.html": {Data: []byte(`<div id="root"></div><script src="/assets/main.js"></script>`)}}, false},
 		{"missing style", fstest.MapFS{"index.html": {Data: []byte(`<div id="root"></div><script src="/assets/main.js"></script><link href="/assets/main.css">`)}, "assets/main.js": {Data: []byte("app()")}}, false},
+		{"missing icon", fstest.MapFS{"index.html": {Data: []byte(`<link rel="icon" href="/rcd.svg" /><div id="root"></div><script src="/assets/main.js"></script>`)}, "assets/main.js": {Data: []byte("app()")}}, false},
+		{"empty icon", fstest.MapFS{"index.html": {Data: []byte(`<link rel="icon" href="/rcd.svg" /><div id="root"></div><script src="/assets/main.js"></script>`)}, "assets/main.js": {Data: []byte("app()")}, "rcd.svg": {Data: []byte{}}}, false},
+		{"complete with icon", fstest.MapFS{"index.html": {Data: []byte(`<link rel="icon" href="/rcd.svg" /><div id="root"></div><script src="/assets/main.js"></script>`)}, "assets/main.js": {Data: []byte("app()")}, "rcd.svg": {Data: []byte("<svg/>")}}, true},
 		{"complete", fstest.MapFS{"index.html": {Data: []byte(`<div id="root"></div><script src="/assets/main.js"></script>`)}, "assets/main.js": {Data: []byte("app()")}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

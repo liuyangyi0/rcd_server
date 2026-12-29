@@ -8,6 +8,7 @@ export function DeleteConfirmModal({ open, title, subject, pending, error, onClo
       title={title}
       description={`即将删除 ${subject}`}
       width="small"
+      tone="danger"
       onClose={onClose}
       footer={
         <><button className="button button-secondary" type="button" onClick={onClose}>取消</button><button className="button button-danger" type="button" disabled={pending} onClick={onConfirm}>{pending ? '删除中…' : '确认删除'}</button></>

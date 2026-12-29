@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Group, Source } from '../../api/types';
+import { queryKeys, useSources } from '../../api/queries';
+import type { Group, Source, SourceTopology } from '../../api/types';
 import SourceTopologyDrawer from './SourceTopologyDrawer';
 
 const groups: Group[] = ['fallback', 'device-a', 'device-b'].map((id) => ({ id, name: id, defaultSourceId: '', selectionRevision: 1, sourceCount: 1, goodPoints: 0, badPoints: 0, totalPoints: 2, pendingCommandCount: 0, status: 'good' }));
@@ -66,5 +67,60 @@ describe('SourceTopologyDrawer', () => {
     await user.click(screen.getByRole('button', { name: '保存设备映射' }));
     expect(await screen.findByText(/保存冲突：可能存在在线 Session/)).toBeInTheDocument();
     expect(select).toHaveValue('device-b');
+  });
+
+  it('updates source and topology caches before refetching so saved revision does not flash stale error', async () => {
+    let topologyCalls = 0;
+    let resolveTopologyRefetch!: (response: Response) => void;
+    let resolveSourcesRefetch!: (response: Response) => void;
+    const rawSaved = {
+      id: source.id, name: source.name, group_id: source.groupId, endpoint: source.endpoint,
+      security_policy: source.securityPolicy, security_mode: source.securityMode, username: source.username,
+      has_password: true, enabled: true, connection_state: 'Connected', session_state: 'Active',
+      subscription_state: 'Active', catalog_state: 'Ready', reconnect_count: 0, monitored_count: 4,
+      good_points: 4, bad_points: 0, total_points: 4, revision: 3,
+      group_bindings: [
+        { group_id: 'device-a', port_id: '/dev/ttyS0', device_id: '1' },
+        { group_id: 'device-b', port_id: '/dev/ttyS1', device_id: '1' },
+      ],
+    };
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') return Promise.resolve(json(rawSaved));
+      if (url.endsWith('/topology')) {
+        topologyCalls += 1;
+        if (topologyCalls === 1) return Promise.resolve(json(topology));
+        return new Promise<Response>((resolve) => { resolveTopologyRefetch = resolve; });
+      }
+      if (url.endsWith('/sessions')) return Promise.resolve(json({ items: [] }));
+      if (url.includes('/sources')) return new Promise<Response>((resolve) => { resolveSourcesRefetch = resolve; });
+      return Promise.resolve(json({ items: [] }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } } });
+    client.setQueryData(queryKeys.sources(), [source]);
+    const onSaved = vi.fn();
+    function LiveHost() {
+      const sourcesQuery = useSources();
+      const current = sourcesQuery.data?.find((item) => item.id === source.id) ?? source;
+      return <SourceTopologyDrawer source={current} groups={groups} onClose={() => undefined} onSaved={onSaved} />;
+    }
+    render(<MemoryRouter><QueryClientProvider client={client}><LiveHost /></QueryClientProvider></MemoryRouter>);
+
+    const second = await screen.findByLabelText('/dev/ttyS1 设备 1 逻辑组');
+    const user = userEvent.setup();
+    await user.selectOptions(second, 'device-b');
+    await user.click(screen.getByRole('button', { name: '保存设备映射' }));
+
+    await waitFor(() => expect(client.getQueryData<SourceTopology>(queryKeys.sourceTopology('lower-1'))?.revision).toBe(3));
+    expect(client.getQueryData<Source[]>(queryKeys.sources())?.[0]?.revision).toBe(3);
+    expect(screen.queryByText(/配置版本已变化/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveTopologyRefetch(json({ ...topology, revision: 3 }));
+      resolveSourcesRefetch(json({ items: [rawSaved] }));
+    });
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
+    expect(screen.queryByText(/配置版本已变化/)).not.toBeInTheDocument();
   });
 });

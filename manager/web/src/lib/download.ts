@@ -1,14 +1,18 @@
-// Saves text as a file. The link is attached and the object URL revoked on the next task,
+// Saves a Blob as a file. The link is attached and the object URL revoked on the next task,
 // because some browsers start the download only after click() returns.
-export function downloadText(name: string, content: string, type = 'text/plain;charset=utf-8'): void {
-  const url = URL.createObjectURL(new Blob([content], { type }));
+export function downloadBlob(name: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_');
   document.body.appendChild(link);
   link.click();
   link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  window.setTimeout(() => URL.revokeObjectURL?.(url), 0);
+}
+
+export function downloadText(name: string, content: string, type = 'text/plain;charset=utf-8'): void {
+  downloadBlob(name, new Blob([content], { type }));
 }
 
 // Quoted CSV cell. Text starting with = + - @, tab or carriage return gets a leading ' so a

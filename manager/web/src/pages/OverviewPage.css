@@ -1,0 +1,297 @@
+/* OverviewPage — Shift Operations Dashboard Layout & Density (Chrome 102 Safe) */
+
+.overview-page .health-metric strong {
+  font-family: var(--font-sans);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-page .health-metric strong .mono {
+  font-family: var(--font-mono);
+}
+
+.overview-page .health-strip-action {
+  min-height: 30px;
+}
+
+/* Primary Grid: Group Routing + Attention Queue (zero 1366x636 horizontal overflow) */
+.overview-page .overview-primary-grid {
+  grid-template-columns: minmax(0, 1fr) 304px;
+}
+
+.overview-page .overview-secondary-grid {
+  grid-template-columns: minmax(0, 1.14fr) minmax(0, 0.86fr);
+}
+
+.overview-page .overview-panel-meta {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Shape-redundant static status badge dots */
+.overview-page .status-warning .status-badge-dot {
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+
+.overview-page .status-bad .status-badge-dot {
+  border-radius: 2px;
+}
+
+/* Group Routing Table (compact ~700px <= 793px in 1366px viewport) */
+.overview-page .route-panel .table-scroll-frame {
+  max-height: min(52vh, 420px);
+  max-height: min(52dvh, 420px);
+}
+
+.overview-page .overview-route-table th,
+.overview-page .overview-route-table td {
+  padding: 6px 8px;
+}
+
+.overview-page .overview-route-table .health-row-warning td:first-child,
+.overview-page .overview-route-table .health-row-bad td:first-child {
+  padding-left: 11px;
+}
+
+.overview-page .overview-route-table .quality-pair {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+
+.overview-page .overview-cell-ellipsis {
+  display: block;
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overview-page .overview-autoswitch-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.overview-page .overview-route-table .route-deviation-block {
+  margin-top: 2px;
+}
+
+/* Attention Queue: independent vertical scroll + 3px semantic bar */
+.overview-page .attention-list {
+  overflow-y: auto;
+  max-height: min(46vh, 330px);
+  max-height: min(46dvh, 330px);
+}
+
+.overview-page .attention-item {
+  border-left: 3px solid var(--bad-dot);
+  padding: 7px 10px 7px 9px;
+}
+
+.overview-page .attention-item.attention-warning {
+  border-left-color: var(--warn-dot);
+}
+
+.overview-page .attention-item strong {
+  font-weight: 700;
+}
+
+.overview-page .attention-empty {
+  min-height: 112px;
+  padding: 14px 12px;
+  text-align: center;
+}
+
+.overview-page .attention-empty strong {
+  font-weight: 700;
+}
+
+/* Lower-Source Health Table: 2x2 status matrix + controlled column widths */
+.overview-page .source-health-panel .data-table th,
+.overview-page .source-health-panel .data-table td {
+  padding: 6px 9px;
+}
+
+.overview-page .source-health-panel .health-row-warning td:first-child,
+.overview-page .source-health-panel .health-row-bad td:first-child {
+  padding-left: 12px;
+}
+
+.overview-page .source-health-panel .labelled-status {
+  grid-template-columns: repeat(2, max-content);
+  gap: 3px 10px;
+}
+
+.overview-page .source-health-panel .endpoint-cell {
+  max-width: 200px;
+}
+
+.overview-page .source-health-panel .message-cell {
+  display: block;
+  max-width: 240px;
+  white-space: nowrap !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Secondary Grid: Online Sessions + Recent Commands */
+.overview-page .overview-secondary-grid .data-table th,
+.overview-page .overview-secondary-grid .data-table td {
+  padding: 6px 9px;
+}
+
+.overview-page .command-timeline {
+  padding: 0;
+}
+
+.overview-page .command-timeline-head {
+  height: 28px;
+  display: grid;
+  grid-template-columns: 8px 72px minmax(56px, 0.72fr) minmax(68px, 1fr) minmax(44px, 0.55fr) 62px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 13px;
+  border-bottom: 1px solid var(--border);
+  background: #f3f6fb;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.overview-page .command-line {
+  min-height: 36px;
+  grid-template-columns: 8px 72px minmax(56px, 0.72fr) minmax(68px, 1fr) minmax(44px, 0.55fr) 62px;
+  padding: 0 13px;
+}
+
+.overview-page .command-line:hover {
+  background: var(--bg-hover);
+}
+
+.overview-page .command-line strong {
+  overflow: hidden;
+  color: var(--ink-1);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overview-page .command-line b {
+  font-weight: 500;
+}
+
+.overview-page .command-line b.text-bad,
+.overview-page .command-line b.text-warning {
+  font-weight: 700;
+}
+
+.overview-page .timeline-dot-warning {
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+
+.overview-page .timeline-dot-bad {
+  border-radius: 2px;
+}
+
+/* Drawer-open adaptation scoped strictly to desktop (>=1101px) */
+@media (min-width: 1101px) {
+  .main-content.has-open-drawer .overview-page .overview-primary-grid,
+  .main-content.has-open-drawer .overview-page .overview-secondary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 1180px) {
+  .overview-page .overview-primary-grid,
+  .overview-page .overview-secondary-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .overview-page .attention-panel {
+    min-height: 0;
+  }
+}
+
+@media (max-width: 820px) {
+  .overview-page .health-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .overview-page .health-strip > .health-metric {
+    min-height: 66px;
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .overview-page .health-strip > .health-metric-wide {
+    grid-column: auto;
+    border-right: 1px solid var(--border);
+  }
+
+  .overview-page .health-strip > .health-metric:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .overview-page .health-strip > .health-strip-action {
+    grid-column: 1 / -1;
+    justify-self: stretch;
+    margin: 8px 12px;
+  }
+
+  .overview-page .command-timeline-head {
+    display: none;
+  }
+
+  .overview-page .command-line {
+    grid-template-columns: 8px auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    row-gap: 2px;
+    padding: 7px 12px;
+  }
+
+  .overview-page .command-line > .timeline-dot {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+  }
+
+  .overview-page .command-line > strong {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .overview-page .command-line > span {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .overview-page .command-line > b {
+    grid-column: 4;
+    grid-row: 1;
+    text-align: right;
+  }
+
+  .overview-page .command-line > time {
+    grid-column: 2 / span 2;
+    grid-row: 2;
+  }
+
+  .overview-page .command-line > em {
+    grid-column: 4;
+    grid-row: 2;
+    text-align: right;
+  }
+}

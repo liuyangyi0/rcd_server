@@ -144,4 +144,100 @@ describe('Session point view lifecycle', () => {
     expect(screen.getByRole('combobox', { name: /^Session/ })).toHaveValue('already-closed');
     expect(points).not.toHaveBeenCalled();
   });
+
+  it('normalizes lowercase quality query params and never renders Unknown or Uncertain status green', async () => {
+    const points = vi.spyOn(api, 'points').mockResolvedValue({
+      items: [
+        { nodeId: 'P_UNKNOWN', browseName: 'P_UNKNOWN', nodeClass: 'Variable', groupId: 'device-a', selectedSourceId: 'lower-a', dataType: 'Double', value: 0, statusCode: 'Unknown', sourcePresent: false, deleted: false },
+        { nodeId: 'P_UNCERTAIN', browseName: 'P_UNCERTAIN', nodeClass: 'Variable', groupId: 'device-a', selectedSourceId: 'lower-a', dataType: 'Double', value: 1, statusCode: 'UncertainLastUsableValue', sourcePresent: true, deleted: false },
+        { nodeId: 'P_GOOD', browseName: 'P_GOOD', nodeClass: 'Variable', groupId: 'device-a', selectedSourceId: 'lower-a', dataType: 'Double', value: 2, statusCode: 'Good', sourcePresent: true, deleted: false },
+      ],
+      page: 1, pageSize: 50, total: 3,
+    });
+    setup('/points?group=device-a&quality=bad');
+    await screen.findByText('P_UNKNOWN');
+    expect(screen.getByRole('combobox', { name: '质量' })).toHaveValue('Bad');
+    expect(points).toHaveBeenCalledWith(expect.objectContaining({ status: 'Bad' }), expect.anything());
+    const unknownCell = within(screen.getByRole('row', { name: /P_UNKNOWN/ })).getAllByRole('cell')[6];
+    expect(unknownCell).toHaveClass('text-muted');
+    expect(unknownCell).not.toHaveClass('text-good');
+    const uncertainCell = within(screen.getByRole('row', { name: /P_UNCERTAIN/ })).getAllByRole('cell')[6];
+    expect(uncertainCell).toHaveClass('text-warning');
+    expect(uncertainCell).not.toHaveClass('text-good');
+    const goodCell = within(screen.getByRole('row', { name: /P_GOOD/ })).getAllByRole('cell')[6];
+    expect(goodCell).toHaveClass('text-good');
+  });
+
+  it('auto-expands advanced filters on ?source= deep links and renders NodeId copy buttons', async () => {
+    const points = vi.spyOn(api, 'points').mockResolvedValue({
+      items: [{ nodeId: 'P_ERR', browseName: 'P_ERR', nodeClass: 'Variable', groupId: 'device-a', selectedSourceId: 'lower-a', dataType: 'Double', value: 0, statusCode: 'BadNoCommunication', sourcePresent: true, deleted: false }],
+      page: 1, pageSize: 50, total: 1,
+    });
+    setup('/points?source=lower-a&quality=bad');
+    await screen.findByText('P_ERR');
+    expect(screen.getByRole('region', { name: '高级筛选' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^高级筛选/ })).toHaveClass('is-active');
+    expect(points).toHaveBeenCalledWith(expect.objectContaining({ sourceId: 'lower-a', routeSourceId: 'lower-a', status: 'Bad' }), expect.anything());
+    expect(screen.getByRole('button', { name: '复制 NodeId' })).toHaveAttribute('title', expect.stringContaining('P_ERR'));
+  });
+
+  it('applies quality-degraded-flash only on Good -> non-Good transitions and never on normal value ticks', async () => {
+    let currentPoint: Point = { nodeId: 'P_LIVE', browseName: 'P_LIVE', nodeClass: 'Variable', groupId: 'device-a', selectedSourceId: 'lower-a', dataType: 'Double', value: 11, statusCode: 'Good', sourcePresent: true, deleted: false };
+    vi.spyOn(api, 'points').mockImplementation(async () => ({ items: [{ ...currentPoint }], page: 1, pageSize: 50, total: 1 }));
+    const { client } = setup('/points?group=device-a');
+    await screen.findByText('P_LIVE');
+    expect(screen.getByRole('row', { name: /P_LIVE/ })).not.toHaveClass('quality-degraded-flash');
+
+    currentPoint = { ...currentPoint, value: 12, statusCode: 'Good' };
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.allPoints }); });
+    await waitFor(() => expect(screen.getByRole('row', { name: /P_LIVE/ })).toHaveTextContent('12'));
+    expect(screen.getByRole('row', { name: /P_LIVE/ })).not.toHaveClass('quality-degraded-flash');
+
+    currentPoint = { ...currentPoint, value: 0, statusCode: 'BadNoCommunication' };
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.allPoints }); });
+    await waitFor(() => expect(screen.getByRole('row', { name: /P_LIVE/ })).toHaveClass('quality-degraded-flash'));
+  });
+
+  it('classifies hexadecimal Uncertain 0x40000000 strictly as warning row/cell and keeps overflow status code pure ASCII', async () => {
+    vi.spyOn(api, 'points').mockResolvedValue({
+      items: [
+        { nodeId: 'P_HEX_UNC', browseName: 'P_HEX_UNC', nodeClass: 'Variable', groupId: 'device-a', selectedSourceId: 'lower-a', dataType: 'Double', value: 5, statusCode: '0x40000000', sourcePresent: true, deleted: false },
+        { nodeId: 'P_HEX_OVF', browseName: 'P_HEX_OVF', nodeClass: 'Variable', groupId: 'device-a', selectedSourceId: 'lower-a', dataType: 'Double', value: 0, statusCode: '0x80310080', sourcePresent: true, deleted: false },
+      ],
+      page: 1, pageSize: 50, total: 2,
+    });
+    setup('/points?group=device-a');
+    await screen.findByText('P_HEX_UNC');
+
+    const uncRow = screen.getByRole('row', { name: /P_HEX_UNC/ });
+    expect(uncRow).toHaveClass('health-row-warning');
+    expect(uncRow).not.toHaveClass('health-row-bad');
+    expect(within(uncRow).getAllByRole('cell')[6]).toHaveClass('text-warning');
+
+    const ovfRow = screen.getByRole('row', { name: /P_HEX_OVF/ });
+    expect(ovfRow).toHaveClass('health-row-bad');
+    const ovfStatusCell = within(ovfRow).getAllByRole('cell')[6];
+    expect(ovfStatusCell).toHaveTextContent('通信中断 · 队列溢出');
+    const codeSpan = ovfStatusCell.querySelector('.points-status-code');
+    expect(codeSpan?.textContent).toBe('BadNoCommunication · 0x80310080');
+  });
+
+  it('suppresses panel header totals and timestamp once a Session has ended', async () => {
+    vi.spyOn(api, 'points').mockImplementation(async (params) => pointPage(params));
+    const { sessionList } = setup('/points?group=device-a&view=session&session=session-2', true);
+    await screen.findByText('匹配节点');
+    sessionList.mockResolvedValue([sessions[0]]);
+    act(() => TestEventSource.instances[0].emit('session.changed', { closed_id: 'session-2' }));
+    await screen.findByText('目标 Session 已结束');
+    expect(screen.queryByText('匹配节点')).not.toBeInTheDocument();
+    expect(screen.queryByText(/更新于/)).not.toBeInTheDocument();
+  });
+
+  it('labels dual-source comparison differences in the panel header without calling them abnormal', async () => {
+    vi.spyOn(api, 'points').mockImplementation(async (params) => pointPage(params));
+    setup(compareRoute);
+    await screen.findByText('A_VALUE');
+    expect(screen.getByText(/本页差异/)).toBeInTheDocument();
+    expect(screen.queryByText(/本页异常/)).not.toBeInTheDocument();
+  });
 });

@@ -66,17 +66,40 @@ it('includes textareas and links in keyboard focus wrapping and excludes hidden 
   expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(true);
 });
 
-it('closes only the innermost overlay on Escape', () => {
+it('closes only the innermost overlay on Escape and yields drawer dialog role to nested modal', () => {
   const closeDrawer = vi.fn();
   const closeDialog = vi.fn();
   const view = (dialog: boolean) => <Drawer open title="分组详情" onClose={() => closeDrawer()}>{dialog ? <Modal open title="切换来源" onClose={closeDialog}><button type="button">确认</button></Modal> : null}</Drawer>;
   const { rerender } = render(view(true));
   // A drawer that re-renders with a new onClose must not move above its dialog.
   rerender(view(true));
+  expect(screen.getByRole('dialog')).toHaveAccessibleName('切换来源');
   fireEvent.keyDown(document, { key: 'Escape' });
   expect(closeDialog).toHaveBeenCalledOnce();
   expect(closeDrawer).not.toHaveBeenCalled();
   rerender(view(false));
+  expect(screen.getByRole('dialog')).toHaveAccessibleName('分组详情');
   fireEvent.keyDown(document, { key: 'Escape' });
   expect(closeDrawer).toHaveBeenCalledOnce();
+});
+
+it('exposes drawer dialog semantics, focuses the drawer on open, and restores previous focus on close', () => {
+  const opener = document.createElement('button');
+  opener.textContent = '打开抽屉';
+  document.body.append(opener);
+  opener.focus();
+
+  const { rerender } = render(<Drawer open={false} title="来源详情" onClose={() => {}}><p>内容</p></Drawer>);
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+  rerender(<Drawer open title="来源详情" onClose={() => {}}><p>内容</p></Drawer>);
+  const drawer = screen.getByRole('dialog', { name: '来源详情' });
+  expect(drawer).toHaveAttribute('aria-modal', 'true');
+  expect(drawer).toHaveAttribute('aria-label', '来源详情');
+  expect(drawer).toHaveFocus();
+
+  rerender(<Drawer open={false} title="来源详情" onClose={() => {}}><p>内容</p></Drawer>);
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  expect(opener).toHaveFocus();
+  opener.remove();
 });

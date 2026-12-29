@@ -52,6 +52,59 @@ export function ProcessTab(props: Props) {
   </div>;
 }
 
+const MAX_PROCESS_AGENT_URL_BYTES = 2048;
+
+export function validateProcessInstanceId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '请填写固定实例 ID。';
+  if (trimmed.length > 128 || !/^[A-Za-z0-9:_.-]{1,128}$/.test(trimmed)) {
+    return '固定实例 ID 仅允许 1–128 位字母、数字及 : _ - . 字符，不能包含空格或其它符号。';
+  }
+  return '';
+}
+
+export function validateProcessAgentUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '请填写守护代理 URL。';
+  if (new TextEncoder().encode(trimmed).byteLength > MAX_PROCESS_AGENT_URL_BYTES) {
+    return `守护代理 URL 长度不能超过 ${MAX_PROCESS_AGENT_URL_BYTES} 字节。`;
+  }
+  if (/\s/.test(trimmed)) {
+    return '守护代理 URL 不能包含空格。';
+  }
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    return '守护代理 URL 不能包含查询参数（?）或锚点（#）。';
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '请输入合法的绝对 HTTP(S) 守护代理 URL（例如 http://127.0.0.1:8090）。';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return '守护代理 URL 必须使用 http:// 或 https:// 协议。';
+  }
+  if (!parsed.hostname) {
+    return '守护代理 URL 缺少主机名或 IP 地址。';
+  }
+  const withoutScheme = trimmed.slice(parsed.protocol.length + 2);
+  const slashIndex = withoutScheme.indexOf('/');
+  const authority = slashIndex === -1 ? withoutScheme : withoutScheme.slice(0, slashIndex);
+  if (parsed.username || parsed.password || authority.includes('@')) {
+    return '守护代理 URL 不能包含用户名或密码（user:pass@）。';
+  }
+  if (parsed.pathname !== '' && parsed.pathname !== '/') {
+    return '守护代理 URL 不能包含路径，仅保留协议、主机和端口（例如 http://127.0.0.1:8090）。';
+  }
+  if (parsed.port) {
+    const port = Number.parseInt(parsed.port, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return '守护代理端口必须为 1–65535 之间的整数。';
+    }
+  }
+  return '';
+}
+
 function BindingEditor({ target, binding, writable, onDirtyChange, onBusyChange, refresh, refreshing }: {
   target: OperationsTarget; binding: ProcessBinding; writable: boolean; onDirtyChange: (value: boolean) => void; onBusyChange: (value: boolean) => void; refresh: () => void; refreshing: boolean;
 }) {
@@ -63,7 +116,13 @@ function BindingEditor({ target, binding, writable, onDirtyChange, onBusyChange,
   const save = useSaveProcessBinding(target);
   const dirty = agentUrl !== baseline.agent_url || instanceId !== baseline.instance_id;
   const stale = baseline.revision !== binding.revision;
-  const complete = (!agentUrl.trim() && !instanceId.trim()) || (Boolean(agentUrl.trim()) && Boolean(instanceId.trim()));
+  const trimmedUrl = agentUrl.trim();
+  const trimmedInstance = instanceId.trim();
+  const unbinding = !trimmedUrl && !trimmedInstance;
+  const partial = Boolean(trimmedUrl) !== Boolean(trimmedInstance);
+  const urlError = !unbinding && trimmedUrl ? validateProcessAgentUrl(trimmedUrl) : '';
+  const instanceError = !unbinding && trimmedInstance ? validateProcessInstanceId(trimmedInstance) : '';
+  const complete = unbinding || (!partial && !urlError && !instanceError);
   useEffect(() => { onDirtyChange(dirty); return () => onDirtyChange(false); }, [dirty, onDirtyChange]);
   useEffect(() => { onBusyChange(save.isPending); return () => onBusyChange(false); }, [save.isPending, onBusyChange]);
   const saveDraft = async () => {
@@ -79,9 +138,10 @@ function BindingEditor({ target, binding, writable, onDirtyChange, onBusyChange,
     <dl className="operations-file-meta"><div><dt>代理地址</dt><dd>{binding.agent_url || '未配置'}</dd></div><div><dt>固定实例 ID</dt><dd>{binding.instance_id || '未配置'}</dd></div></dl>
     <div className="operations-editor-actions"><button className="button button-small button-secondary" type="button" disabled={!writable || save.isPending || dirty} onClick={() => { setBaseline(binding); setAgentUrl(binding.agent_url); setInstanceId(binding.instance_id); setEditing(true); setMessage(''); save.reset(); }}>编辑守护绑定</button><button className="button button-small button-outline" type="button" disabled={refreshing || save.isPending} onClick={refresh}><RefreshCw size={14} aria-hidden="true" />刷新绑定（保留编辑）</button></div>
     {editing ? <form className="operations-process-binding" onSubmit={(event) => { event.preventDefault(); void saveDraft(); }}>
-      <label className="field"><span>守护代理 URL</span><input aria-label="守护代理 URL" type="url" maxLength={2048} value={agentUrl} disabled={save.isPending} placeholder="http://lower-host:8090" onChange={(event) => { setAgentUrl(event.target.value); setMessage(''); save.reset(); }} /></label>
-      <label className="field"><span>固定实例 ID</span><input aria-label="固定实例 ID" maxLength={256} value={instanceId} disabled={save.isPending} onChange={(event) => { setInstanceId(event.target.value); setMessage(''); save.reset(); }} /></label>
-      <p className="operations-muted">地址和实例必须与已安装的守护代理一致；实例 ID 必须稳定且在本管理程序内全局唯一，不从 OPC 地址推断。两个字段同时清空并保存表示解除绑定，不会停止下级。</p>
+      <label className="field"><span>守护代理 URL</span><input aria-label="守护代理 URL" type="url" maxLength={MAX_PROCESS_AGENT_URL_BYTES} value={agentUrl} disabled={save.isPending} placeholder="http://lower-host:8090" onChange={(event) => { setAgentUrl(event.target.value); setMessage(''); save.reset(); }} />{urlError ? <small className="field-error" role="alert">{urlError}</small> : null}</label>
+      <label className="field"><span>固定实例 ID</span><input aria-label="固定实例 ID" maxLength={128} value={instanceId} disabled={save.isPending} onChange={(event) => { setInstanceId(event.target.value); setMessage(''); save.reset(); }} />{instanceError ? <small className="field-error" role="alert">{instanceError}</small> : null}</label>
+      {partial ? <p className="field-error" role="alert">请同时填写守护代理 URL 与固定实例 ID，或将两项均清空后保存以解除绑定。</p> : null}
+      <p className="operations-muted">本机部署通常使用回环地址 <code>http://127.0.0.1:8090</code>；跨主机远程守护代理需在目标机启动参数显式配置 <code>--http-listen</code> 与 <code>--remote-managers</code> 放行管理端。地址和实例必须与已安装的守护代理一致；实例 ID 必须稳定且在本管理程序内全局唯一，不从 OPC 地址推断。两个字段同时清空并保存表示解除绑定，不会停止下级。</p>
       {stale ? <InlineNotice tone="warning">绑定已被其他操作修改。当前编辑和原版本保留；请核对后明确载入最新绑定，不能覆盖新目标。</InlineNotice> : null}
       <div className="operations-editor-actions"><button className="button button-primary" type="submit" disabled={!dirty || !complete || !writable || stale || save.isPending || refreshing}><Save size={15} aria-hidden="true" />{save.isPending ? '正在保存绑定…' : '保存守护绑定'}</button><button className="button button-outline" type="button" disabled={save.isPending || refreshing} onClick={() => { setBaseline(binding); setAgentUrl(binding.agent_url); setInstanceId(binding.instance_id); setMessage(''); save.reset(); }}>放弃编辑并载入已读绑定</button></div>
     </form> : null}
@@ -250,7 +310,7 @@ function ProcessControl({ target, binding, writable, connected, restartIntent, o
       {status.error ? <ErrorState error={status.error} title="代理状态未确认，不能判断进程已停止" onRetry={refresh} /> : null}
       {!snapshot && status.isPending ? <LoadingState label="正在读取守护代理状态…" /> : snapshot ? <>
         <div className="operations-state-row"><StatusBadge state={status.error || snapshot.state === 'unknown' ? 'warning' : snapshot.state === 'running' ? 'good' : snapshot.state === 'failed' ? 'bad' : 'unknown'} label={status.error ? '旧状态，仅供核对' : stateLabels[snapshot.state]} /><span>期望：{snapshot.desired_state === 'running' ? '运行' : '停止'}</span><span>OPC：{connected ? '已连接' : '未连接'}</span></div>
-        <dl className="operations-file-meta"><div><dt>进程编号 PID</dt><dd>{snapshot.pid || '—'}</dd></div><div><dt>代理状态版本</dt><dd><code>{snapshot.revision}</code></dd></div><div><dt>启动时间</dt><dd>{formatDateTime(snapshot.started_at)}</dd></div><div><dt>已运行时间（采样值）</dt><dd>{formatDuration(snapshot.uptime_seconds ?? 0)}</dd></div><div><dt>程序路径</dt><dd>{snapshot.executable || '代理未提供'}</dd></div><div><dt>工作目录</dt><dd>{snapshot.work_dir || '代理未提供'}</dd></div><div><dt>守护自动拉起策略</dt><dd>{snapshot.restart_policy === 'on-failure' ? '异常退出后拉起' : snapshot.restart_policy === 'never' ? '不自动拉起' : '代理未提供'}</dd></div><div><dt>累计重启尝试（含手动）</dt><dd>{snapshot.restart_count ?? 0} 次</dd></div><div><dt>最近退出</dt><dd>{formatDateTime(snapshot.last_exit_at)} · 退出码 {snapshot.exit_code ?? '—'}{snapshot.last_stop_forced ? ' · 上次停止使用了强制终止' : ''}</dd></div></dl>
+        <dl className="operations-file-meta"><div><dt>进程编号 PID</dt><dd className="mono">{snapshot.pid || '—'}</dd></div><div><dt>代理状态版本</dt><dd><code>{snapshot.revision}</code></dd></div><div><dt>启动时间</dt><dd className="mono">{formatDateTime(snapshot.started_at)}</dd></div><div><dt>已运行时间（采样值）</dt><dd className="mono">{formatDuration(snapshot.uptime_seconds ?? 0)}</dd></div><div><dt>程序路径</dt><dd className="mono">{snapshot.executable || '代理未提供'}</dd></div><div><dt>工作目录</dt><dd className="mono">{snapshot.work_dir || '代理未提供'}</dd></div><div><dt>守护自动拉起策略</dt><dd>{snapshot.restart_policy === 'on-failure' ? '异常退出后拉起' : snapshot.restart_policy === 'never' ? '不自动拉起' : '代理未提供'}</dd></div><div><dt>累计重启尝试（含手动）</dt><dd className="mono">{snapshot.restart_count ?? 0} 次</dd></div><div><dt>最近退出</dt><dd className="mono">{formatDateTime(snapshot.last_exit_at)} · 退出码 {snapshot.exit_code ?? '—'}{snapshot.last_stop_forced ? ' · 上次停止使用了强制终止' : ''}</dd></div></dl>
         {snapshot.last_error ? <div className="top-error" role="alert">最近进程错误：{snapshot.last_error}</div> : null}
         <ProcessMaintenanceNotice snapshot={snapshot} stale={Boolean(status.error)} />
       </> : null}
@@ -264,7 +324,7 @@ function ProcessControl({ target, binding, writable, connected, restartIntent, o
       {job.data?.state === 'succeeded' && tracked?.config && job.data.action !== 'stop' ? <div className={configCheck?.state === 'applied' ? 'success-banner' : 'operations-confirm-inline'} role="status"><p>{configCheck?.text || '等待 OPC 重新连接后核对配置是否真正生效。进程运行不代表配置已应用。'}</p><button className="button button-small button-outline" type="button" disabled={!connected || configCheck?.state === 'checking'} onClick={() => void verifyConfiguration(job.data!, tracked.config!)}>核对配置生效状态</button></div> : null}
     </section>
     <section className="operations-process-card" aria-label="守护进程日志"><div className="operations-port-heading"><h3>守护日志 · stdout / stderr</h3><button className="button button-small button-outline" type="button" onClick={() => setShowLog((value) => !value)}><ScrollText size={15} aria-hidden="true" />{showLog ? '收起守护日志' : '读取守护日志'}</button></div><p className="operations-muted">下级停止后仍可经守护代理读取固定日志尾部，最多 64 KiB；不查询任意文件，不后台轮询。</p>{showLog ? <ProcessOutput target={target} /> : null}</section>
-    <Modal open={Boolean(confirming)} title={`确认${confirming ? actionLabels[confirming.action] : ''}下级进程`} description="此操作作用于物理下级的整个进程，不是重连 OPC，也不是切换当前 Session 的数据源。" onClose={() => { if (!busy) setConfirming(undefined); }} footer={<><button className="button button-secondary" type="button" disabled={busy} onClick={() => setConfirming(undefined)}>取消</button><button className={`button ${confirming?.action === 'start' ? 'button-primary' : 'button-danger'}`} type="button" disabled={!confirmed || confirmationStale || actionsDisabled || Boolean(confirming && processMaintenanceBlocks(snapshot, confirming.action))} onClick={() => void submitAction()}>{busy ? '正在核对并提交…' : `确认${confirming ? actionLabels[confirming.action] : ''}进程`}</button></>}>
+    <Modal open={Boolean(confirming)} tone={confirming?.action === 'start' ? 'warning' : 'danger'} title={`确认${confirming ? actionLabels[confirming.action] : ''}下级进程`} description="此操作作用于物理下级的整个进程，不是重连 OPC，也不是切换当前 Session 的数据源。" onClose={() => { if (!busy) setConfirming(undefined); }} footer={<><button className="button button-secondary" type="button" disabled={busy} onClick={() => setConfirming(undefined)}>取消</button><button className={`button ${confirming?.action === 'start' ? 'button-primary' : 'button-danger'}`} type="button" disabled={!confirmed || confirmationStale || actionsDisabled || Boolean(confirming && processMaintenanceBlocks(snapshot, confirming.action))} onClick={() => void submitAction()}>{busy ? '正在核对并提交…' : `确认${confirming ? actionLabels[confirming.action] : ''}进程`}</button></>}>
       <div className="operations-process-confirm">
       <p>物理来源：<strong>{target.id}</strong>；实例：<code>{target.instanceId}</code>；当前 PID：{confirming?.snapshot.pid || '—'}。</p>
       <p>停止或重启会中断该下级全部串口、站点、命令与所有客户端的数据；不会自动切换其他来源。守护代理不随下级停止，之后仍可启动。</p>

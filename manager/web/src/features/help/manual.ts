@@ -20,12 +20,14 @@ export const quickStartTopic: HelpTopic = {
       '核对稳定 ID：rcd-30、rcd-58、rcd-46 是采集来源；串口通信示例来源是 communicate-46。名称和 IP 只是帮助识别，不能代替稳定 ID。',
     ], checks: ['要改哪个来源、哪个串口、哪个站点，操作前能在页面和现场记录中对得上。'] },
     { title: '按任务选择入口', table: { headings: ['想做什么', '入口', '完成后看什么'], rows: [
-      ['只看数据流，不登录', '管理网页 /#/flow；右上角切换管线 / 矩阵', '快照是否新鲜，来源是否连接，实际路由与站点状态'],
+      ['值班总览、来源质量与会话偏离', '运行总览（/，已合并原网关工作台；/workbench 自动跳转 /）', '管理 OPC 与证书到期状态、下级来源链路、异常点位、会话偏离与待处理命令'],
+      ['只看大屏数据流，不登录', '顶栏右侧“大屏监视 ↗”或登录页免登录入口（/#/flow）；右上角切换管线 / 矩阵', '快照是否新鲜，来源是否连接，实际路由与站点状态'],
       ['给上级软件提供 OPC 数据', '客户端连接目标管理端 4840', '完整 NodeId、类型、值、质量与订阅通知'],
       ['选择同组哪台下级的数据', '分组与选源，或当前 OPC Session 的 SelectSource', '本 Session 的来源和 SelectionRevision'],
-      ['修改采集参数、CSV 点表', '下级 OPC → 固定来源 → 运维 → 配置', '校验报告、保存回执、是否需重启、实际采集状态'],
+      ['修改采集参数、CSV 点表', '下级来源 → 固定来源 → 运维 → 配置', '校验报告、保存回执、是否需重启、实际采集状态'],
       ['修改计算规则或状态输入', '计算中心 → 规则配置 / 状态输入', '活动版本、实际来源、输出节点和值的质量'],
-      ['启停采集程序', '下级 OPC → 固定来源 → 运维 → 进程', 'Agent 原作业结果、进程与 OPC 就绪'],
+      ['启停采集程序', '下级来源 → 固定来源 → 运维 → 进程', 'Agent 原作业结果、进程与 OPC 就绪'],
+      ['查在线会话、安全配置或软件版本', '系统维护（/settings）→ 运行与会话 / 安全与配置 / 版本与集群', '证书剩余天数、在线会话、配置预检导出与实际运行版本'],
       ['升级软件或启停管理端', 'Semaphore 运维平台 → 设备与版本 / 软件包', '原任务、实际运行版本、运行 / 磁盘摘要'],
     ] } },
     { title: '最容易混淆的六件事', table: { headings: ['看到的现象', '正确理解'], rows: [
@@ -40,7 +42,7 @@ export const quickStartTopic: HelpTopic = {
       '记录管理端地址、时间、来源、串口、站点、完整 NodeId、错误和原操作编号。先看原结果，再决定下一步。',
       '本帮助只显示说明、复制示例和跳转页面。示例中的占位符不是可直接执行的现场数据；复制不会自动发送、保存或重启。',
     ], checks: ['不知道是否已执行时，查询原记录；不靠重复点击、换编号或删除锁文件判断结果。'] },
-  ], links: [{ to: '/sources', label: '查看来源与运维入口' }, { to: '/settings', label: '核对系统和软件版本' }],
+  ], links: [{ to: '/sources', label: '查看下级来源与运维入口' }, { to: '/settings', label: '核对系统维护与软件版本' }],
   related: ['relationships', 'overview-points', 'troubleshooting'],
 };
 
@@ -48,10 +50,10 @@ export const additionalHelpTopics: readonly HelpTopic[] = [
   {
     id: 'flow-monitor', category: '认识系统', title: '免登录数据流：管线与矩阵',
     summary: '读懂数据从哪里来、经过哪个默认源或 Session、是否真的有更新；动画不是接收确认。',
-    entry: '登录页“免登录查看数据流监视”，或管理菜单“数据流监视”', audience: '值班与展示人员',
+    entry: '顶栏右侧“大屏监视 ↗”，或登录页“免登录查看数据流监视”（/#/flow）', audience: '值班与展示人员',
     sections: [
       { title: '打开与切换视图', steps: [
-        '在管理网页地址后加 /#/flow，例如 http://192.168.10.31:8087/#/flow。无需管理员账号。',
+        '登录后可在顶栏右侧直接点击“大屏监视 ↗”（已移出左侧管理菜单），或在管理网页地址后加 /#/flow（例如 http://192.168.10.31:8087/#/flow，无需管理员账号）。',
         '右上角选择“管线”或“矩阵”；逻辑组下拉框只改变查看范围，不切业务来源。可全屏、翻页或暂停动画。',
         '点击来源查看串口、站点和只读点位；在详情中筛选串口、站点或变量。按 Escape 关闭详情。',
       ], examples: [{ title: '固定打开某种视图', text: '管线：/#/flow?view=pipeline\n矩阵：/#/flow?view=matrix', note: '地址前面补上目标管理网页。视图偏好保存在当前浏览器，不同步到其他人。' }], checks: ['页面显示“监视连接正常”，最后收到时间持续更新；不是停留在断线时的历史快照。'] },
@@ -76,10 +78,10 @@ export const additionalHelpTopics: readonly HelpTopic[] = [
   {
     id: 'overview-points', category: '日常操作', title: '运行总览、点位与 Session',
     summary: '从总览定位异常，再用点位页核对原始值、质量、时间及查看来源。',
-    entry: '运行总览 → 点位浏览；系统信息查看在线 Session',
+    entry: '运行总览（/，已合并原网关工作台，/workbench 自动跳转 /）→ 点位浏览；系统维护 → 运行与会话查看在线 Session',
     sections: [
       { title: '值班时按这个顺序看', steps: [
-        '运行总览先看管理 OPC 状态、来源连接、目录冲突、点位质量和待处理命令。OPC在线与站点正常分开判断。',
+        '运行总览（/）已合并原网关工作台能力（旧地址 /workbench 自动跳转至 /）。先看顶部健康条中的管理 OPC、/healthz 与证书到期状态、下级来源链路、目录冲突、点位与计算质量、会话偏离和待处理命令。OPC 在线与站点正常分开判断。',
         '分组路由中分别核对组默认来源和在线 Session 路由。偏离默认不一定是错误，可能是客户端手动选择。',
         '点击异常来源，核对 Endpoint、连接/会话/订阅/目录状态，再进入具体串口和站点。',
         '最近命令中的排队、等待和未知不等于完成；查看完整执行过程，不仅看总览里的简短结果。',
@@ -98,12 +100,12 @@ export const additionalHelpTopics: readonly HelpTopic[] = [
         '先对照管理端IP、逻辑组、Session或物理来源、筛选条件与快照时间。三台管理端的计算配置、默认源和日志历史相互独立。',
         '网页的筛选和数据流视图不会替OPC客户端写选源。要改变客户端来源，使用分组与选源中的明确操作，或在原Session调用SelectSource。',
       ] },
-    ], links: [{ to: '/', label: '运行总览' }, { to: '/points', label: '点位浏览' }, { to: '/settings', label: '在线会话与系统信息' }], related: ['connect', 'selection', 'calculations'],
+    ], links: [{ to: '/', label: '运行总览' }, { to: '/points', label: '点位浏览' }, { to: '/settings', label: '系统维护 · 运行与会话' }], related: ['connect', 'selection', 'calculations'],
   },
   {
     id: 'groups-sources', category: '采集与配置', title: '新增来源、分组与设备映射',
     summary: '物理来源是一个下级 OPC 服务；逻辑组描述哪些设备可以整组切换。两种配置不能混用。',
-    entry: '下级 OPC；分组与选源；来源的串口 / 设备映射',
+    entry: '下级来源；分组与选源；来源的串口 / 设备映射',
     sections: [
       { title: '先确定组和来源的含义', table: { headings: ['对象', '例子', '应如何使用'], rows: [
         ['来源稳定ID', 'rcd-58', '接口、公式状态映射和日志推送按此识别；不填写显示名称或IP。'],
@@ -113,7 +115,7 @@ export const additionalHelpTopics: readonly HelpTopic[] = [
       ] } },
       { title: '接入一个下级', steps: [
         '先在运维平台登记和安装/启动目标软件；来源配置只连接现有OPC服务，不会替你安装程序。',
-        '下级OPC页面新增来源，核对稳定ID、Endpoint、组归属、安全模式和凭据。填写目标机真正对外提供的地址。',
+        '在“下级来源”页面新增来源，核对稳定ID、Endpoint、组归属、安全模式和凭据。填写目标机真正对外提供的地址。',
         '检查连接、会话、订阅和目录状态，等待发现完成。查看串口/站点拓扑，确认不是连到了另一套设备。',
         '需要独立切换的站点配置为独立逻辑组，再为每个冗余来源建立对应设备映射。',
       ], checks: ['目录Ready、业务点类型与实际点表一致；来源有对应的组成员身份；客户端能读到预期节点。'] },
@@ -127,7 +129,7 @@ export const additionalHelpTopics: readonly HelpTopic[] = [
         '删除来源前解除默认、在线Session选中及待处理命令；删除组还受在线Session和命令限制。按页面具体原因处理，不直接改数据库。',
         '已有命令固定其派发目标，不因后续改名、路由或地址变化重定向。维护中或结果未知的作业先查询原记录。',
       ] },
-    ], links: [{ to: '/sources', label: '下级OPC与拓扑' }, { to: '/groups', label: '分组与选源' }], related: ['relationships', 'selection', 'system-settings'],
+    ], links: [{ to: '/sources', label: '下级来源与拓扑' }, { to: '/groups', label: '分组与选源' }], related: ['relationships', 'selection', 'system-settings'],
   },
   {
     id: 'redundancy', category: 'OPC 接入', title: '自动切源与数据差异告警',
@@ -161,7 +163,7 @@ export const additionalHelpTopics: readonly HelpTopic[] = [
   {
     id: 'acquisition', category: '采集与配置', title: '串口、站点开关与采集参数',
     summary: '期望配置、worker已应用和实际通信分开核对；说明重试、超时、轮询及发送保护的作用。',
-    entry: '下级 OPC → 固定来源 → 运维 → 采集 / 配置',
+    entry: '下级来源 → 固定来源 → 运维 → 采集 / 配置',
     sections: [
       { title: '停止串口或站点读取', steps: [
         '核对来源稳定ID和物理地址，在采集标签找到串口、站点。',
@@ -308,30 +310,31 @@ export const additionalHelpTopics: readonly HelpTopic[] = [
     ], links: [{ to: '/operations', label: '告警与审计' }, { to: '/points', label: '核对点位质量' }], related: ['logging', 'redundancy', 'commands'],
   },
   {
-    id: 'system-settings', category: '日常操作', title: '系统信息、台账与配置备份',
-    summary: '核对软件实际版本、资源、证书、在线Session；区分业务配置导出、诊断包与软件恢复。',
-    entry: '系统信息与维护',
+    id: 'system-settings', category: '日常操作', title: '系统维护、台账与配置备份',
+    summary: '系统维护页按「运行与会话」「安全与配置」「版本与集群」三个页签组织；核对软件实际版本、资源、证书、在线 Session，区分业务配置导出、诊断包与软件恢复。',
+    entry: '系统维护（/settings）→ 运行与会话 / 安全与配置 / 版本与集群',
     sections: [
       { title: '版本与主机状态怎么看', paragraphs: [
-        '当前管理端及其管理的下级/Agent版本在软件版本区域查看。离线时可保留最后快照，必须同时看确认时间和缓存/过期标记。',
+        '“系统维护”（/settings）按三个页签组织：「运行与会话」查看管理端运行状态、健康与证书、在线 OPC Session 及存储状态；「安全与配置」提供登录认证改密、配置导出与预检导入；「版本与集群」查看软件版本、机器台账、Prometheus 指标与诊断包入口。',
+        '当前管理端及其管理的下级/Agent 版本在“版本与集群”页签查看。离线时可保留最后快照，必须同时看确认时间和缓存/过期标记。',
         '运行版本需要实际进程证据；“磁盘与运行版本不同”说明新文件尚未成为运行映像，“已停止”不能拿磁盘文件冒充运行版本。',
-        '本管理端资源与Semaphore主机巡检是两个入口。平台的CPU、内存、磁盘、网络是定期快照，不是实时曲线，也不证明串口设备正常。',
+        '本管理端资源（运行与会话）与Semaphore主机巡检是两个入口。平台的CPU、内存、磁盘、网络是定期快照，不是实时曲线，也不证明串口设备正常。',
       ] },
       { title: '统一台账和来源地址', paragraphs: [
-        '机器台账关联固定IP、OPC地址、Agent地址和组件身份。台账由平台维护时，业务网页可能禁止直接改来源名称或地址。',
+        '机器台账位于“系统维护 → 版本与集群”，关联固定IP、OPC地址、Agent地址和组件身份。台账由平台维护时，业务网页可能禁止直接改来源名称或地址。',
         '管理端每60秒读取变更并保留最后有效缓存；平台离线不影响已有采集。看最后同步时间，不把缓存冒充刚刚探测。',
         '业务计算、组选源、点表和Session不通过台账跨管理端同步。修改物理地址还需核对设备身份及在途作业。',
       ] },
       { title: '导出、导入和诊断包', steps: [
-        '导出配置JSON用于登记、比较和备份；下载诊断包用于排障。它们不是软件安装包，也不等于所有下级配置和运行数据库的完整备份。',
+        '在“安全与配置”页签导出配置JSON用于登记、比较和备份；在“版本与集群”页签下载诊断包用于排障。它们不是软件安装包，也不等于所有下级配置和运行数据库的完整备份。',
         '导入先预检并看报告；现有分组非空时不能把导入当成覆盖配置的快捷方式。按页面限制操作。',
         '密码等秘密不靠普通导出明文转移。证书、私钥、SQLite和平台加密配置由维护人员按一致性备份流程处理。',
       ], caution: '恢复软件版本默认保留当前配置和数据。不能拿旧配置或旧数据库覆盖现场来假装完成“只恢复软件”。' },
       { title: '登录、改密与账号区别', paragraphs: [
-        '右上角修改管理网页密码或退出，改密后需要重新登录。长时间编辑先定期导出文本副本；登录失效会清理当前登录的缓存，不保证未保存草稿仍在，重新登录后须核对版本。',
-        '管理网页、OPC身份、Semaphore账号和SSH凭据是不同对象。修改其中一个，不会自动修改另几个。免登录数据流只读，不提供配置和控制入口。',
+        '可在顶栏右上角账号区或“系统维护 → 安全与配置”修改管理网页密码或退出，改密后需要重新登录。长时间编辑先定期导出文本副本；登录失效会清理当前登录的缓存，不保证未保存草稿仍在，重新登录后须核对版本。',
+        '管理网页、OPC身份、Semaphore账号和SSH凭据是不同对象。修改其中一个，不会自动修改另几个。顶栏右侧“大屏监视 ↗”（/#/flow）免登录只读，不提供配置和控制入口。',
       ] },
-    ], links: [{ to: '/settings', label: '系统信息与维护' }, { to: '/flow', label: '免登录只读数据流' }], related: ['relationships', 'platform', 'groups-sources'],
+    ], links: [{ to: '/settings', label: '打开系统维护' }, { to: '/flow', label: '大屏监视（免登录只读）' }], related: ['relationships', 'platform', 'groups-sources'],
   },
   {
     id: 'platform-hosts', category: '软件维护升级', title: '平台：新增主机、软件种类与首装',
@@ -361,6 +364,6 @@ export const additionalHelpTopics: readonly HelpTopic[] = [
         '离线、检查过期或未知不能当成“未安装”。升级按钮禁用时读具体原因，不换操作编号或删维护记录绕过。',
         '主机资源按巡检时间显示；“刷新”读已有结果，“检查状态”才发起新只读任务。',
       ] },
-    ], links: [{ to: '/settings', label: '从机器台账打开运维平台' }], related: ['platform', 'relationships', 'system-settings'],
+    ], links: [{ to: '/settings?tab=diagnostics', label: '从系统维护打开运维平台' }], related: ['platform', 'relationships', 'system-settings'],
   },
 ];

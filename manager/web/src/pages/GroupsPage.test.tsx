@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
 import { queryKeys } from '../api/queries';
+import * as redundancyApi from '../api/redundancy';
 import type { Group, Source, UaSession } from '../api/types';
 import GroupsPage from './GroupsPage';
 
@@ -19,16 +20,33 @@ const sessions: UaSession[] = [
   { id: 'session-2', clientName: 'SCADA B', remoteAddress: '10.0.0.2', selectionRevision: 12, selectedSources: { fire: 'rcd-2' }, routeRevisions: { fire: 12 } },
 ];
 
+const defaultRedundancy: redundancyApi.RedundancyView = {
+  policy: {
+    group_id: 'fire', revision: 1, enabled: false, default_automatic: false, priority: ['rcd-1', 'rcd-2'],
+    failure_seconds: 5, healthy_seconds: 5, cooldown_seconds: 30, compare_enabled: false,
+    left_source_id: 'rcd-1', right_source_id: 'rcd-2', difference_seconds: 5,
+    absolute_tolerance: 0, relative_tolerance: 0, max_skew_ms: 2000,
+  },
+  routes: {
+    'session-1': { source_id: 'rcd-1', revision: 9, automatic: false },
+    'session-2': { source_id: 'rcd-2', revision: 12, automatic: false },
+  },
+  health: [], comparison_state: 'Disabled', compared_count: 0, skipped_count: 0, difference_count: 0,
+  differences: [], last_error: '', last_switch_reason: '',
+};
+
 afterEach(() => vi.restoreAllMocks());
 
-function setup(nextSources = sources) {
+function setup(nextSources = sources, redundancyView = defaultRedundancy) {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false }, mutations: { retry: false } } });
   client.setQueryData(queryKeys.groups, [group]);
   client.setQueryData(queryKeys.sources(), nextSources);
   client.setQueryData(queryKeys.sessions, sessions);
+  client.setQueryData(redundancyApi.redundancyKey('fire'), redundancyView);
   vi.spyOn(api, 'groups').mockImplementation(async () => client.getQueryData<Group[]>(queryKeys.groups) ?? []);
   vi.spyOn(api, 'sources').mockImplementation(async () => client.getQueryData<Source[]>(queryKeys.sources()) ?? []);
   vi.spyOn(api, 'sessions').mockImplementation(async () => client.getQueryData<UaSession[]>(queryKeys.sessions) ?? []);
+  vi.spyOn(redundancyApi, 'getRedundancy').mockImplementation(async (id) => client.getQueryData<redundancyApi.RedundancyView>(redundancyApi.redundancyKey(id)) ?? redundancyView);
   const select = vi.spyOn(api, 'selectSessionSource').mockResolvedValue(undefined);
   render(<QueryClientProvider client={client}><MemoryRouter><GroupsPage /></MemoryRouter></QueryClientProvider>);
   return { client, select, user: userEvent.setup() };
@@ -41,6 +59,24 @@ function drawer() {
 }
 
 describe('one Session context across group controls', () => {
+  it('renders auto-switch status in its own dedicated capsule column and opens RedundancyDialog', async () => {
+    const { user, client } = setup();
+    const capsule = screen.getByRole('button', { name: /自动切源：关闭/ });
+    expect(capsule).toHaveTextContent('自动切源：关闭');
+    const firstCell = screen.getByRole('button', { name: /Fire/ }).closest('td');
+    expect(firstCell).not.toContainElement(capsule);
+
+    act(() => {
+      client.setQueryData(redundancyApi.redundancyKey('fire'), {
+        ...defaultRedundancy,
+        policy: { ...defaultRedundancy.policy, enabled: true },
+      });
+    });
+    expect(await screen.findByRole('button', { name: /自动切源：已开启/ })).toHaveTextContent('自动切源：已开启');
+    await user.click(screen.getByRole('button', { name: /自动切源：已开启/ }));
+    expect(within(screen.getByRole('dialog')).getByRole('tab', { name: '策略配置' })).toHaveAttribute('aria-selected', 'true');
+  });
+
   it('does not close a newly opened switch dialog when an earlier closed switch finishes', async () => {
     const { user, select } = setup();
     let finish!: () => void;
@@ -102,7 +138,7 @@ describe('one Session context across group controls', () => {
     expect(drawer().getByRole('combobox', { name: /^查看上级会话/ })).toHaveValue('session-2');
     await user.click(screen.getByRole('button', { name: '关闭弹窗' }));
     expect(drawer().getByRole('button', { name: '切换当前 Session 的整组来源' })).toBeDisabled();
-    await user.click(drawer().getByRole('button', { name: '关闭详情' }));
+    await user.click(screen.getByRole('button', { name: '关闭详情' }));
     await user.click(screen.getByRole('button', { name: '查看 fire' }));
     expect(drawer().getByRole('button', { name: '切换当前 Session 的整组来源' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '切源' })).toBeDisabled();
@@ -127,8 +163,18 @@ describe('one Session context across group controls', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '切源' })).toBeDisabled());
     expect(drawer().getByRole('button', { name: '切换当前 Session 的整组来源' })).toBeDisabled();
     expect(drawer().getByRole('button', { name: '设置新 Session 默认源' })).toBeDisabled();
+    expect(drawer().getByText(/本组有 1 条待处理命令，选源与修改默认源已锁定/)).toBeInTheDocument();
     act(() => { client.setQueryData(queryKeys.groups, [group]); });
     await waitFor(() => expect(screen.getByRole('button', { name: '切源' })).toBeEnabled());
     expect(drawer().getByRole('button', { name: '设置新 Session 默认源' })).toBeEnabled();
+  });
+
+  it('shows a dedicated zero-match filter empty state with reset action instead of unconfigured empty state', async () => {
+    const { user } = setup();
+    await user.click(screen.getByRole('button', { name: '偏离默认' }));
+    expect(screen.getByText('没有匹配的逻辑组')).toBeInTheDocument();
+    expect(screen.queryByText('尚未配置分组')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重置筛选' }));
+    expect(screen.getByRole('button', { name: /Fire/ })).toBeInTheDocument();
   });
 });

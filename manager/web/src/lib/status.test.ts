@@ -24,6 +24,10 @@ describe('source status', () => {
     expect(sourceHealth(source({ subscriptionState: 'Creating' }))).toBe('warning');
   });
 
+  it('classifies disabled sources as unknown instead of abnormal', () => {
+    expect(sourceHealth(source({ enabled: false, connectionState: 'Disconnected', lastError: 'BadNoCommunication' }))).toBe('unknown');
+  });
+
   it('classifies named and previously unknown hexadecimal Bad status codes', () => {
     expect(isBadStatus('BadNoCommunication')).toBe(true);
     expect(isBadStatus('0x80010000')).toBe(true);

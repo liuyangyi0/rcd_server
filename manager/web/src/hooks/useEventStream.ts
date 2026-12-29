@@ -35,6 +35,15 @@ export function eventInvalidatesOperations(type: string, key: readonly unknown[]
   return type === 'source.operation' || type === 'source.status' || (type === 'station_versions_changed' && key[3] === 'status') || (type === 'command.changed' && key[3] === 'status');
 }
 
+export function eventInvalidatesLowerLogs(key: readonly unknown[]): boolean {
+  if (key[0] !== 'lower-logs') return false;
+  const params = key[2];
+  if (params && typeof params === 'object' && 'to' in params && Boolean((params as { to?: string }).to)) {
+    return false;
+  }
+  return true;
+}
+
 export function useEventStream(): StreamState {
   const queryClient = useQueryClient();
   const [state, setState] = useState<StreamState>(isMockMode ? 'mock' : 'connecting');
@@ -62,7 +71,9 @@ export function useEventStream(): StreamState {
           refresh.running = true;
           refresh.lastStarted = Date.now();
           void queryClient.invalidateQueries({
-            queryKey: sourceId ? ['lower-logs', sourceId] : ['lower-logs'], refetchType: 'active',
+            queryKey: sourceId ? ['lower-logs', sourceId] : ['lower-logs'],
+            predicate: (query) => eventInvalidatesLowerLogs(query.queryKey),
+            refetchType: 'active',
           }, { cancelRefetch: false }).catch(() => {
             // Query errors remain visible to their page; an SSE callback must
             // not turn a failed read into an unhandled promise rejection.

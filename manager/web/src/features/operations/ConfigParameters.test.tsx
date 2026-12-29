@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { operationsApi, type ConfigForm } from '../../api/operations';
 import { ConfigParameters, type ConfigParametersHandle } from './ConfigParameters';
@@ -141,7 +141,7 @@ describe('configuration parameters', () => {
     prepare.mockResolvedValue({ ...form, content: content.replace('=3', '=5') });
     await userEvent.click(screen.getByRole('button', { name: '校验参数' }));
     await waitFor(() => expect(onApplied).toHaveBeenCalledWith(content.replace('=3', '=5')));
-    expect(prepare.mock.calls.at(-1)?.[3]).toEqual([{ path: ['settings', 'command_retry_count'], value: 5 }]);
+    expect(prepare.mock.calls[prepare.mock.calls.length - 1]?.[3]).toEqual([{ path: ['settings', 'command_retry_count'], value: 5 }]);
     expect(save).not.toHaveBeenCalled();
   });
   it('retains parameters after a failed preparation and blocks fractional counts', async () => {
@@ -180,5 +180,132 @@ describe('configuration parameters', () => {
     await userEvent.type(screen.getByRole('searchbox'), '下发');
     expect(screen.getByLabelText('命令最大下发次数（含首次）')).toBeInTheDocument();
     expect(screen.getByText(/搜索范围为全部参数/)).toBeInTheDocument();
+  });
+  it('keeps the loaded parameter form mounted during debounced raw-text edits and clears on error or target switch', async () => {
+    let rejectNext!: (reason: Error) => void;
+    const nextPrepare = new Promise<ConfigForm>((_, reject) => { rejectNext = reject; });
+    const prepare = vi.spyOn(operationsApi, 'prepare')
+      .mockResolvedValueOnce(form)
+      .mockReturnValueOnce(nextPrepare)
+      .mockResolvedValueOnce({ ...form, source_id: 'b', source_revision: 1 });
+    const view = render(<ConfigParameters target={target} content={content} disabled={false} onApplied={vi.fn()} onDirtyChange={vi.fn()} onBusyChange={vi.fn()} />);
+    expect(await screen.findByLabelText('命令最大下发次数（含首次）')).toBeInTheDocument();
+
+    view.rerender(<ConfigParameters target={target} content={`${content}# edit\n`} disabled={false} onApplied={vi.fn()} onDirtyChange={vi.fn()} onBusyChange={vi.fn()} />);
+    expect(screen.getByRole('status')).toHaveTextContent('正在读取参数定义…');
+    expect(screen.getByLabelText('命令最大下发次数（含首次）')).toBeInTheDocument();
+    expect(screen.getByLabelText('命令最大下发次数（含首次）')).toBeDisabled();
+
+    await waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+    rejectNext(new Error('TOML syntax error'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('TOML syntax error');
+    expect(screen.queryByLabelText('命令最大下发次数（含首次）')).not.toBeInTheDocument();
+
+    prepare.mockReset();
+    prepare.mockResolvedValueOnce(form).mockImplementationOnce(() => new Promise<ConfigForm>(() => undefined));
+    view.rerender(<ConfigParameters target={{ id: 'b', revision: 1 }} content={content} disabled={false} onApplied={vi.fn()} onDirtyChange={vi.fn()} onBusyChange={vi.fn()} />);
+    expect(await screen.findByLabelText('命令最大下发次数（含首次）')).toBeInTheDocument();
+    view.rerender(<ConfigParameters target={{ id: 'c', revision: 1 }} content={content} disabled={false} onApplied={vi.fn()} onDirtyChange={vi.fn()} onBusyChange={vi.fn()} />);
+    expect(screen.queryByLabelText('命令最大下发次数（含首次）')).not.toBeInTheDocument();
+  });
+
+  it('skips redundant second prepare RPC after apply updates parent content and supports preview + Ctrl+S', async () => {
+    const updatedContent = content.replace('=3', '=5');
+    const updatedForm: ConfigForm = {
+      ...form,
+      content: updatedContent,
+      fields: [{ ...form.fields[0], value: 5 }],
+    };
+    const prepare = vi.spyOn(operationsApi, 'prepare')
+      .mockResolvedValueOnce(form)
+      .mockResolvedValueOnce(updatedForm)
+      .mockResolvedValueOnce(updatedForm);
+    const onSaveShortcut = vi.fn();
+
+    function StatefulHarness() {
+      const ref = useRef<ConfigParametersHandle>(null);
+      const [draft, setDraft] = useState(content);
+      const [previewed, setPreviewed] = useState('');
+      return (
+        <>
+          <ConfigParameters
+            preparationRef={ref}
+            target={target}
+            content={draft}
+            disabled={false}
+            onApplied={setDraft}
+            onDirtyChange={vi.fn()}
+            onBusyChange={vi.fn()}
+            onSaveShortcut={onSaveShortcut}
+          />
+          <button type="button" onClick={() => void ref.current?.preview().then(setPreviewed)}>预览合并</button>
+          <button type="button" onClick={() => void ref.current?.prepare()}>合并参数</button>
+          <output data-testid="preview-out">{previewed}</output>
+        </>
+      );
+    }
+
+    const user = userEvent.setup();
+    render(<StatefulHarness />);
+    const input = await screen.findByLabelText('命令最大下发次数（含首次）');
+    fireEvent.change(input, { target: { value: '5' } });
+
+    // Ctrl+S inside ConfigParameters invokes onSaveShortcut.
+    fireEvent.keyDown(input, { key: 's', ctrlKey: true });
+    expect(onSaveShortcut).toHaveBeenCalledOnce();
+
+    // Preview returns merged content without clearing edits.
+    await user.click(screen.getByRole('button', { name: '预览合并' }));
+    await waitFor(() => expect(screen.getByTestId('preview-out')).toHaveTextContent('command_retry_count=5'));
+    expect(screen.getByText(/已修改 1 项/)).toBeInTheDocument();
+
+    // Apply updates form + parent draft without triggering a redundant debounced prepare call.
+    await user.click(screen.getByRole('button', { name: '合并参数' }));
+    await waitFor(() => expect(prepare).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText(/正在读取参数定义/)).not.toBeInTheDocument();
+    await new Promise((resolve) => window.setTimeout(resolve, 400));
+    expect(prepare).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps serial.baud_rate out of common parameters, labels legacy flush_interval_ms, and honors backend readonly', async () => {
+    const compatForm: ConfigForm = {
+      ...form,
+      fields: [
+        ...form.fields,
+        {
+          path: ['logging', 'http_push', 'flush_interval_ms'],
+          key: 'logging.http_push.flush_interval_ms',
+          label: 'logging.http_push.flush_interval_ms',
+          hint: '',
+          kind: 'integer',
+          value: 500,
+          options: [],
+          inherited: true,
+          readonly: false,
+        },
+        {
+          path: ['serial', 'baud_rate'],
+          key: 'serial.baud_rate',
+          label: '全局默认波特率（兼容字段，未生效）',
+          hint: '运行时始终使用各串口 rcd*.csv 中的波特率配置',
+          kind: 'integer',
+          value: 9600,
+          options: [],
+          inherited: false,
+          readonly: false,
+        },
+      ],
+    };
+    vi.spyOn(operationsApi, 'prepare').mockResolvedValue(compatForm);
+    const user = userEvent.setup();
+    render(<Harness />);
+    await screen.findByLabelText('命令最大下发次数（含首次）');
+    expect(screen.queryByLabelText('全局默认波特率（兼容字段，未生效）')).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('参数显示范围'), '全部参数');
+    expect(screen.getByLabelText('日志上传间隔（ms）')).toHaveValue(500);
+    const baudInput = screen.getByLabelText('全局默认波特率（兼容字段，未生效）');
+    expect(baudInput).toHaveValue(9600);
+    expect(baudInput).toBeEnabled();
   });
 });

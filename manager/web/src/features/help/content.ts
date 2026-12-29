@@ -30,23 +30,28 @@ export interface HelpTopic {
 
 // Original protocol names, not KKS aliases. Keep the complete field set in one
 // place so the table and the copyable atomic example cannot disagree.
-export const transmitFireNames = [
+const transmitFireBuildings = [
   '11UBE', '11UBF', '11UBN', '11UBR', '11UBS', '11UBT', '11UBU', '11UBZ',
   '11UCB', '11UJA', '11UJE', '11UJG', '11UJZ', '11UKA', '11UKC', '11UKD',
   '11UKT', '11UMA', '11UMZ', '11UQA', '11UQB', '11USG', '11USP', '11USZ',
   '11UYZ', '12UBE', '12UBF', '12UBT', '12UBZ', '13UBF', '13UBZ', '14UBZ',
   '1JME34', '1JMF10', '1JMF34',
-].map((name) => `DATA.Buildings.${name}.Fire`);
-export const receiveFireNames = [
+] as const;
+const receiveFireBuildings = [
   '91UBH', '91UGM', '91UGQ', '91UKT', '91UKZ', '91UYA', '91UZD',
   '11UGS', '12UGS', '13UGS', '91UYZ',
-].map((name) => `DATA.Buildings.${name}.Fire`);
+] as const;
+export const transmitFireNames = transmitFireBuildings.map((name) => `DATA.Buildings.${name}.Fire`);
+export const receiveFireNames = receiveFireBuildings.map((name) => `DATA.Buildings.${name}.Fire`);
 export const transmitExampleFields = {
   'DATA.Header.detectorTemp3': 20,
   'DATA.Header.detectorTemp6': 21,
   'DATA.AKONs.1CYE18GH204.HW': '00'.repeat(969),
   'DATA.PumpStationCtrl': '00'.repeat(8),
-  ...Object.fromEntries(transmitFireNames.map((name) => [name, 1])),
+  ...Object.fromEntries(transmitFireBuildings.flatMap((name): [string, number][] => [
+    [`DATA.Buildings.${name}.Fire`, 10],
+    [`DATA.Buildings.${name}.Fire_01`, 2231371264],
+  ])),
 };
 export const atomicExample = JSON.stringify({ revision: 0, fields: transmitExampleFields }, null, 2);
 
@@ -69,7 +74,7 @@ const baseHelpTopics: readonly HelpTopic[] = [
         ['RCD Agent', '唯一守护本机固定采集进程，持久记录安全启停与维护事务', '管理端后端访问其运维接口（现场通常为 8090）；浏览器不直连。Agent 不承载 OPC 实时数据。'],
         ['Semaphore + Ansible', '登记主机、软件包、升级恢复、管理端安全启停、主机资源巡检', '现场入口为 31:3000；复用原生登录、队列、任务日志和受控发布器。'],
       ] } },
-      { title: '现场地址示例', paragraphs: ['以下是现有部署约定，不是实时探测结果。实际地址与身份以“系统信息 → 机器台账”和来源配置为准；显示名称、IP 与稳定 ID 是三回事。'], table: { headings: ['机器', 'OPC 管理网页', '客户 OPC 地址', '采集来源稳定 ID'], rows: [
+      { title: '现场地址示例', paragraphs: ['以下是现有部署约定，不是实时探测结果。实际地址与身份以“系统维护 → 版本与集群（机器台账）”和“下级来源”配置为准；显示名称、IP 与稳定 ID 是三回事。'], table: { headings: ['机器', 'OPC 管理网页', '客户 OPC 地址', '采集来源稳定 ID'], rows: [
         ['30', 'http://192.168.10.30:8087', 'opc.tcp://192.168.10.30:4840', 'rcd-30'],
         ['58', 'http://192.168.10.58:8087', 'opc.tcp://192.168.10.58:4840', 'rcd-58'],
         ['31（原 46）', 'http://192.168.10.31:8087', 'opc.tcp://192.168.10.31:4840', 'rcd-46'],
@@ -81,7 +86,7 @@ const baseHelpTopics: readonly HelpTopic[] = [
         ['管理端实例与网关绑定', '维护作业的归属和远程Agent入口身份', '核对目标和占用，不把另一管理端的原作业当成本机新操作。'],
         ['127.0.0.1', '从执行请求的那台机器看它自己', '本机发布维护接口可用回环地址；不能把远端Agent错配成本机，也不让浏览器直连它。'],
       ] } },
-    ], links: [{ to: '/settings', label: '查看系统信息与软件版本' }, { to: '/sources', label: '查看下级来源' }],
+    ], links: [{ to: '/settings', label: '查看系统维护与软件版本' }, { to: '/sources', label: '查看下级来源' }],
   },
   {
     id: 'connect', category: 'OPC 接入', title: '连接、浏览与读取数据',
@@ -90,9 +95,10 @@ const baseHelpTopics: readonly HelpTopic[] = [
     sections: [
       { title: '第一次连接', steps: ['在 OPC UA 客户端添加目标管理端的 Endpoint，例如 opc.tcp://192.168.10.31:4840。不要把 Web 8087 当成 OPC 端口。', '选择现场提供的安全 Endpoint 和身份，按现场流程信任证书。Web 登录账号与 OPC 身份不同，本帮助不要求更改安全策略。', '读取 NamespaceArray，确认 urn:SerialServer（管理端固定 ns=2）和 urn:RcdManager:management（ns=3）。', 'Browse：Objects → Devices 找业务点；Objects → Methods 找原采集命令方法；管理树查看来源、分组和状态。', '检查节点类型、访问级别和 Value 的 StatusCode，再建立订阅。不要只看数值是否变化。'] },
       { title: '节点填写示例', nodes: [
-        { name: 'ns=2;s=<业务点原始名称>', type: '以点表为准', access: '以访问级别为准', description: '尖括号是待替换内容。计算输出保持原 KKS；通信点保留 DATA.* 原始名称。' },
-        { name: 'ns=2;s=DATA.Buildings.91UBH.Fire', type: 'UInt32', access: '只读', description: '31 的 1 号侧示例角色：接收 9 号侧楼宇状态。' },
-      ], paragraphs: ['点号、方括号属于 NodeId 字符串，不是额外目录。DATA.PumpStationCtrl[0] 是 String 标量，IndexRange 留空，不填写 0。'] },
+        { name: 'ns=2;s=<业务点原始名称>', type: '以点表为准', access: '以访问级别为准', description: '尖括号是待替换内容。普通采集与计算输出保持原 KKS；管理端 4840 发布的通信点将原名中的点号改为下划线（DATA_*），仅下级 4842 与 TransmitSnapshot JSON 的 fields 键保留点号（DATA.*）。' },
+        { name: 'ns=2;s=DATA_Buildings_91UBH_Fire', type: 'UInt32', access: '只读', description: '31 的 1 号侧示例角色（管理端 4840 节点）：接收 9 号侧楼宇 Fire 首字节（0–255）；下级 4842 原名为 DATA.Buildings.91UBH.Fire。' },
+        { name: 'ns=2;s=DATA_Buildings_91UBH_Fire_01', type: 'UInt32', access: '只读', description: '31 的 1 号侧示例角色（管理端 4840 节点）：接收 9 号侧楼宇 Fire 后四字节大端 UInt32；下级 4842 原名为 DATA.Buildings.91UBH.Fire_01。' },
+      ], paragraphs: ['下划线、点号、方括号均属于 NodeId 字符串，不是额外目录。DATA_PumpStationCtrl[0]（下级 4842 原名 DATA.PumpStationCtrl[0]）是 String 标量，IndexRange 留空，不填写 0。'] },
       { title: '数值与质量一起看', table: { headings: ['质量', '处理方法'], rows: [
         ['Good', '样本有效；诊断节点仍须看数值（例如状态 5 表示离线）。'],
         ['BadWaitingForInitialData', '等待当前连接首值；不要当成正常 0。'],
@@ -124,7 +130,7 @@ const baseHelpTopics: readonly HelpTopic[] = [
         { name: 'ns=3;s=Groups/<组ID>/PointNodeIds', type: 'String[]', access: '只读', description: '返回本组业务点的标识字符串，不是完整NodeId；读取时使用ns=2;s=<返回的字符串>。' },
         { name: 'ns=3;s=Groups/<组ID>/CatalogRevision', type: 'UInt64', access: '只读', description: '读取目录前后版本必须相同、非零且为偶数；否则重读，避免拼接两版目录。' },
       ], steps: ['先读CatalogRevision，再读PointNodeIds及成员覆盖信息，最后重读CatalogRevision；一致后才使用这份目录。', '成员的ProvidedPointNodeIds / MissingPointNodeIds说明覆盖，CoverageKnown=false表示还不能确认。MemberSourceIds只是配置成员，不代表每台都有全部点。', '优先Browse或使用目录返回的原始标识，不从显示名称猜NodeId。目录revision与Session选源revision分别使用。'] },
-    ], links: [{ to: '/workbench', label: '网关工作台 · 查看来源质量、会话与选源偏离' }, { to: '/groups', label: '打开分组与 Session 选源' }, { to: '/sources', label: '查看稳定来源 ID' }],
+    ], links: [{ to: '/', label: '运行总览 · 查看来源质量、会话与选源偏离' }, { to: '/groups', label: '打开分组与 Session 选源' }, { to: '/sources', label: '查看稳定来源 ID' }],
   },
   {
     id: 'commands', category: '日常操作', title: '下发命令、队列与结果',
@@ -133,7 +139,7 @@ const baseHelpTopics: readonly HelpTopic[] = [
     sections: [
       { title: '正确下发步骤', steps: ['核对目标管理端、本 Session 的组选源、端口和报文设备地址。先确认维护状态及现场控制许可。', '将审核后的十六进制报文作为 String 写入 <端口>_Send。检查每个节点的 Write 结果，不只检查服务请求成功。', '到“命令记录”按时间、来源、端口查看排队、等待响应、完成或失败，展开“执行过程”查看调用发送与完整写出次数。', 'ACK 成功后，从实际业务反馈点确认设备动作；没有 ACK 或结果未知时先查原记录，不自动补发、切源重发。'], nodes: [{ name: 'ns=2;s=<端口>_Send', type: 'String', access: '写入命令 / 读取状态', description: '端口公开名称以 Browse 为准；这里只给模板，不提供可直接执行的设备控制报文。' }] },
       { title: '队列什么时候起作用', paragraphs: ['管理端 _Send（及组 Send）按物理来源+串口 FIFO，容量 64 条，包含执行中。每次有效提交独立保存，不以相同值去重，也不采用“只保留最后值”。队满返回 BadWaitingForResponse。', '总期限包含排队时间；已排队命令也锁住组选源并计入维护排空。明确完成后接续；断线、管理端超时或执行结果未知时取消未派发项，不重放到其他来源，进程重启也不重放。', '同步 <端口>_SendCommand(HexData String) → Result String 忙时拒绝，不走此 FIFO。变量_Send的空值、IDLE和0/1/2/3是旧兼容被动复位/状态写，不是硬件报文；4没有定义。完整含义见本章“_Send状态码0/1/2/3/4和IDLE”。'] },
-      { title: '重试次数与发送间隔在哪里设置', paragraphs: ['“下级 OPC → 目标来源 → 运维 → 配置”修改采集程序参数。command_retry_count 表示最大总尝试次数（含首次），设 3 不是首次加 3 次；收到有效 00 50 50 立即结束重试。', 'command_interval_ms 是同一物理串口上一控制事务结束，到下一条首次发送的最小间隔，范围 0–60000 ms，0 关闭。普通轮询和重试规则不变。异步 _Send 可在总期限内补偿实际等待的串口间隔。管理端总期限默认 30 秒，包含排队时间。保存后需明确重启下级才生效。'] },
+      { title: '重试次数与发送间隔在哪里设置', paragraphs: ['“下级来源 → 目标来源 → 运维 → 配置”修改采集程序参数。command_retry_count 表示最大总尝试次数（含首次），设 3 不是首次加 3 次；收到有效 00 50 50 立即结束重试。', 'command_interval_ms 是同一物理串口上一控制事务结束，到下一条首次发送的最小间隔，范围 0–60000 ms，0 关闭。普通轮询和重试规则不变。异步 _Send 可在总期限内补偿实际等待的串口间隔。管理端总期限默认 30 秒，包含排队时间。保存后需明确重启下级才生效。'] },
       { title: '如何解释结果', table: { headings: ['结果 / 证据', '含义'], rows: [
         ['Write Good / 已受理', '仅接受请求或入队，不能当成动作完成。'], ['ACK 00 50 50', '协议确认成功，不等于已核实设备反馈。'],
         ['调用发送 / 完整写出', '前者是调用次数，后者是完整报文写出次数；部分写入不算完整写出。'],
@@ -161,16 +167,16 @@ const baseHelpTopics: readonly HelpTopic[] = [
     summary: '修改 → 校验 → 保存到下级 → 明确重启；点表地址告警与配置格式错误分开处理。',
     related: ['acquisition', 'logging', 'platform'],
     sections: [
-      { title: '通过网页修改下级配置', steps: ['“下级 OPC”选中明确的物理来源，打开“运维 → 配置”。这里不随客户端 Session 选源改变目标。', '选文件；常用参数用表单、下拉框编辑。需要其他参数时选择分类或搜索；原文、导入、下载与备份在折叠区。', '参数修改后点击“校验当前草稿”。直接编辑原文会在停止输入后自动校验，导入文件和恢复的草稿仍需手动校验。配置语法、类型、范围、点表结构/表头/重复点/冲突等错误会阻止保存；CSV 点位字节或位地址越界保留逐行警告，但允许保存。', '核对警告后“保存到下级”。保存使用文件 revision 防覆盖；冲突时重新读取并合并，不强行覆盖。', '仅保存不会自动重启；按提示明确执行安全重启，然后核对当前配置与采集状态。'], caution: '点表越界允许保存不表示设备支持该长度，也不表示错误点有效。软件只提示规则，不替使用人修改 DataLen、地址或现场点表。' },
+      { title: '通过网页修改下级配置', steps: ['在“下级来源”选中明确的物理来源，打开“运维 → 配置”。这里不随客户端 Session 选源改变目标。', '选文件；常用参数用表单、下拉框编辑。需要其他参数时选择分类或搜索；原文、导入、下载与备份在折叠区。', '参数修改后点击“校验当前草稿”。直接编辑原文会在停止输入后自动校验，导入文件和恢复的草稿仍需手动校验。配置语法、类型、范围、点表结构/表头/重复点/冲突等错误会阻止保存；CSV 点位字节或位地址越界保留逐行警告，但允许保存。', '核对警告后“保存到下级”。保存使用文件 revision 防覆盖；冲突时重新读取并合并，不强行覆盖。', '仅保存不会自动重启；按提示明确执行安全重启，然后核对当前配置与采集状态。'], caution: '点表越界允许保存不表示设备支持该长度，也不表示错误点有效。软件只提示规则，不替使用人修改 DataLen、地址或现场点表。' },
       { title: '启动、停止和重启分别在哪操作', table: { headings: ['目标', '日常入口', '影响范围'], rows: [
-        ['采集程序', '管理网页 → 来源运维 → 进程；后端调用目标 Agent', '影响连接该采集来源的所有管理端和直连客户端，不只是当前网页。'],
+        ['采集程序', '管理网页 → 下级来源 → 运维 → 进程；后端调用目标 Agent', '影响连接该采集来源的所有管理端和直连客户端，不只是当前网页。'],
         ['OPC 管理端', 'Semaphore → 设备详情 → OPC 管理端 → 服务操作', '断开目标管理端的上级客户端，不停止远端下级。'],
         ['Agent', 'systemd 守护；异常从 Semaphore 的维护入口恢复', '可能影响本机采集子进程，不由管理网页直接强杀。'],
-        ['串口通信程序', '下级 OPC → 运维 → 进程', '需要独立绑定的通信 Agent 和安全启停能力。发送结果未知或排空未完成时，先核对原作业。'],
+        ['串口通信程序', '下级来源 → 运维 → 进程', '需要独立绑定的通信 Agent 和安全启停能力。发送结果未知或排空未完成时，先核对原作业。'],
       ] } },
       { title: '配置开关不是一回事', paragraphs: ['端口停用、站点停止读取、进程停止是不同状态；停止站点读取不应被当作禁止控制的安全锁。采集配置、CSV、计算配置分别在对应页面维护。', '安全启停先拒绝新命令并等待已接受事务结束；排空超时、占用或结果不明时停止流程。保留原作业，补查，不换编号重试，不删锁或维护状态。人为停止会持久保存，升级和守护重启不应擅自恢复。', '通信来源仅展示其声明支持的配置与运维能力；配置格式和字段以该程序为准，不能把采集 config.toml 直接套给通信程序。'] },
       { title: '导入、下载、备份和版本冲突', steps: ['展开“导入、下载与备份（可选）”。本地文件或自动备份只载入当前文件草稿，不直接保存或重启；已有更改时先确认是否替换。', '“下载草稿”保存当前编辑内容；“下载已读取配置”保存编辑基线。两者可能不同，恢复备份也仍须校验并显式保存。', '“刷新文件版本（保留草稿）”读取新版本但保留你的编辑；它不是授权覆盖。别人已保存时，比较新旧内容后合并。', '确定不要本地改动时，才用“放弃草稿并载入最新”并确认。读取失败应保留原草稿；文件大小超限或备份不属于当前来源版本时不可强行载入。'], caution: '未保存草稿仅在本次网页登录期间保留内存副本。刷新整个网页、退出或登录失效后可能丢失，长时间编辑请下载副本。自动备份是单个配置文件的历史，不是软件安装包或完整数据库恢复点。' },
-    ], links: [{ to: '/sources', label: '打开下级 OPC 与运维' }],
+    ], links: [{ to: '/sources', label: '打开下级来源与运维' }],
   },
   {
     id: 'calculations', category: '日常操作', title: '计算中心与状态输入',
@@ -184,37 +190,47 @@ const baseHelpTopics: readonly HelpTopic[] = [
   },
   {
     id: 'communication', category: 'OPC 接入', title: '机组同步：接收与发送',
-    summary: '使用原始 DATA.* 变量名；网页可选变化触发和缺项补齐；已写入值不过期，发送受开关和串口状态约束，逐点与整包原子提交分别使用。',
+    summary: '管理端 4840 发布下划线 DATA_* 节点（仅下级 4842 与 TransmitSnapshot JSON 的 fields 键保留点号 DATA.*）；网页可选变化触发和缺项补齐；已写入值不过期，发送受开关和串口状态约束，逐点与整包原子提交分别使用。',
     related: ['connect', 'selection', 'configuration'],
     sections: [
-      { title: '先确认角色和边界', paragraphs: ['以下点表是 31 的 1 号侧示例角色：接收 9→1，发送 1→9；组 unit-sync-46、来源 communicate-46。它不是查询轮询，而是双方按错开时序同步，碰撞处理遵循通信程序调度。实际角色和启用状态必须核对来源配置。', '业务 NodeId 为 ns=2;s= 加下面的完整原始变量名，不添加 rx、TX、机组或 KKS 前缀。实时启停状态以串口通信页面为准。串口/发送停用时写入被拒绝，业务质量可为 BadOutOfService，不能擅自启用来消除提示。'] },
-      { title: '接收点：只读，共 15 项', nodes: [
-        { name: 'ns=2;s=DATA.Header.nBlock.z', type: 'UInt32', access: '只读', description: '有效帧身份 9；没有有效帧时不能用零值推断机组。' },
-        { name: 'ns=2;s=DATA.AES.SGC85.State', type: 'String', access: '只读', description: '5 字节原始块，10 个十六进制字符，不套用 Fire 状态。' },
-        { name: 'ns=2;s=DATA.AES.GMM1', type: 'String', access: '只读', description: '35 字节，70 个十六进制字符。' },
-        { name: 'ns=2;s=DATA.PumpStationCtrl[0]', type: 'String', access: '只读', description: '8 字节，16 字符；[0] 属于名称，IndexRange 留空。' },
-        ...receiveFireNames.map((name) => ({ name: `ns=2;s=${name}`, type: 'UInt32', access: '只读', description: '楼宇 Fire 状态，编号见下表。' })),
+      { title: '先确认角色和边界', paragraphs: ['以下点表是 31 的 1 号侧示例角色：接收 9→1，发送 1→9；组 unit-sync-46、来源 communicate-46。它不是查询轮询，而是双方按错开时序同步，碰撞处理遵循通信程序调度。实际角色和启用状态必须核对来源配置。', '连接管理端 4840 时，业务 NodeId 为 ns=2;s= 加下面的完整下划线名称（将原始 DATA.* 中的点号替换为下划线），不添加 rx、TX、机组或 KKS 前缀。仅直连下级 4842 和 TransmitSnapshot JSON 的 fields 键保留原始点号 DATA.* 名称。实时启停状态以串口通信页面为准。串口/发送停用时写入被拒绝，业务质量可为 BadOutOfService，不能擅自启用来消除提示。'] },
+      { title: '接收点：只读，共 26 项', nodes: [
+        { name: 'ns=2;s=DATA_Header_nBlock_z', type: 'UInt32', access: '只读', description: '有效帧身份 9；没有有效帧时不能用零值推断机组（下级 4842 原名 DATA.Header.nBlock.z）。' },
+        { name: 'ns=2;s=DATA_AES_SGC85_State', type: 'String', access: '只读', description: '5 字节原始块，10 个十六进制字符，不拆分、不套用 Fire 规则（下级 4842 原名 DATA.AES.SGC85.State）。' },
+        { name: 'ns=2;s=DATA_AES_GMM1', type: 'String', access: '只读', description: '35 字节，70 个十六进制字符（下级 4842 原名 DATA.AES.GMM1）。' },
+        { name: 'ns=2;s=DATA_PumpStationCtrl[0]', type: 'String', access: '只读', description: '8 字节，16 字符；[0] 属于名称，IndexRange 留空（下级 4842 原名 DATA.PumpStationCtrl[0]）。' },
+        ...receiveFireBuildings.flatMap((building): HelpNode[] => [
+          { name: `ns=2;s=DATA_Buildings_${building}_Fire`, type: 'UInt32', access: '只读', description: `楼宇 Fire 首字节（0–255），参考值见下表（下级 4842 原名 DATA.Buildings.${building}.Fire）。` },
+          { name: `ns=2;s=DATA_Buildings_${building}_Fire_01`, type: 'UInt32', access: '只读', description: `楼宇 Fire 后四字节大端 UInt32，与同名 Fire 配合区分常亮/闪烁（下级 4842 原名 DATA.Buildings.${building}.Fire_01）。` },
+        ]),
       ] },
-      { title: '发送输入：读写，共 39 项', nodes: [
-        { name: 'ns=2;s=DATA.Header.detectorTemp3', type: 'UInt32', access: '读写', description: '0–255，原始温度字节，不自行换算。' },
-        { name: 'ns=2;s=DATA.Header.detectorTemp6', type: 'UInt32', access: '读写', description: '0–255，原始温度字节。' },
-        { name: 'ns=2;s=DATA.AKONs.1CYE18GH204.HW', type: 'String', access: '读写', description: '969 字节，严格 1938 个十六进制字符。' },
-        { name: 'ns=2;s=DATA.PumpStationCtrl', type: 'String', access: '读写', description: '8 字节，16 字符；与接收的 [0] 名称不同。' },
-        ...transmitFireNames.map((name) => ({ name: `ns=2;s=${name}`, type: 'UInt32', access: '读写', description: '仅允许 1–8；不能传 String 或 Double。' })),
-      ], paragraphs: ['原始块 String 只含 0–9、A–F/a–f，不能带空格、0x、分隔符或省略前导零，不是 ByteString。发送身份由程序填写，不把 DATA.Header.nBlock.z 放进发送输入。'] },
-      { title: 'Fire 状态编号', table: { headings: ['UInt32', '含义', '原始五字节（十六进制）'], rows: [
-        ['0', '未知编码，仅接收可能出现，不能发送', '无固定对应'], ['1', '正常', '0A 85 00 06 00'],
-        ['2', '红色报警', '01 88 00 07 00'], ['3', '红色报警闪', '01 C8 00 07 00'],
-        ['4', '黄色报警', '05 86 00 0C 00'], ['5', '黄色报警闪', '05 A6 00 0C 00'],
-        ['6', '故障报警', '06 82 00 12 00'], ['7', '故障报警闪', '06 C2 00 12 00'], ['8', '闭锁', '09 85 00 04 00'],
-      ] }, paragraphs: ['编号只适用于 DATA.Buildings.*.Fire，不适用于 HW、AES、GMM、泵站原始块。某些故障共用相同五字节，协议不能区分具体原因。Good/0 表示未知编码；非 Good/0 不能当成收到有效状态。'] },
-      { title: '逐点写入步骤', steps: ['同一 Session 核对选源为 communicate-46，读取 TransmitStatus，确认 input_mode=individual、send_on_change、missing_input_policy。', '新策略默认 fill_normal：可只提供实际输入，1→9从未写入的字段用历史接收样本（含故障/未知编码），9→1楼宇补1、其余补零；这是发送默认值，不是设备正常观测。选择 require_complete 时必须写齐39项。每项检查节点级 Write 结果。', '客户端首次写入后只需在值变化时更新；通信程序重启后重新提供当前值。变化立即写OPC；开启send_on_change才在串口安全机会尽快发送整包，同值写入不触发变化发送。', '一次 Write 携带39个节点仍非原子事务；有跨字段一致性要求请用整包提交。Read/Subscribe不修改发送值，补齐也不把OPC输入改为Good。'], examples: [{ title: '单点写入格式示例', text: 'NodeId: ns=2;s=DATA.Buildings.11UBE.Fire\nAttribute: Value\nValueType: UInt32\nValue: 2\nIndexRange: 留空', note: '2代表红色报警。其他项按缺项策略处理；配置补齐时也不等于设备实际正常。这是格式说明，不是批准发送的业务数据。' }] },
+      { title: '发送输入：读写，共 74 项', nodes: [
+        { name: 'ns=2;s=DATA_Header_detectorTemp3', type: 'UInt32', access: '读写', description: '0–255，原始温度字节，不自行换算（下级 4842 原名 / JSON 键：DATA.Header.detectorTemp3）。' },
+        { name: 'ns=2;s=DATA_Header_detectorTemp6', type: 'UInt32', access: '读写', description: '0–255，原始温度字节（下级 4842 原名 / JSON 键：DATA.Header.detectorTemp6）。' },
+        { name: 'ns=2;s=DATA_AKONs_1CYE18GH204_HW', type: 'String', access: '读写', description: '969 字节，严格 1938 个十六进制字符（下级 4842 原名 / JSON 键：DATA.AKONs.1CYE18GH204.HW）。' },
+        { name: 'ns=2;s=DATA_PumpStationCtrl', type: 'String', access: '读写', description: '8 字节，16 字符；与接收的 [0] 名称不同（下级 4842 原名 / JSON 键：DATA.PumpStationCtrl）。' },
+        ...transmitFireBuildings.flatMap((building): HelpNode[] => [
+          { name: `ns=2;s=DATA_Buildings_${building}_Fire`, type: 'UInt32', access: '读写', description: `楼宇 Fire 首字节，仅允许 0–255；不能传 String 或 Double（下级 4842 原名 / JSON 键：DATA.Buildings.${building}.Fire）。` },
+          { name: `ns=2;s=DATA_Buildings_${building}_Fire_01`, type: 'UInt32', access: '读写', description: `楼宇 Fire 后四字节大端 UInt32（0–4294967295）；不能传 String 或 Double（下级 4842 原名 / JSON 键：DATA.Buildings.${building}.Fire_01）。` },
+        ]),
+      ], paragraphs: ['原始块 String 只含 0–9、A–F/a–f，不能带空格、0x、分隔符或省略前导零，不是 ByteString。发送身份由程序填写，不把 DATA_Header_nBlock_z（下级 4842 原名 DATA.Header.nBlock.z）放进发送输入。'] },
+      { title: 'Fire 五字节拆分与参考值', table: { headings: ['含义', '原始五字节（十六进制）', 'Fire（首字节，UInt32）', 'Fire_01（后四字节大端，UInt32）'], rows: [
+        ['正常', '0A 85 00 06 00', '10 (0x0A)', '2231371264 (0x85000600)'],
+        ['红色报警', '01 88 00 07 00', '1 (0x01)', '2281703168 (0x88000700)'],
+        ['红色报警闪', '01 C8 00 07 00', '1 (0x01)', '3355444992 (0xC8000700)'],
+        ['黄色报警', '05 86 00 0C 00', '5 (0x05)', '2248150016 (0x86000C00)'],
+        ['黄色报警闪', '05 A6 00 0C 00', '5 (0x05)', '2785020928 (0xA6000C00)'],
+        ['故障报警', '06 82 00 12 00', '6 (0x06)', '2181042688 (0x82001200)'],
+        ['故障报警闪', '06 C2 00 12 00', '6 (0x06)', '3254784512 (0xC2001200)'],
+        ['闭锁', '09 85 00 04 00', '9 (0x09)', '2231370752 (0x85000400)'],
+      ] }, paragraphs: ['每栋楼的原始五字节 Fire 拆分为两个 UInt32 变量：DATA_Buildings_*_Fire 为第 0 字节（0–255，发送超过 255 会被拒绝），DATA_Buildings_*_Fire_01 为第 1–4 字节按大端序（Big-Endian）组成的无符号 32 位整数（0–4294967295）。下级 4842 原名及 TransmitSnapshot JSON 的 fields 键保留点号：DATA.Buildings.*.Fire 与 DATA.Buildings.*.Fire_01。', '该拆分只适用于楼宇 Fire，不适用于 HW、AES（含 DATA_AES_SGC85_State，保持 5 字节 10 字符十六进制 String）、GMM、泵站原始块。常亮与闪烁报警共用同一首字节（如红警与红警闪均为 1、黄警均为 5、故障均为 6），必须结合 Fire_01 区分，发送时两个变量须成对设置。未列在表中的五字节组合也按原始字节透传；某些故障共用相同五字节，协议不能区分具体原因；同时检查质量码，非 Good 时的 0 不能当成有效状态。'] },
+      { title: '逐点写入步骤', steps: ['同一 Session 核对选源为 communicate-46，读取 TransmitStatus，确认 input_mode=individual、send_on_change、missing_input_policy。', '新策略默认 fill_normal：可只提供实际输入，1→9从未写入的字段用历史接收样本（含故障/未定义五字节），9→1楼宇补正常（Fire=10、Fire_01=2231371264）、其余补零；这是发送默认值，不是设备正常观测。选择 require_complete 时必须写齐74项。每项检查节点级 Write 结果。', '客户端首次写入后只需在值变化时更新；通信程序重启后重新提供当前值。变化立即写OPC；开启send_on_change才在串口安全机会尽快发送整包，同值写入不触发变化发送。', '一次 Write 携带74个节点仍非原子事务；同一楼宇的 Fire 与 Fire_01 分开写入可能短时不同步，有跨字段一致性要求请用整包提交。Read/Subscribe不修改发送值，补齐也不把OPC输入改为Good。'], examples: [{ title: '单点写入格式示例', text: 'NodeId: ns=2;s=DATA_Buildings_11UBE_Fire\nAttribute: Value\nValueType: UInt32\nValue: 1\nIndexRange: 留空\n\nNodeId: ns=2;s=DATA_Buildings_11UBE_Fire_01\nAttribute: Value\nValueType: UInt32\nValue: 2281703168\nIndexRange: 留空', note: '管理端 4840 使用下划线名称 DATA_Buildings_11UBE_Fire 与 DATA_Buildings_11UBE_Fire_01（仅直连下级 4842 或 TransmitSnapshot JSON 的 fields 键保留点号 DATA.Buildings.11UBE.Fire 与 DATA.Buildings.11UBE.Fire_01）。Fire=1（0x01）配合 Fire_01=2281703168（0x88000700）表示红色报警（若为红色报警闪则 Fire_01=3355444992 / 0xC8000700）。其他项按缺项策略处理；配置补齐时也不等于设备实际正常。这是格式说明，不是批准发送的业务数据。' }] },
       { title: '推荐：整包原子提交', nodes: [
         { name: 'ns=2;s=TransmitStatus', type: 'String（JSON）', access: '只读', description: '读取revision、input_mode、发送策略、send_ready、snapshot_fresh、filled_inputs、complete_writes与last_send_error。' },
-        { name: 'ns=2;s=TransmitSnapshot', type: 'String（JSON）', access: '读写', description: '完整 fields 和该来源当前 revision；管理端按整包转发。' },
+        { name: 'ns=2;s=TransmitSnapshot', type: 'String（JSON）', access: '读写', description: '完整 fields 和该来源当前 revision；管理端按整包转发，JSON 的 fields 键保持原始点号 DATA.*。' },
         { name: 'ns=2;s=InputRefreshIntervalMs', type: 'UInt32', access: '只读', description: '兼容只读节点，本版为 0，无需周期刷新。' },
         { name: 'ns=2;s=InputTimeoutMs', type: 'UInt32', access: '只读', description: '兼容只读节点，本版为 0，发送输入一直保留到下次写入或进程重启。' },
-      ], steps: ['从同一目标来源的TransmitStatus JSON读取revision；这不是组选源SelectionRevision。', '把下面示例的revision和全部39项替换成当前有效业务数据，整个JSON作为一个OPC String写入TransmitSnapshot。即使启用补齐，原子提交仍严格要求完整字段。', '检查节点Write结果，Good后revision加1；值变化时提交完整新快照，之后持续使用该快照；串口尽快发送另由send_on_change控制。', '管理端订阅缓存可能短暂滞后；等待状态推进。冲突或回复不明时先核对原结果，不用旧revision反复重投。'], caution: '整包模式与逐点模式不要混写。已接受的整包快照持续发送到下次成功提交或通信程序重启。生产环境建议一个物理来源只有一个写入者；切源不撤回旧来源已接受的快照，也不是停止发送。', examples: [{ title: '完整 39 项 JSON 格式示例', text: atomicExample, note: 'revision=0、温度、全零原始块及Fire=1都是演示值，须替换当前revision和实际业务值。HW为969字节，未省略字段。' }] },
+      ], steps: ['从同一目标来源的TransmitStatus JSON读取revision；这不是组选源SelectionRevision。', '把下面示例的revision和全部74项替换成当前有效业务数据，整个JSON作为一个OPC String写入TransmitSnapshot。即使启用补齐，原子提交仍严格要求完整字段。', '检查节点Write结果，Good后revision加1；值变化时提交完整新快照，之后持续使用该快照；串口尽快发送另由send_on_change控制。', '管理端订阅缓存可能短暂滞后；等待状态推进。冲突或回复不明时先核对原结果，不用旧revision反复重投。'], caution: '整包模式与逐点模式不要混写。已接受的整包快照持续发送到下次成功提交或通信程序重启。生产环境建议一个物理来源只有一个写入者；切源不撤回旧来源已接受的快照，也不是停止发送。', examples: [{ title: '完整 74 项 JSON 格式示例', text: atomicExample, note: 'TransmitSnapshot 的 JSON fields 键保持原始点号（如 DATA.Buildings.11UBE.Fire 与 DATA.Buildings.11UBE.Fire_01），不要替换为下划线。revision=0、温度、全零原始块以及正常示例 Fire=10 / Fire_01=2231371264（0x85000600）都是演示值，须替换当前revision和实际业务值。HW为969字节，未省略字段。' }] },
       { title: '如何确认发送状态', paragraphs: ['Write Good仅表示输入/快照被接受。snapshot_fresh表示客户端输入实际齐全；补齐时它可为false而send_ready=true。send_ready只表示开关及输入策略满足，不证明串口已打开或发出。结合missing_inputs、stale_inputs、filled_inputs、send_wait_reason与change_pending判断。', 'transmission_in_progress表示写入或排空中；complete_writes仅在驱动输出队列排空及保守线速保护完成后增加，不证明对方收到或处理。tx_result_unknown=true表示发送完成不明，保留维护占用并停止自动发送；普通串口重连不清除或重投。协议没有逐包ACK，不等待采集程序的00 50 50，也不进入采集命令FIFO。', '同一串口最多一包在途，发送中的包内容固定。期间输入只覆盖最新待发快照；排空及线速保护后还须满足本机和接收侧空闲条件，再发送最新整包。周期或变化发送都不逐条保存中间值。'] },
     ], links: [{ to: '/communication', label: '打开串口通信诊断' }, { to: '/sources', label: '查看通信来源与配置' }, { to: '/points', label: '浏览通信点位' }],
   },
@@ -224,7 +240,7 @@ const baseHelpTopics: readonly HelpTopic[] = [
     related: ['logging', 'acquisition', 'system-settings'],
     sections: [
       { title: '要看哪一种版本', table: { headings: ['信息', '入口', '注意'], rows: [
-        ['当前管理端、下级、Agent 软件', '系统信息 → 软件版本；全主机软件在 Semaphore', '看实际运行证据、观测时间及离线缓存，不把磁盘文件版本当成运行版本。'],
+        ['当前管理端、下级、Agent 软件', '系统维护 → 版本与集群（软件版本）；全主机软件在 Semaphore', '看实际运行证据、观测时间及离线缓存，不把磁盘文件版本当成运行版本。'],
         ['通信模块与 PLC 版本', '设备版本', '属于来源+串口+站点，不随 Session 选源；离线或查询失败保留上次值并显示过期。'],
       ] } },
       { title: '模块版本查询不是纯读取', paragraphs: ['站点类型可选 unknown、domestic、legacy_russian。同一串口可混用；未知和俄供不主动发送版本请求。国产站点可按规则自动查询一次或从 Web 手动刷新，查询会发送真实串口报文。', '配置国产但实测全 FF 会显示类型不一致，不自动改配置。硬件超时、坏帧不应被当成俄供；失败保留上次成功版本并标记过期。执行查询前确认实际类型和现场许可。'] },
@@ -235,19 +251,19 @@ const baseHelpTopics: readonly HelpTopic[] = [
         ['PLC版本 / 原始值', 'V0.5 / 0x0005', '与通信模块版本不同，不能拿软件构建提交代替。'],
         ['四字节载荷', '01 04 00 05', '完整合法版本响应的载荷；只有全FF才表示实测俄供。'],
       ] }, paragraphs: ['管理OPC的Sources/<来源>/Ports/<转义串口>/Devices/<站点>下可只读查看版本和时间，和Session选源无关。Web负责类型配置和查询，不提供可写的OPC版本配置方法。'] },
-    ], links: [{ to: '/settings', label: '查看软件版本' }, { to: '/device-versions', label: '查看设备版本' }, { to: '/lower-logs', label: '查看下级日志' }, { to: '/operations', label: '查看告警与审计' }],
+    ], links: [{ to: '/settings?tab=diagnostics', label: '查看软件版本' }, { to: '/device-versions', label: '查看设备版本' }, { to: '/lower-logs', label: '查看下级日志' }, { to: '/operations', label: '查看告警与审计' }],
   },
   {
     id: 'platform', category: '软件维护升级', title: '软件维护、升级与恢复',
     summary: '日常发布只去现有 Semaphore，不在 OPC 帮助页另建发布入口或执行队列。',
     related: ['platform-hosts', 'relationships', 'system-settings'],
     sections: [
-      { title: '上传一个新版本', steps: ['通过“系统信息 → 机器台账”的平台链接打开 Semaphore。沿用平台已有登录，和 OPC 管理网页是两套登录。', '“软件包 → 上传软件包”选择构建工具生成的单组件 *.rcd.tar.gz，等待组件、架构、版本及摘要校验；上传不会部署。', '在设备或软件包页点击升级，选择软件版本与兼容主机，核对当前版本、目标版本和受影响程序。', '确认本次控制暂停及维护范围后提交一次；多机按 30 → 58 → 31 串行，失败或结果未知不继续。', '在“操作任务”查看阶段与原生日志；完成后检查实际运行映像与版本。任务 Success 不等于所有物理站点通信正常。'], paragraphs: ['包只带单个程序与公开发布清单，不包含现场配置、数据库、日志、PKI、秘密或任意安装脚本。升级一个组件不能替换其他组件。串口通信程序要核对独立 Agent 和维护能力，平台禁止的操作不得绕过。'] },
+      { title: '上传一个新版本', steps: ['通过“系统维护 → 版本与集群（机器台账）”的平台链接打开 Semaphore。沿用平台已有登录，和 OPC 管理网页是两套登录。', '“软件包 → 上传软件包”选择构建工具生成的单组件 *.rcd.tar.gz，等待组件、架构、版本及摘要校验；上传不会部署。', '在设备或软件包页点击升级，选择软件版本与兼容主机，核对当前版本、目标版本和受影响程序。', '确认本次控制暂停及维护范围后提交一次；多机按 30 → 58 → 31 串行，失败或结果未知不继续。', '在“操作任务”查看阶段与原生日志；完成后检查实际运行映像与版本。任务 Success 不等于所有物理站点通信正常。'], paragraphs: ['包只带单个程序与公开发布清单，不包含现场配置、数据库、日志、PKI、秘密或任意安装脚本。升级一个组件不能替换其他组件。串口通信程序要核对独立 Agent 和维护能力，平台禁止的操作不得绕过。'] },
       { title: '新增主机或软件种类', steps: ['已有组件的新版本直接上传；其他软件先“软件包 → 添加软件种类”登记固定运行定义。首版只接受 Linux 单 ELF 程序，不支持任意脚本、容器或 Windows 安装器。', '空白主机须有 Linux、Python3、systemd、SSH 和非 root 服务账户；首次安装需要受控提权。先在高级管理保存原生加密凭据。', '“设备与版本 → 添加主机”，填写固定地址、账户并下拉选择凭据；从可信渠道核对完整主机密钥指纹后确认。', '只读预检成功后登记主机，再选兼容包明确首次安装。首次安装拒绝覆盖已有程序/服务/数据，安装后保持停止、待配置，不自动启用串口。'], caution: '已有主机的未知状态不能当成“未安装”。不要为接入关闭主机指纹校验、放宽 KYSEC 或覆盖现场配置。' },
       { title: '恢复与未知结果', steps: ['从“设备详情 → 组件 → 版本历史”选择有证据且兼容的成功版本，确认重启影响。恢复是新任务，不改写原历史。', '默认只恢复程序，保留当前配置、数据库和维护身份。不兼容或缺少包的版本不能一键恢复。', 'SSH/HTTP 回复丢失后查询原操作和原任务，不重新提交；接入与首装记录也可找回原作业。结果未知保留占用。', '能够证明安全时才自动恢复；进程不明、磁盘或 KYSEC 拒绝、恢复失败交维护人员处理，不反复重启或删除状态文件。'] },
-      { title: '主机资源与检查结果', paragraphs: ['Semaphore 的设备列表/详情显示 CPU、内存、磁盘和网络快照，每分钟检查。刷新页面只读已有结果，“检查状态”才创建新只读任务；超过 180 秒或连接失败显示历史时间，不伪装实时在线。', '网卡 up 只说明链路状态，不证明 OPC 或串口设备正常。管理端自身资源在“系统信息”查看；软件检查与物理设备故障分别处理。'] },
+      { title: '主机资源与检查结果', paragraphs: ['Semaphore 的设备列表/详情显示 CPU、内存、磁盘和网络快照，每分钟检查。刷新页面只读已有结果，“检查状态”才创建新只读任务；超过 180 秒或连接失败显示历史时间，不伪装实时在线。', '网卡 up 只说明链路状态，不证明 OPC 或串口设备正常。管理端自身资源在“系统维护 → 运行与会话”查看；软件检查与物理设备故障分别处理。'] },
       { title: '安全启停与平台自身维护', paragraphs: ['在“设备与版本 → 查看详情”找到 OPC 管理端组件，再选择启动、停止或重启。不需要先选择软件包；确认维护范围后进入原生任务，先排空已接受命令再停止，结果不明不自动强杀。', '采集程序的普通启停请打开 OPC 管理网页，由目标 Agent 执行；Agent 升级则由平台独立协调，可能影响其采集子进程。人为停止的程序升级后仍应保持停止。', 'Semaphore 自身、加密配置及受控 Ansible/发布脚本由维护人员成套更新，不能把平台程序当成 OPC 管理端组件上传。先备份平台数据库、加密配置、包目录和原二进制，等待已有任务结束，再在授权窗口更新与核对。只重启平台不应停止业务软件；平台版本恢复必须使用配套的数据兼容检查，不能只换旧二进制。'], caution: '截图中若显示“需要先获得近期成功的软件状态检查”，先查原任务/日志；不要把历史快照伪装实时，也不要为解除禁用删除锁或更改维护代次。' },
-    ], links: [{ to: '/settings', label: '查看平台链接与台账' }],
+    ], links: [{ to: '/settings?tab=diagnostics', label: '查看平台链接与台账' }],
   },
   {
     id: 'troubleshooting', category: '日常操作', title: '常见问题：从哪一层查起',

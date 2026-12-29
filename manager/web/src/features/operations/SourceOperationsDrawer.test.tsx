@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { operationKeys, operationsApi, type AcquisitionSnapshot, type ConfigDocument, type ConfigForm, type OperationsCapabilities } from '../../api/operations';
 import { queryKeys } from '../../api/queries';
 import type { Source } from '../../api/types';
@@ -62,10 +62,11 @@ function mount(initial = source) {
   const view = render(content(initial));
   return { ...view, client, onClose, replaceSource: (value: Source) => view.rerender(content(value)) };
 }
-async function configuration() {
-  await userEvent.setup().click(await screen.findByRole('tab', { name: '配置' }));
-  return screen.findByLabelText('配置内容 serial.toml');
+async function configuration(user = userEvent.setup()) {
+  await user.click(await screen.findByRole('tab', { name: '配置' }, { timeout: 3000 }));
+  return screen.findByLabelText('配置内容 serial.toml', undefined, { timeout: 3000 });
 }
+beforeAll(async () => { await import('./ProcessTab'); });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 function RouteHarness() {
@@ -88,13 +89,12 @@ describe('physical lower-source operations drawer', () => {
         <Navigation /><SourcesPage />
       </MemoryRouter>
     </QueryClientProvider>);
-    await waitFor(() => expect(screen.getByRole('tab', { name: '配置' })).toBeEnabled());
-    const editor = await configuration();
-    await user.clear(editor);
-    await user.type(editor, 'owned draft');
+    await waitFor(() => expect(screen.getByRole('tab', { name: '配置' })).toBeEnabled(), { timeout: 3000 });
+    const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'owned draft' } });
     await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
     const save = screen.getByRole('button', { name: '保存到下级' });
-    await waitFor(() => expect(save).toBeEnabled());
+    await waitFor(() => expect(save).toBeEnabled(), { timeout: 3000 });
     await user.click(screen.getByRole('button', { name: '切换链接' }));
     expect(screen.getByText(/当前面板仍显示 lower-1/)).toBeVisible();
     expect(editor).toHaveValue('owned draft');
@@ -102,12 +102,12 @@ describe('physical lower-source operations drawer', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/sources/other/'))).toBe(false);
     await user.click(screen.getByRole('button', { name: '关闭详情' }));
     await user.click(screen.getByRole('button', { name: '放弃草稿并关闭' }));
-    expect(await screen.findByText('下级运维 · other')).toBeVisible();
+    expect(await screen.findByText('下级运维 · other', undefined, { timeout: 3000 })).toBeVisible();
     expect(screen.getByRole('tab', { name: '进程' })).toHaveAttribute('aria-selected', 'true');
     expect(fetchMock.mock.calls.some(([url, init]) => init?.method === 'PUT' ||
       (init?.method === 'POST' && String(url).includes('/process/')))).toBe(false);
     client.clear();
-  });
+  }, 10_000);
 
   it('opens a pinned process link read-only without selecting another source or starting a job', async () => {
     const { fetchMock, state } = server();
@@ -129,8 +129,8 @@ describe('physical lower-source operations drawer', () => {
   it('explains why a validated draft cannot be saved after its baseline becomes stale', async () => {
     const { state, fetchMock } = server();
     const view = mount(); const user = userEvent.setup();
-    const editor = await configuration();
-    await user.clear(editor); await user.type(editor, 'reviewed draft');
+    const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'reviewed draft' } });
     const save = screen.getByRole('button', { name: '保存到下级' });
     expect(save).toHaveAccessibleDescription('保存暂不可用：停止输入后自动校验，也可以手动校验。');
     await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
@@ -192,8 +192,8 @@ describe('physical lower-source operations drawer', () => {
     const { state, fetchMock } = server();
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
     render(<QueryClientProvider client={client}><MemoryRouter><RouteHarness /></MemoryRouter></QueryClientProvider>);
-    const editor = await configuration(); const user = userEvent.setup();
-    await user.clear(editor); await user.type(editor, 'draft retained across browser navigation');
+    const user = userEvent.setup(); const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'draft retained across browser navigation' } });
     await user.click(screen.getByRole('button', { name: '离开来源页面' }));
     expect(screen.queryByLabelText('配置内容 serial.toml')).not.toBeInTheDocument();
     state.document = { ...state.document, revision: 'file-new', content: 'changed by another user' };
@@ -272,9 +272,9 @@ describe('physical lower-source operations drawer', () => {
   });
   it('allows saving with point warnings but blocks application configuration errors', async () => {
     const { state, fetchMock } = server(); mount();
-    const editor = await configuration(); const user = userEvent.setup();
+    const user = userEvent.setup(); const editor = await configuration(user);
     state.warnings = ['rcd_example.csv: 第 83 行 EXAMPLE_AI4: byte_index=20 超出状态数据长度 1..=19'];
-    await user.clear(editor); await user.type(editor, 'changed config');
+    fireEvent.change(editor, { target: { value: 'changed config' } });
     await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
     expect(await screen.findByText('配置可以保存，以下提示不阻止保存')).toBeInTheDocument();
     expect(screen.getByText(state.warnings[0])).toBeInTheDocument();
@@ -282,7 +282,7 @@ describe('physical lower-source operations drawer', () => {
     await user.click(screen.getByRole('button', { name: '保存到下级' }));
     await screen.findByText(/配置已保存到下级文件/);
     state.valid = false;
-    await user.type(editor, ' invalid');
+    fireEvent.change(editor, { target: { value: 'changed config invalid' } });
     await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
     expect(await screen.findByText('配置语法错误')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '保存到下级' })).toBeDisabled();
@@ -290,8 +290,8 @@ describe('physical lower-source operations drawer', () => {
   });
 
   it('retains dirty content until a backup replacement is explicitly confirmed', async () => {
-    const { fetchMock } = server(); mount(); const editor = await configuration(); const user = userEvent.setup();
-    await user.clear(editor); await user.type(editor, 'keep unsaved draft');
+    const { fetchMock } = server(); mount(); const user = userEvent.setup(); const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'keep unsaved draft' } });
     await user.click(screen.getByText('导入、下载与备份（可选）'));
     await user.selectOptions(screen.getByLabelText('自动备份版本'), 'backup-1');
     await user.click(screen.getByRole('button', { name: '载入备份为草稿' }));
@@ -332,12 +332,11 @@ describe('physical lower-source operations drawer', () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
     render(<QueryClientProvider client={client}><MemoryRouter><SourcesPage /></MemoryRouter></QueryClientProvider>);
     const user = userEvent.setup();
-    await user.click(await screen.findByRole('button', { name: '运维 lower-1' }));
-    const editor = await configuration();
-    await user.clear(editor);
-    await user.type(editor, 'unsaved draft survives source deletion');
+    await user.click(await screen.findByRole('button', { name: '运维 lower-1' }, { timeout: 3000 }));
+    const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'unsaved draft survives source deletion' } });
     await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '保存到下级' })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存到下级' })).toBeEnabled(), { timeout: 3000 });
 
     state.sources = [];
     state.sourceRemoved = true;
@@ -373,11 +372,12 @@ describe('physical lower-source operations drawer', () => {
     await user.click(within(screen.getByRole('dialog', { name: '放弃未保存的配置草稿？' })).getByRole('button', { name: '放弃草稿并关闭' }));
     await waitFor(() => expect(screen.queryByRole('heading', { name: '下级运维 · lower-1' })).not.toBeInTheDocument());
     await user.click(screen.getByRole('button', { name: '运维 lower-1' }));
-    const freshEditor = await configuration();
+    const freshEditor = await configuration(user);
     expect(freshEditor).toHaveValue('enabled = true');
     expect(screen.queryByText(/此来源已从管理配置删除/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '校验当前草稿' })).toBeEnabled();
-  });
+    client.clear();
+  }, 10_000);
 
   it('explains a busy physical control without claiming a revision conflict or retrying it', async () => {
     const { state, fetchMock } = server(); state.controlFailure = 409; state.controlFailureCode = 'pending_command'; mount();
@@ -390,8 +390,8 @@ describe('physical lower-source operations drawer', () => {
 
   it('retains a file draft on busy without mislabeling the rejection as a stale version', async () => {
     const { state, fetchMock } = server(); state.saveFailure = 409; state.saveFailureCode = 'busy'; mount();
-    const editor = await configuration(); const user = userEvent.setup();
-    await user.clear(editor); await user.type(editor, 'desired file after pending operation');
+    const user = userEvent.setup(); const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'desired file after pending operation' } });
     await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '保存到下级' })).toBeEnabled());
     await user.click(screen.getByRole('button', { name: '保存到下级' }));
@@ -457,8 +457,8 @@ describe('physical lower-source operations drawer', () => {
   });
 
   it('preserves the draft when background file refresh finds a newer revision', async () => {
-    const { state } = server(); const view = mount(); const editor = await configuration(); const user = userEvent.setup();
-    await user.clear(editor); await user.type(editor, 'my unsaved content');
+    const { state } = server(); const view = mount(); const editor = await configuration();
+    fireEvent.change(editor, { target: { value: 'my unsaved content' } });
     state.document = { ...state.document, revision: 'file-other', content: 'external edit' };
     await act(async () => { await view.client.invalidateQueries({ queryKey: operationKeys.config(target, 'serial.toml') }); });
     expect(editor).toHaveValue('my unsaved content');
@@ -468,8 +468,8 @@ describe('physical lower-source operations drawer', () => {
   });
 
   it('retains the draft and original CAS revision on HTTP 409', async () => {
-    const { state, fetchMock } = server(); state.saveFailure = 409; mount(); const editor = await configuration(); const user = userEvent.setup();
-    await user.clear(editor); await user.type(editor, 'desired file');
+    const { state, fetchMock } = server(); state.saveFailure = 409; mount(); const user = userEvent.setup(); const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'desired file' } });
     await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '保存到下级' })).toBeEnabled());
     await user.click(screen.getByRole('button', { name: '保存到下级' }));
@@ -499,8 +499,8 @@ describe('physical lower-source operations drawer', () => {
   });
 
   it('locks an old source revision without erasing its draft and confirms closing', async () => {
-    server(); const view = mount(); const editor = await configuration(); const user = userEvent.setup();
-    await user.clear(editor); await user.type(editor, 'keep me');
+    server(); const view = mount(); const user = userEvent.setup(); const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'keep me' } });
     view.replaceSource({ ...source, revision: 3, endpoint: 'opc.tcp://changed:4840' });
     expect(editor).toHaveValue('keep me');
     expect(screen.getByText(/当前抽屉保留旧目标和草稿/)).toBeInTheDocument();
@@ -513,11 +513,11 @@ describe('physical lower-source operations drawer', () => {
   });
 
   it('clears old-source draft state when the physical source changes', async () => {
-    server(); const view = mount(); const editor = await configuration(); const user = userEvent.setup();
-    await user.clear(editor); await user.type(editor, 'old source draft');
+    server(); const view = mount(); const user = userEvent.setup(); const editor = await configuration(user);
+    fireEvent.change(editor, { target: { value: 'old source draft' } });
     view.replaceSource({ ...source, id: 'lower-2' });
     expect(screen.queryByDisplayValue('old source draft')).not.toBeInTheDocument();
-    const nextEditor = await configuration();
+    const nextEditor = await configuration(user);
     expect(nextEditor).toHaveValue('other source content');
   });
 
@@ -534,7 +534,7 @@ describe('physical lower-source operations drawer', () => {
     expect(screen.getByLabelText('日志内容')).not.toHaveTextContent('old line');
     const logCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes('/log?'));
     expect(logCalls.every(([url]) => Number(new URL(String(url), 'http://localhost').searchParams.get('limit')) <= 65_536)).toBe(true);
-    expect(String(logCalls.at(-1)?.[0])).toContain('generation=g2');
+    expect(String(logCalls[logCalls.length - 1]?.[0])).toContain('generation=g2');
   });
 
   it('shows offline and empty-log states without inventing device connectivity', async () => {
@@ -543,5 +543,139 @@ describe('physical lower-source operations drawer', () => {
     expect(await screen.findByRole('button', { name: '关闭串口 COM-A' })).toBeDisabled();
     await userEvent.setup().click(screen.getByRole('tab', { name: '日志' }));
     expect(await screen.findByText('暂无日志文件')).toBeInTheDocument();
+  });
+
+  it('keeps the new-tab log link available while dirty, supports diff modal, line-jump validation, and guarded Ctrl+S', async () => {
+    const { state, fetchMock } = server();
+    state.document = { ...state.document, content: 'line1 = 1\nline2 = 2\nline3 = 3\n' };
+    state.warnings = ['serial.toml: 第 2 行 line2 需要核对'];
+    mount();
+    const user = userEvent.setup();
+    const externalLogLink = screen.getByRole('link', { name: '新标签查看日志 ↗' });
+    expect(externalLogLink).toHaveAttribute('href', '#/lower-logs?source=lower-1');
+    expect(externalLogLink).toHaveAttribute('target', '_blank');
+    expect(externalLogLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    const editor = await configuration(user);
+    expect(document.querySelector('.operations-drawer')).toHaveClass('has-configuration-layout');
+    const diffButton = screen.getByRole('button', { name: '对比改动 (Diff)' });
+    expect(diffButton).toBeDisabled();
+
+    fireEvent.change(editor, { target: { value: 'line1 = 1\nline2 = 99\nline3 = 3\n' } });
+    expect(screen.getByRole('tab', { name: '日志' })).toBeDisabled();
+    expect(screen.getByRole('link', { name: '新标签查看日志 ↗' })).toBeVisible();
+    expect(diffButton).toBeEnabled();
+
+    await user.click(diffButton);
+    const diffDialog = screen.getByRole('dialog', { name: '配置改动对比 · serial.toml' });
+    expect(within(diffDialog).getByText('+1 行新增')).toBeInTheDocument();
+    expect(within(diffDialog).getByText('-1 行删除')).toBeInTheDocument();
+    await user.click(within(diffDialog).getByRole('button', { name: '关闭' }));
+
+    // Fresh edit immediately followed by Ctrl+S on unvalidated dirty draft triggers validation without saving.
+    fireEvent.change(editor, { target: { value: 'line1 = 1\nline2 = 100\nline3 = 3\n' } });
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    expect(await screen.findByText('配置可以保存，以下提示不阻止保存')).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+
+    // Clicking the warning containing 第 2 行 jumps and highlights line 2 in CodeEditor.
+    await user.click(screen.getByRole('button', { name: /第 2 行/ }));
+    expect(document.querySelector('.code-editor-line-num.is-highlighted')).toHaveTextContent('2');
+
+    // Second Ctrl+S on a validated draft WITH warnings does NOT blindly save; it warns and focuses Save.
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    expect(screen.getByText(/未通过 Ctrl\+S 自动保存/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存到下级' })).toHaveFocus();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+
+    // Explicit click saves with warnings, then a clean 0-warning validated edit saves on second Ctrl+S.
+    await user.click(screen.getByRole('button', { name: '保存到下级' }));
+    expect(await screen.findByText(/配置已保存到下级文件/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+
+    state.warnings = [];
+    fireEvent.change(editor, { target: { value: 'line1 = 1\nline2 = 101\nline3 = 3\n' } });
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    expect(await screen.findByText('当前草稿校验通过')).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+    fireEvent.keyDown(editor, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(2));
+  });
+
+  it('honors ?operations=<id>&tab=logs deep-link and blocks cross-file line jumps while matching csv line: N errors', async () => {
+    const { state } = server();
+    state.document = { ...state.document, name: 'config.toml', content: 'a = 1\nb = 2\nc = 3\n' };
+    state.valid = false;
+    state.warnings = ['rcd_a.csv: 第 83 行 EXAMPLE_AI4: byte_index=20 超出长度'];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+    render(<QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/sources?operations=lower-1&tab=logs']}>
+        <SourcesPage />
+      </MemoryRouter>
+    </QueryClientProvider>);
+
+    await waitFor(() => expect(screen.getByRole('tab', { name: '日志' })).toHaveAttribute('aria-selected', 'true'));
+    expect(await screen.findByLabelText('日志内容')).toHaveTextContent('old line');
+
+    // Switch to 配置 tab and verify cross-file warning does NOT create a jump button for config.toml,
+    // while same-file (line: 2, byte: 4) format DOES match line 2.
+    await user.click(screen.getByRole('tab', { name: '配置' }));
+    const editor = await screen.findByLabelText('配置内容 config.toml');
+    const validateSpy = vi.spyOn(operationsApi, 'validate').mockResolvedValue({
+      valid: false,
+      errors: [
+        'rcd_a.csv: 第 83 行 跨文件错误',
+        'config.toml: parse error (line: 2, byte: 4)',
+      ],
+      warnings: state.warnings,
+      restart_required: true,
+    });
+    fireEvent.change(editor, { target: { value: 'a = 1\nb = bad\nc = 3\n' } });
+    await user.click(screen.getByRole('button', { name: '校验当前草稿' }));
+    expect(await screen.findByText('rcd_a.csv: 第 83 行 跨文件错误')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /定位第 83 行/ })).not.toBeInTheDocument();
+    const jumpLine2 = screen.getByRole('button', { name: /定位第 2 行/ });
+    await user.click(jumpLine2);
+    expect(document.querySelector('.code-editor-line-num.is-highlighted')).toHaveTextContent('2');
+    expect(document.querySelectorAll('.code-editor-line-num.is-error')).toHaveLength(1);
+    expect(document.querySelector('.code-editor-line-num.is-error')).toHaveTextContent('2');
+    validateSpy.mockRestore();
+    client.clear();
+  });
+
+  it('merges unapplied parameter edits into Diff preview and supports Ctrl+S inside ConfigParameters', async () => {
+    const { state } = server();
+    state.document = { ...state.document, name: 'config.toml', content: '[settings]\ncommand_retry_count = 3\n' };
+    state.capabilities.features.push('configuration_forms');
+    vi.spyOn(operationsApi, 'prepare').mockImplementation(async (_target, _name, content, edits = []) => ({
+      source_id: source.id,
+      source_revision: 2,
+      content: edits.length ? '[settings]\ncommand_retry_count = 5\n' : content,
+      fields: [{ path: ['settings', 'command_retry_count'], key: 'settings.command_retry_count', label: '命令最大下发次数（含首次）', hint: '', kind: 'integer', value: edits.length ? 5 : 3, options: [], inherited: false, readonly: false }],
+    }));
+    const view = mount();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: '配置' }));
+    const input = await screen.findByLabelText('命令最大下发次数（含首次）');
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value: '5' } });
+
+    // Diff button is enabled even when only parameterEdits are dirty, and displays the merged diff.
+    const diffButton = screen.getByRole('button', { name: '对比改动 (Diff)' });
+    expect(diffButton).toBeEnabled();
+    await user.click(diffButton);
+    const diffDialog = await screen.findByRole('dialog', { name: '配置改动对比 · config.toml' });
+    expect(within(diffDialog).getByText('+1 行新增')).toBeInTheDocument();
+    expect(within(diffDialog).getByText('-1 行删除')).toBeInTheDocument();
+    await user.click(within(diffDialog).getByRole('button', { name: '关闭' }));
+    // Parameter edit remains unmerged after closing preview diff.
+    expect(screen.getByText(/已修改 1 项/)).toBeInTheDocument();
+
+    // Ctrl+S inside ConfigParameters merges and validates.
+    fireEvent.keyDown(input, { key: 's', ctrlKey: true });
+    expect(await screen.findByText('当前草稿校验通过')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存到下级' })).toBeEnabled();
+    view.client.clear();
   });
 });

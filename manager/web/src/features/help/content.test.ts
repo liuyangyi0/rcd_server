@@ -44,6 +44,7 @@ describe('bundled help contracts', () => {
     expect(menus.length).toBeGreaterThan(8);
     const linked = new Set(helpTopics.flatMap((topic) => topic.links.map((link) => link.to)));
     for (const route of menus) expect(linked.has(route), `missing menu guide: ${route}`).toBe(true);
+    expect(linked.has('/flow'), 'missing topbar monitor guide: /flow').toBe(true);
     const nodes = helpTopics.flatMap((topic) => topic.sections.flatMap((section) => section.nodes ?? []));
     for (const name of ['DefaultSourceId', 'SelectedSourceId', 'AutomaticSelection']) {
       expect(nodes.some((node) => node.name === `ns=3;s=Groups/<组ID>/${name}` && node.access.includes('读写')), `undocumented writable management node: ${name}`).toBe(true);
@@ -81,22 +82,27 @@ describe('bundled help contracts', () => {
     expect(platform.category).toBe('软件维护升级');
     for (const phrase of ['上传软件包', '首次安装', '恢复', '命令记录', '人为停止', 'command_interval_ms']) expect(all).toContain(phrase);
     expect(new Set(helpTopics.map((topic) => topic.id)).size).toBe(helpTopics.length);
-    for (const topic of helpTopics) for (const link of topic.links) expect(link.to).toMatch(/^\/(settings|workbench|sources|communication|points|groups|calculations|commands|device-versions|lower-logs|operations|flow)?$/);
+    for (const topic of helpTopics) for (const link of topic.links) expect(link.to).toMatch(/^\/(settings|workbench|sources|communication|points|groups|calculations|commands|device-versions|lower-logs|operations|flow)?(\?tab=[a-z-]+)?$/);
   });
 
-  it('matches the complete original receive/send node names and types in the client guide', () => {
+  it('matches the complete manager 4840 receive/send underscore node names and keeps dot JSON fields in the client guide', () => {
     const guide = readFileSync(new NodeURL('../../../../../communicate/docs/opc-client-guide.md', import.meta.url), 'utf8');
     const topic = helpTopics.find((item) => item.id === 'communication')!;
     for (const [from, to, title, count] of [
-      ['## 3.', '## 4.', '接收点：只读，共 15 项', 15],
-      ['## 4.', '## 5.', '发送输入：读写，共 39 项', 39],
+      ['## 3.', '## 4.', '接收点：只读，共 26 项', 26],
+      ['## 4.', '## 5.', '发送输入：读写，共 74 项', 74],
     ] as const) {
       const part = guide.split(from)[1].split(to)[0];
-      const expected = [...part.matchAll(/^\| \d+ \| `([^`]+)` \| (UInt32|String) \|/gm)].map((match) => [match[1], match[2]]);
+      const expected = [...part.matchAll(/^\| \d+ \| `([^`]+)` \| (UInt32|String) \|/gm)].map((match) => [match[1].replaceAll('.', '_'), match[2]]);
       const actual = topic.sections.find((section) => section.title === title)!;
       expect(expected).toHaveLength(count);
       expect(actual.nodes?.map((node) => [node.name.replace('ns=2;s=', ''), node.type])).toEqual(expected);
+      expect(actual.nodes?.every((node) => !node.name.includes('.'))).toBe(true);
     }
+    const connect = helpTopics.find((item) => item.id === 'connect')!;
+    expect(connect.sections.some((section) => section.nodes?.some((node) => node.name === 'ns=2;s=DATA_Buildings_91UBH_Fire'))).toBe(true);
+    expect(connect.sections.some((section) => section.nodes?.some((node) => node.name === 'ns=2;s=DATA_Buildings_91UBH_Fire_01'))).toBe(true);
+    expect(connect.sections.some((section) => section.nodes?.some((node) => node.name.includes('DATA.')))).toBe(false);
     const original = guide.match(/### 7\.2[\s\S]*?```json\s+([\s\S]*?)```/);
     expect(original).not.toBeNull();
     const fields = JSON.parse(original![1]).fields;
@@ -107,11 +113,20 @@ describe('bundled help contracts', () => {
     const value = JSON.parse(atomicExample);
     expect(Object.keys(value)).toEqual(['revision', 'fields']);
     expect(value.revision).toBe(0);
-    expect(Object.keys(value.fields)).toHaveLength(39);
+    expect(Object.keys(value.fields)).toHaveLength(74);
     expect(value.fields['DATA.AKONs.1CYE18GH204.HW']).toMatch(/^[0-9A-F]{1938}$/);
     expect(value.fields['DATA.PumpStationCtrl']).toMatch(/^[0-9A-F]{16}$/);
     expect(value.fields).not.toHaveProperty('DATA.Header.nBlock.z');
-    for (const [name, field] of Object.entries(value.fields)) if (name.endsWith('.Fire')) expect(field).toBe(1);
+    for (const [name, field] of Object.entries(value.fields)) {
+      if (name.endsWith('.Fire')) expect(field).toBe(10);
+      if (name.endsWith('.Fire_01')) expect(field).toBe(2231371264);
+    }
+    const fireSection = helpTopics.find((topic) => topic.id === 'communication')!.sections.find((section) => section.title === 'Fire 五字节拆分与参考值')!;
+    expect(fireSection.table?.rows).toHaveLength(8);
+    const fireTableText = fireSection.table!.rows.map((row) => row.join(' ')).join('\n');
+    for (const expectedValue of ['2231371264', '2281703168', '3355444992', '2248150016', '2785020928', '2181042688', '3254784512', '2231370752']) {
+      expect(fireTableText).toContain(expectedValue);
+    }
     const selection = JSON.stringify(helpTopics.find((topic) => topic.id === 'selection'));
     expect(selection).toContain('UInt64');
     expect(selection).toContain('BadInvalidState');
@@ -123,6 +138,7 @@ describe('bundled help contracts', () => {
     expect(findHelpTopics('command_interval_ms').map((topic) => topic.id)).toContain('commands');
     expect(findHelpTopics('上传 软件包', '软件维护升级').map((topic) => topic.id)).toEqual(['platform', 'platform-hosts']);
     expect(findHelpTopics('DATA.Buildings.91UBH.Fire').length).toBeGreaterThan(0);
+    expect(findHelpTopics('DATA.Buildings.91UBH.Fire_01').length).toBeGreaterThan(0);
     expect(findHelpTopics('[').length).toBeGreaterThan(0);
     expect(findHelpTopics('<script>不存在</script>')).toEqual([]);
     expect(findHelpTopics('', '不存在的分类')).toEqual([]);
@@ -203,6 +219,33 @@ describe('bundled help contracts', () => {
     expect(searchHelp('<script>不存在</script>')).toEqual([]);
     expect(findHelpTopics('64 KiB').some((topic) => topic.id === 'calculation-rules')).toBe(true);
     expect(findHelpTopics('group_default').some((topic) => topic.id === 'state-inputs')).toBe(true);
+  });
+
+  it('keeps navigation terminology synced with unified overview, topbar monitor and 3-tab settings', () => {
+    for (const topic of helpTopics) {
+      expect(topic.links.some((link) => link.to === '/workbench'), `retired route link in ${topic.id}`).toBe(false);
+    }
+    const flow = helpTopics.find((topic) => topic.id === 'flow-monitor')!;
+    expect(flow.links.some((link) => link.to === '/flow')).toBe(true);
+    expect(JSON.stringify(flow)).toContain('顶栏右侧');
+    expect(JSON.stringify(flow)).toContain('大屏监视');
+
+    const overview = helpTopics.find((topic) => topic.id === 'overview-points')!;
+    expect(overview.links.some((link) => link.to === '/')).toBe(true);
+    expect(JSON.stringify(overview)).toContain('/workbench');
+
+    const settings = helpTopics.find((topic) => topic.id === 'system-settings')!;
+    expect(settings.links.some((link) => link.to === '/settings')).toBe(true);
+    for (const id of ['versions-logs', 'platform', 'platform-hosts']) {
+      const topic = helpTopics.find((item) => item.id === id)!;
+      expect(topic.links.some((link) => link.to === '/settings?tab=diagnostics'), id).toBe(true);
+    }
+    const settingsText = JSON.stringify(settings);
+    for (const tab of ['运行与会话', '安全与配置', '版本与集群']) expect(settingsText).toContain(tab);
+
+    expect(searchHelp('运行与会话').some((item) => item.topic.id === 'system-settings')).toBe(true);
+    expect(searchHelp('大屏监视').some((item) => item.topic.id === 'flow-monitor')).toBe(true);
+    expect(searchHelp('下级来源').some((item) => item.topic.id === 'groups-sources')).toBe(true);
   });
 
   it('ships every referenced real screenshot, with dates, captions and matching chapter locations', () => {

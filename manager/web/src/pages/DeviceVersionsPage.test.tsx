@@ -7,6 +7,7 @@ import { api } from '../api/client';
 import { operationsApi, type AcquisitionSnapshot } from '../api/operations';
 import { queryKeys } from '../api/queries';
 import type { DeviceVersion, DeviceVersionPage, Source } from '../api/types';
+import * as downloadLib from '../lib/download';
 import DeviceVersionsPage from './DeviceVersionsPage';
 
 const source: Source = { id: 'lower-a', name: '下级 A', groupId: 'g1', endpoint: '', securityPolicy: 'None', securityMode: 'None', hasPassword: false, enabled: true, connectionState: 'Connected', sessionState: 'Active', subscriptionState: 'Active', catalogState: 'Ready', reconnectCount: 0, monitoredCount: 2, goodPoints: 2, badPoints: 0, totalPoints: 2, revision: 7 };
@@ -228,5 +229,94 @@ describe('device version inventory', () => {
     expect(row.getByText('等待版本状态')).toBeInTheDocument();
     expect(row.queryByText('下级版本功能不支持')).not.toBeInTheDocument();
     expect(row.getByRole('button', { name: '设置类型' })).toHaveAttribute('title', '等待下级返回站点版本状态');
+  });
+
+  it('disables batch selection for offline sources and exports detected unknown as 未检测 in CSV', async () => {
+    const offlineRow = { ...rows[1], deviceId: '15', deviceName: '离线站点 15', sourceOnline: false, cached: true };
+    const csvSpy = vi.spyOn(downloadLib, 'downloadCsv').mockImplementation(() => undefined);
+    const user = setup({ items: [rows[0], rows[1], offlineRow], page: 1, pageSize: 50, total: 3, summary: { ...versionPage.summary, total: 3, offlineCached: 1 } });
+    const offlineTr = within(await screen.findByRole('row', { name: /离线站点 15/ }));
+    expect(offlineTr.getByRole('checkbox')).toBeDisabled();
+    expect(offlineTr.getByRole('checkbox')).toHaveAttribute('title', '下级来源离线');
+    await user.click(screen.getByRole('checkbox', { name: '选择当前页全部站点' }));
+    expect(screen.getByText(/已选择/)).toHaveTextContent('2');
+    await user.click(screen.getByRole('button', { name: '导出当前页 CSV' }));
+    expect(csvSpy).toHaveBeenCalledOnce();
+    const [, exportedRows] = csvSpy.mock.calls[0];
+    // row[1] has configured='unknown', detected='unknown' -> '未配置', '未检测'
+    expect(exportedRows[2][5]).toBe('未配置');
+    expect(exportedRows[2][6]).toBe('未检测');
+  });
+
+  it('blocks batch submit when selected rows of the same source have mismatched stationRevision', async () => {
+    const page1: DeviceVersionPage = { items: [rows[0]], page: 1, pageSize: 50, total: 100, summary: versionPage.summary };
+    const page2: DeviceVersionPage = { items: [{ ...rows[1], stationRevision: '2' }], page: 2, pageSize: 50, total: 100, summary: versionPage.summary };
+    client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    vi.spyOn(api, 'deviceVersions').mockImplementation(async (params) => (params.page === 2 ? page2 : page1));
+    vi.spyOn(api, 'sources').mockResolvedValue([source]);
+    vi.spyOn(api, 'sourceTopology').mockResolvedValue({ sourceId: source.id, groupId: 'g1', supported: true, catalogState: 'Ready', revision: 1, schemaVersion: 1, ports: [], calculationCount: 0, crossDeviceCalculationCount: 0, unassignedPointCount: 0 });
+    const write = vi.spyOn(operationsApi, 'deviceModuleType');
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/device-versions']}><DeviceVersionsPage /></MemoryRouter></QueryClientProvider>);
+    const user = userEvent.setup();
+    await user.click(within(await screen.findByRole('row', { name: /站点 12/ })).getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    await user.click(within(await screen.findByRole('row', { name: /站点 14/ })).getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: '批量设置类型' }));
+    await user.selectOptions(screen.getByRole('combobox', { name: '模块类型' }), 'legacy_russian');
+    expect(screen.getByText(/对应不同配置版本，无法合并批量提交/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '确认保存' })).toBeDisabled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('adds a contextual operations link for abnormal device versions', async () => {
+    const failedRow: DeviceVersion = { ...rows[0], deviceId: '16', deviceName: '异常站点 16', versionState: 'failed', lastVersionError: 'timeout' };
+    setup({ items: [rows[0], failedRow], page: 1, pageSize: 50, total: 2, summary: { ...versionPage.summary, failed: 1 } });
+    const healthyTr = within(await screen.findByRole('row', { name: /站点 12/ }));
+    expect(healthyTr.queryByRole('link', { name: '下级运维' })).not.toBeInTheDocument();
+    const failedTr = within(screen.getByRole('row', { name: /异常站点 16/ }));
+    expect(failedTr.getByRole('link', { name: '下级运维' })).toHaveAttribute('href', '/sources?operations=lower-a');
+  });
+
+  it('toggles filters via KPI summary buttons and disables them when snapshot refresh fails', async () => {
+    const user = setup();
+    await screen.findByRole('row', { name: /站点 12/ });
+    const domesticBtn = screen.getByRole('button', { name: /国产配置/ });
+    expect(domesticBtn).toHaveAttribute('aria-pressed', 'false');
+    await user.click(domesticBtn);
+    await waitFor(() => expect(domesticBtn).toHaveAttribute('aria-pressed', 'true'));
+    await waitFor(() => expect(vi.mocked(api.deviceVersions)).toHaveBeenLastCalledWith(
+      expect.objectContaining({ moduleType: 'domestic' }),
+      expect.any(AbortSignal),
+    ));
+    vi.mocked(api.deviceVersions).mockRejectedValue(new Error('刷新中断'));
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await screen.findByText('版本列表刷新失败，保留上次成功快照');
+    expect(screen.getByRole('button', { name: /国产配置/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /设备总数/ })).toBeDisabled();
+  });
+
+  it('keeps non-domestic rows quiet without inline disabled reason while showing runtime serial blockers on domestic online rows', async () => {
+    const russianRow: DeviceVersion = { ...rows[1], deviceId: '18', deviceName: '俄供站点 18', configuredModuleType: 'legacy_russian', versionState: 'never_queried' };
+    const blockedDomestic: DeviceVersion = { ...rows[0], deviceId: '19', deviceName: '停用串口站点 19', portEnabled: false };
+    setup({ items: [russianRow, blockedDomestic], page: 1, pageSize: 50, total: 2, summary: { ...versionPage.summary, total: 2, domestic: 1, legacyRussian: 1, unknown: 0 } });
+    const russianTr = within(await screen.findByRole('row', { name: /俄供站点 18/ }));
+    expect(russianTr.getByRole('button', { name: '查询版本' })).toHaveAttribute('title', '必须先将站点明确配置为国产模块');
+    expect(russianTr.queryByText('必须先将站点明确配置为国产模块')).not.toBeInTheDocument();
+    const blockedTr = within(screen.getByRole('row', { name: /停用串口站点 19/ }));
+    expect(blockedTr.getByText('串口已停用')).toBeInTheDocument();
+  });
+
+  it('applies bad/warning row severity classes accurately without flagging unsupported legacy lowers', async () => {
+    const mismatchRow: DeviceVersion = { ...rows[0], deviceId: '20', deviceName: '不一致站点 20', typeMismatch: true };
+    const commWarningRow: DeviceVersion = { ...rows[0], deviceId: '21', deviceName: '通信未确认站点 21', communicationOK: false };
+    const unsupportedRow: DeviceVersion = { ...rows[1], deviceId: '22', deviceName: '旧版不支持站点 22', stationRevision: '', versionSupported: false, communicationOK: false, versionState: 'unsupported' };
+    setup({ items: [mismatchRow, commWarningRow, unsupportedRow], page: 1, pageSize: 50, total: 3, summary: { ...versionPage.summary, total: 3, mismatch: 1 } });
+    const mismatchTr = await screen.findByRole('row', { name: /不一致站点 20/ });
+    expect(mismatchTr).toHaveClass('health-row-bad');
+    const commTr = screen.getByRole('row', { name: /通信未确认站点 21/ });
+    expect(commTr).toHaveClass('health-row-warning');
+    const unsupportedTr = screen.getByRole('row', { name: /旧版不支持站点 22/ });
+    expect(unsupportedTr).not.toHaveClass('health-row-warning');
+    expect(unsupportedTr).not.toHaveClass('health-row-bad');
   });
 });

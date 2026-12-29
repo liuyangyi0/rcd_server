@@ -1,9 +1,53 @@
-.config-primary-actions > div:first-child { display: grid; gap: 5px; min-width: 0; font-size: 13px; }
-.config-primary-actions small { color: var(--muted); font-size: 12px; }
-.config-primary-actions .operations-editor-actions { flex-shrink: 0; margin: 0; }
-.config-secondary-tools, .config-version-tools, .config-raw-editor { margin-top: 14px; border: 1px solid var(--border); padding: 12px 14px; background: #fff; }
-.config-secondary-tools > summary, .config-version-tools > summary, .config-raw-editor > summary { cursor: pointer; font-weight: 600; font-size: 13px; }
-.config-version-tools .operations-file-meta { margin-top: 14px; }
-.operations-validation.is-warning { border-color: #e0c99c; background: #fffaf0; }
-.operations-validation details { margin-top: 9px; }
-.operations-validation summary { cursor: pointer; }
+.config-primary-actions > div:first-child {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.config-primary-actions small {
+  color: var(--ink-3, #526074);
+  font-size: 12px;
+}
+
+.config-primary-actions .operations-editor-actions {
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.config-secondary-tools,
+.config-version-tools,
+.config-raw-editor {
+  margin-top: 14px;
+  border: 1px solid var(--border, #cfd8e3);
+  border-radius: var(--radius-md, 6px);
+  padding: 12px 14px;
+  background: var(--bg-surface, #ffffff);
+}
+
+.config-secondary-tools > summary,
+.config-version-tools > summary,
+.config-raw-editor > summary {
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--ink-1, #0f172a);
+}
+
+.config-version-tools .operations-file-meta {
+  margin-top: 14px;
+}
+
+.operations-validation.is-warning {
+  border-color: var(--warn-border, #fcd34d);
+  background: var(--warn-bg, #fffbeb);
+  color: var(--warn-text, #9a5b00);
+}
+
+.operations-validation details {
+  margin-top: 9px;
+}
+
+.operations-validation summary {
+  cursor: pointer;
+}

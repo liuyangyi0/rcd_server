@@ -128,4 +128,15 @@ describe('API normalizers', () => {
     expect(system.storage.diskFreeBytes).toBe(1024);
     expect(system.metrics.droppedEventNotifications).toBe(2);
   });
+
+  it('never turns empty strings, null, booleans, or missing samples into Good status', () => {
+    for (const badStatus of ['', '   ', null, undefined, false, true]) {
+      const point = normalizePoint({ group_id: 'fire', node: { key: { identifier: 'P1' } }, sample: { status_code: badStatus } });
+      expect(point.statusCode, String(badStatus)).toBe('Unknown');
+    }
+    const noSample = normalizePoint({ group_id: 'fire', node: { key: { identifier: 'P2' } } });
+    expect(noSample.statusCode).toBe('Unknown');
+    const numericGood = normalizePoint({ group_id: 'fire', node: { key: { identifier: 'P3' } }, sample: { status_code: 0 } });
+    expect(numericGood.statusCode).toBe('Good');
+  });
 });

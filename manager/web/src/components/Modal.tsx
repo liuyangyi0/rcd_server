@@ -11,9 +11,19 @@ interface ModalProps {
   children: ReactNode;
   footer?: ReactNode;
   width?: 'small' | 'medium' | 'large';
+  tone?: 'default' | 'warning' | 'danger';
 }
 
-export function Modal({ open, title, description, onClose, children, footer, width = 'medium' }: ModalProps) {
+export function Modal({
+  open,
+  title,
+  description,
+  onClose,
+  children,
+  footer,
+  width = 'medium',
+  tone = 'default',
+}: ModalProps) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
@@ -58,9 +68,12 @@ export function Modal({ open, title, description, onClose, children, footer, wid
   }, [open]);
 
   if (!open) return null;
+  const modalClassName = tone === 'default'
+    ? `modal modal-${width}`
+    : `modal modal-${width} modal-tone-${tone}`;
   return createPortal(
     <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div ref={panelRef} className={`modal modal-${width}`} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
+      <div ref={panelRef} className={modalClassName} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <div className="modal-header">
           <div>
             <h2 id={titleId}>{title}</h2>

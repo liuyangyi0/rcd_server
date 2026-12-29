@@ -1,10 +1,12 @@
 const STATE_LABELS: Record<string, string> = {
-  connected: '已连接', disconnected: '已断开', connecting: '连接中',
+  connected: '已连接', disconnected: '已断开', connecting: '连接中', reconnecting: '重连中',
   active: '已激活', inactive: '未激活', creating: '创建中',
-  running: '运行中', stopped: '已停止', closed: '已关闭', enabled: '已启用', disabled: '已停用', unknown: '未知',
-  ready: '就绪', cached: '缓存目录', discovering: '发现中', catalogconflict: '目录冲突',
-  queued: '排队待发送', waiting: '等待响应', received: '成功', failed: '失败', timedout: '超时',
-  success: '成功', pending: '处理中', manager: '管理端计算', local: '下级本地计算', unsupported: '不支持', offline: '离线',
+  running: '运行中', starting: '启动中', stopped: '已停止', closed: '已关闭', enabled: '已启用', disabled: '已停用', unknown: '未知',
+  ready: '就绪', valid: '有效', complete: '完成', cached: '缓存目录', discovering: '发现中', catalogconflict: '目录冲突',
+  healthy: '正常', degraded: '降级', commandpending: '命令执行中',
+  queued: '排队待发送', waiting: '等待响应', received: '成功', succeeded: '成功', failed: '失败', timedout: '超时', timeout: '超时',
+  success: '成功', pending: '处理中', error: '异常', manager: '管理端计算', local: '下级本地计算', unsupported: '不支持', offline: '离线',
+  domestic: '国产', legacy_russian: '俄供', never_queried: '未查询', not_queried: '未查询', not_supported: '不支持', querying: '查询中', mismatch: '类型不一致', stale: '已过期',
   open: '未恢复', resolved: '已恢复', warning: '警告', critical: '严重',
 };
 

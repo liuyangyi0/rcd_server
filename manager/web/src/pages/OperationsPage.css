@@ -1,0 +1,473 @@
+/* OperationsPage — Alarms, State History & Management Audit (Chrome 102 Safe) */
+
+.ops-page {
+  padding-bottom: 12px;
+}
+
+/* Overlay audit drawer: never push main operations table horizontally */
+.main-content.has-open-drawer > .page.ops-page {
+  margin-right: 0;
+}
+
+.ops-audit-drawer {
+  z-index: 70;
+}
+
+/* Shape-redundant static status badge dots */
+.ops-page .status-warning .status-badge-dot {
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+
+.ops-page .status-bad .status-badge-dot {
+  border-radius: 2px;
+}
+
+/* Compact 2-line Data Quality Attention Ribbon */
+.ops-page .ops-quality-ribbon {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(180px, 0.85fr);
+  margin: 0 0 8px;
+}
+
+.ops-page .ops-quality-ribbon > * {
+  min-height: 44px;
+  padding: 5px 10px;
+  gap: 2px;
+}
+
+.ops-page .ops-quality-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ops-page .ops-quality-ribbon strong {
+  font-size: 15px;
+  line-height: 1.2;
+  font-weight: 700;
+}
+
+.ops-page .ops-quality-ribbon small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ops-page .ops-quality-ribbon > [data-tone="bad"] {
+  box-shadow: inset 0 2px 0 var(--bad-dot);
+}
+
+.ops-page .ops-quality-ribbon > [data-tone="bad"] strong {
+  color: var(--bad-text);
+  font-weight: 700;
+}
+
+.ops-page .ops-quality-ribbon > [data-tone="warning"] {
+  box-shadow: inset 0 2px 0 var(--warn-dot);
+}
+
+.ops-page .ops-quality-ribbon > [data-tone="warning"] strong {
+  color: var(--warn-text);
+  font-weight: 700;
+}
+
+.ops-page .ops-quality-ribbon > .ops-scope-note {
+  background: var(--bg-chrome);
+}
+
+.ops-page .ops-inline-alert {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* Unified Workspace Header (Tabs + Counts + Batch Actions) */
+.ops-page .ops-panel-head {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+
+.ops-page .ops-tabs-bar {
+  margin-bottom: 0;
+  padding: 2px;
+}
+
+.ops-page .ops-tabs-bar .tab-pill {
+  min-height: 28px;
+  padding: 3px 10px;
+}
+
+.ops-page .ops-tab-badge {
+  min-width: 20px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 11px;
+}
+
+.ops-page .ops-head-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.ops-page .ops-count-summary {
+  color: var(--ink-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ops-page .ops-count-summary b {
+  color: var(--ink-1);
+  font-weight: 700;
+}
+
+.ops-page .ops-batch-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  font-size: 12px;
+  color: var(--ink-1);
+}
+
+.ops-page .ops-batch-bar b {
+  font-weight: 700;
+}
+
+/* Integrated Flush FilterBar */
+.ops-page .ops-filter-bar {
+  margin: 0;
+  padding: 6px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--bg-surface);
+}
+
+.ops-page .ops-filter-bar .inline-field select {
+  max-width: 184px;
+}
+
+.ops-page .ops-filter-bar .field > span {
+  font-weight: 500;
+}
+
+.ops-page .ops-filter-bar .filter-bar-submit,
+.ops-page .ops-filter-bar .button {
+  font-size: 12px;
+}
+
+/* Viewport-Locked Scroll Frames (1366x636 keeps Pagination visible, zero double scroll) */
+.ops-page .ops-table-frame {
+  max-height: clamp(220px, calc(100vh - 336px), 680px);
+  max-height: clamp(220px, calc(100dvh - 336px), 680px);
+}
+
+.ops-page .ops-table-frame-compact {
+  max-height: clamp(240px, calc(100vh - 282px), 680px);
+  max-height: clamp(240px, calc(100dvh - 282px), 680px);
+}
+
+/* Dense Operations Table */
+.ops-page .ops-table th,
+.ops-page .ops-table td {
+  padding: 7px 10px;
+}
+
+.ops-page .ops-table .ops-check-col {
+  width: 34px;
+  padding-right: 4px;
+  text-align: center;
+}
+
+.ops-page .ops-table .ops-check-col input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.ops-page .ops-table .health-row-warning td.ops-check-col,
+.ops-page .ops-table .health-row-bad td.ops-check-col {
+  padding-left: 11px;
+}
+
+.ops-page .ops-severity-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.ops-page .ops-mini-pill {
+  min-height: 18px;
+  padding: 0 6px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ops-page .ops-alarm-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ops-page .ops-alarm-id {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.ops-page .ops-source-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.ops-page .ops-source-name {
+  display: inline-block;
+  max-width: 196px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.ops-page .ops-time-cell {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ops-page .ops-table .message-cell {
+  max-width: 340px;
+}
+
+.ops-page .ops-table .message-cell .row-actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.ops-page .ops-ack-status {
+  margin-bottom: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ops-page .ops-action-cell .row-actions {
+  justify-content: flex-end;
+}
+
+/* Compact Icon-Only Copy Button Wrapper (preserves CopyTextButton aria-label, title & fallback) */
+.ops-page .ops-compact-copy {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+
+.ops-page .ops-compact-copy .copy-control {
+  gap: 2px;
+}
+
+.ops-page .ops-compact-copy .copy-text-button {
+  width: 22px;
+  height: 22px;
+  margin-top: 0;
+  padding: 0;
+  justify-content: center;
+  border: 1px solid transparent;
+  color: var(--ink-3);
+}
+
+.ops-page .ops-compact-copy .copy-text-button > span {
+  display: none;
+}
+
+.ops-page .ops-compact-copy .copy-text-button:hover,
+.ops-page .ops-compact-copy .copy-text-button:focus-visible {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.ops-page .ops-compact-copy .copy-text-button .lucide-check {
+  color: var(--ok-text);
+}
+
+/* State History Dual-Pill Transitions */
+.ops-page .ops-transition-list {
+  display: grid;
+  gap: 4px;
+  margin-top: 4px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.ops-page .ops-transition-row {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+}
+
+.ops-page .ops-transition-row b {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.ops-page .ops-transition-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ops-page .ops-state-pill {
+  min-height: 20px;
+  padding: 0 6px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.ops-page .ops-transition-arrow {
+  color: var(--ink-3);
+}
+
+.ops-page .ops-transition-error {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+/* Compact Pagination */
+.ops-page .ops-workspace .pagination {
+  min-height: 42px;
+  padding: 6px 12px;
+}
+
+/* Audit Overlay Drawer Content */
+.ops-audit-drawer .drawer-summary dt {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ops-audit-drawer .drawer-summary dd {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.ops-audit-json-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ops-audit-json-head .drawer-section-title {
+  margin: 0;
+}
+
+.ops-audit-json {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-1);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1180px) {
+  .ops-page .ops-quality-ribbon {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ops-page .ops-quality-ribbon > *:nth-child(2) {
+    border-right: 0;
+  }
+
+  .ops-page .ops-quality-ribbon > *:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .ops-page .ops-filter-bar .filter-bar-search {
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
+
+@media (max-width: 820px) {
+  .ops-page .ops-head-tools {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
+
+  .ops-page .ops-filter-bar .inline-field select {
+    max-width: none;
+  }
+
+  .ops-page .ops-table.responsive-table tr.health-row-bad {
+    border-left: 3px solid var(--bad-dot);
+  }
+
+  .ops-page .ops-table.responsive-table tr.health-row-warning {
+    border-left: 3px solid var(--warn-dot);
+  }
+
+  .ops-page .ops-table .ops-check-col {
+    width: auto;
+    padding-right: 10px;
+    text-align: left;
+  }
+
+  .ops-page .ops-action-cell .row-actions {
+    justify-content: flex-start;
+  }
+
+  .ops-page .ops-source-name {
+    max-width: none;
+    white-space: normal;
+  }
+}
+
+@media (max-width: 540px) {
+  .ops-page .ops-quality-ribbon {
+    grid-template-columns: 1fr;
+  }
+
+  .ops-page .ops-quality-ribbon > * {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .ops-page .ops-quality-ribbon > *:last-child {
+    border-bottom: 0;
+  }
+}

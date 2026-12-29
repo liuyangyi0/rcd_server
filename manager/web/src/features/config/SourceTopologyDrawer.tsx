@@ -4,13 +4,15 @@ import { Link } from 'react-router-dom';
 import { RefreshCw, Save } from 'lucide-react';
 import { api, ApiError, apiErrorMessage } from '../../api/client';
 import { queryKeys, useSessions, useSourceTopology } from '../../api/queries';
-import type { DeviceGroupBinding, Group, Source } from '../../api/types';
+import type { DeviceGroupBinding, Group, Source, SourceTopology } from '../../api/types';
+import { CopyTextButton } from '../../components/CopyTextButton';
 import { Drawer } from '../../components/Drawer';
 import { EmptyState, ErrorState, LoadingState } from '../../components/PageState';
 import { InlineNotice } from '../../components/InlineNotice';
 import { deviceKey, sameBindings, sourceGroupIds } from '../../lib/sourceGroups';
 import { formatNumber } from '../../lib/format';
 import { stateLabel } from '../../lib/labels';
+import './SourcesLayout.css';
 
 interface Props {
   source: Source;
@@ -45,6 +47,12 @@ export default function SourceTopologyDrawer({ source, groups, onClose, onSaved 
       username: editSource.username, enabled: editSource.enabled, revision: editSource.revision,
     }),
     onSuccess: async (saved) => {
+      client.setQueriesData<Source[]>({ queryKey: queryKeys.allSources }, (current) =>
+        current ? current.map((item) => (item.id === saved.id ? saved : item)) : current,
+      );
+      client.setQueryData<SourceTopology>(queryKeys.sourceTopology(saved.id), (current) =>
+        current ? { ...current, revision: saved.revision, groupId: saved.groupId } : current,
+      );
       setEditSource(saved);
       setBindings(saved.groupBindings ?? []);
       await Promise.all([
@@ -92,27 +100,38 @@ export default function SourceTopologyDrawer({ source, groups, onClose, onSaved 
   return (
     <Drawer open title={`串口 / 设备映射 · ${source.id}`} className="topology-drawer" onClose={onClose}>
       <div className="topology-heading">
-        <p className="member-endpoint">{source.endpoint}</p>
+        <div className="topology-endpoint-row">
+          <p className="member-endpoint mono">{source.endpoint}</p>
+          <CopyTextButton value={source.endpoint} label="复制地址" />
+        </div>
         <div className="topology-controls">
           <button className="button button-small button-secondary" type="button" disabled={topologyQuery.isFetching} onClick={() => void topologyQuery.refetch()}><RefreshCw size={15} />刷新拓扑</button>
           <button className="button button-small button-outline" type="button" disabled={rediscover.isPending || mutation.isPending} onClick={() => rediscover.mutate()}>{rediscover.isPending ? '正在重连…' : '重连并发现拓扑'}</button>
         </div>
       </div>
-      <InlineNotice><p>串口和设备表示此下级的物理归属。将两台下级中对应的设备绑定到同一个逻辑组，之后可按 OPC Session 对该整组独立选源，不会切换其他设备组。</p></InlineNotice>
-      <InlineNotice tone="warning"><p>迁移冗余来源时，同名 KKS 必须映射到同一个逻辑组。分步保存第一个来源后，相关来源可能暂时出现目录冲突、不可选；继续完成其他来源的对应设备映射后即可恢复。请在维护窗口结束在线 Session 后操作，全部映射一致并确认目录恢复后再接入上级。</p></InlineNotice>
+      <InlineNotice>
+        <p><strong>按物理串口与设备归入逻辑组后，可对整组按 OPC Session 独立选源。</strong> 迁移冗余来源时，同名 KKS 须映射到同一个逻辑组，并在维护窗口结束在线 Session 后保存。</p>
+        <details className="selection-rules">
+          <summary>查看映射规则、冗余迁移与计算归属说明</summary>
+          <p>串口和设备表示此下级的物理归属。将两台下级中对应的设备绑定到同一个逻辑组，之后可按 OPC Session 对该整组独立选源，不会切换其他设备组。</p>
+          <p>迁移冗余来源时，同名 KKS 必须映射到同一个逻辑组。分步保存第一个来源后，相关来源可能暂时出现目录冲突、不可选；继续完成其他来源的对应设备映射后即可恢复。请在维护窗口结束在线 Session 后操作，全部映射一致并确认目录恢复后再接入上级。</p>
+          <p>设备地址仅在串口内唯一，不等于跨下级逻辑组。多个设备共用物理串口时命令仍互斥；切源只影响目标 Session 的目标逻辑组。</p>
+          {topology ? <p>计算点共 {formatNumber(topology.calculationCount)} 个，其中跨设备计算 {formatNumber(topology.crossDeviceCalculationCount)} 个。单设备计算随设备归组；跨设备及常量计算保留在默认归属组，忠实转发下级已算好的结果，不按不同设备的选源重新混算。未分配点 {formatNumber(topology.unassignedPointCount)} 个。</p> : null}
+        </details>
+      </InlineNotice>
       <dl className="topology-summary">
         <div><dt>默认归属组</dt><dd>{editSource.groupId}<span className="sub-cell">未映射设备、跨设备计算、共享命令</span></dd></div>
-        <div><dt>配置版本 / 目录</dt><dd>{editSource.revision} / {stateLabel(topology?.catalogState ?? source.catalogState)}</dd></div>
+        <div><dt>配置版本 / 点位目录</dt><dd>{editSource.revision} / {stateLabel(topology?.catalogState ?? source.catalogState)}{topology ? <span className="sub-cell">计算 {formatNumber(topology.calculationCount)}（跨设备 {formatNumber(topology.crossDeviceCalculationCount)}）· 未分配 {formatNumber(topology.unassignedPointCount)}</span> : null}</dd></div>
         <div><dt>已绑定设备</dt><dd>{bindings.length} 个 · {sourceGroupIds({ ...editSource, groupBindings: bindings }).length} 个逻辑组</dd></div>
       </dl>
-      {source.catalogState.toLowerCase().includes('conflict') ? <InlineNotice tone="warning"><p>此来源的目录存在冲突，暂不能选源。可检查设备映射与其他来源的逻辑组是否一致；{source.lastError || '详细冲突请在下级列表的目录诊断中查看。'}</p></InlineNotice> : null}
+      {source.catalogState.toLowerCase().includes('conflict') ? <InlineNotice tone="warning"><p>此来源的点位目录存在冲突，暂不能选源。可检查设备映射与其他来源的逻辑组是否一致；{source.lastError || '详细冲突请在下级来源列表的目录诊断中查看。'}</p></InlineNotice> : null}
 
       {topologyQuery.isLoading ? <LoadingState label="正在读取串口与设备拓扑…" /> : topologyQuery.error ? <ErrorState error={topologyQuery.error} onRetry={() => void topologyQuery.refetch()} /> : topology ? <>
-        {!topology.supported ? <EmptyState title={knownCatalog ? '此下级未提供设备拓扑' : '拓扑尚未发现'} description={knownCatalog ? '旧版下级仍按默认归属组提供全部点位。升级子 OPC 后，重新发现即可配置设备映射。' : '请等待首次目录发现完成；离线且无缓存时无法推测设备归属。'} /> : topology.ports.length === 0 ? <EmptyState title="拓扑中没有串口设备" description="计算点仍由默认归属组提供；如预期存在设备，请检查下级配置并重新发现。" /> : topology.ports.map((port) => (
+        {!topology.supported ? <EmptyState title={knownCatalog ? '此下级未提供设备拓扑' : '拓扑尚未发现'} description={knownCatalog ? '旧版下级仍按默认归属组提供全部点位。升级子 OPC 后，重新发现即可配置设备映射。' : '请等待首次点位目录发现完成；离线且无缓存时无法推测设备归属。'} /> : topology.ports.length === 0 ? <EmptyState title="拓扑中没有串口设备" description="计算点仍由默认归属组提供；如预期存在设备，请检查下级配置并重新发现。" /> : topology.ports.map((port) => (
           <section className="topology-port" key={port.portId} aria-label={`串口 ${port.portId}`}>
             <div className="topology-port-header"><h3>{port.portName || port.portId}</h3><span>{port.devices.length} 台设备 · {formatNumber(port.pointCount)} 点</span></div>
             <p className="topology-port-meta">{port.portId}{port.sendNodeId ? ` · 命令 ${port.sendNodeId}` : ''}</p>
-            {port.devices.length === 0 ? <p className="text-muted">该串口没有已发现的设备。</p> : <div className="table-scroll"><table className="data-table topology-table"><thead><tr><th>设备 / 地址</th><th>点位</th><th>当前归组</th><th>编辑逻辑组</th></tr></thead><tbody>{port.devices.map((device) => {
+            {port.devices.length === 0 ? <p className="text-muted">该串口没有已发现的设备。</p> : <div className="table-scroll table-scroll-frame"><table className="data-table topology-table"><thead><tr><th>设备 / 地址</th><th>点位</th><th>当前归组</th><th>编辑逻辑组</th></tr></thead><tbody>{port.devices.map((device) => {
               const binding = bindingMap.get(deviceKey(port.portId, device.deviceId));
               return <tr key={device.deviceId} className="virtual-row">
                 <td><strong>{device.name || `设备 ${device.deviceId}`}</strong><span className="sub-cell">地址 {device.deviceAddress} · ID {device.deviceId}</span>{device.kksPrefix ? <span className="sub-cell">{device.kksPrefix}</span> : null}</td>
@@ -124,10 +143,8 @@ export default function SourceTopologyDrawer({ source, groups, onClose, onSaved 
           </section>
         ))}
         {orphanBindings.length > 0 ? <section className="topology-orphans"><h3>已配置但本次未发现的设备</h3><p>不会自动删除旧映射。确认设备已移除后可手动解除，并保存配置。</p>{orphanBindings.map((binding) => <div key={deviceKey(binding.portId, binding.deviceId)}><span>{binding.portId} / 设备 {binding.deviceId} → {binding.groupId}</span><button className="button button-small button-outline" type="button" disabled={mutation.isPending} onClick={() => setBinding(binding.portId, binding.deviceId, '')}>解除映射</button></div>)}</section> : null}
-        <InlineNotice><p>计算点共 {formatNumber(topology.calculationCount)} 个，其中跨设备计算 {formatNumber(topology.crossDeviceCalculationCount)} 个。单设备计算随设备归组；跨设备及常量计算保留在默认归属组，忠实转发下级已算好的结果，不按不同设备的选源重新混算。未分配点 {formatNumber(topology.unassignedPointCount)} 个。</p></InlineNotice>
       </> : null}
 
-      <InlineNotice tone="warning"><p>设备地址仅在串口内唯一，不等于跨下级逻辑组。多个设备共用物理串口时命令仍互斥；切源只影响目标 Session 的目标逻辑组。</p></InlineNotice>
       {onlineCount > 0 || pendingCount > 0 ? <div className="topology-lock" role="status">映射保存已锁定：{onlineCount} 个在线 Session，相关组 {pendingCount} 条待处理命令。请先结束全部在线 Session 并等待命令完成，再保存映射；不会主动断开上级。</div> : null}
       {sessionsQuery.error ? <div className="form-error" role="alert">无法确认在线 Session，暂不能保存。{apiErrorMessage(sessionsQuery.error)}<button className="table-link" type="button" onClick={() => void sessionsQuery.refetch()}>重试</button></div> : null}
       {staleRevision ? <div className="form-error" role="alert">配置版本已变化，不能覆盖他人的修改。请重新载入配置后再编辑。</div> : null}

@@ -47,4 +47,102 @@ describe('synchronization parameter presentation', () => {
     expect(parameterOption(syncField(0, 'missing_input_policy', 'fill_normal'), 'fill_normal')).toBe('按发送方向补齐默认数据');
     expect(parameterOption(syncField(0, 'input_expiry_enabled', false), false)).toBe('不检查有效期');
   });
+
+  it('maps acquisition http_push.batch_interval_ms, duplicate_to_stderr, server section, serial.baud_rate, and Chinese option labels', () => {
+    const batchInterval: ConfigField = {
+      path: ['logging', 'http_push', 'batch_interval_ms'],
+      key: 'logging.http_push.batch_interval_ms',
+      label: 'logging.http_push.batch_interval_ms',
+      hint: '',
+      kind: 'integer',
+      value: 500,
+      options: [],
+      inherited: true,
+      readonly: false,
+    };
+    expect(parameterPresentation(batchInterval)).toMatchObject({ label: '日志上传间隔（ms）', group: '日志', common: false });
+
+    const legacyFlushInterval: ConfigField = {
+      ...batchInterval,
+      path: ['logging', 'http_push', 'flush_interval_ms'],
+      key: 'logging.http_push.flush_interval_ms',
+      label: 'logging.http_push.flush_interval_ms',
+    };
+    expect(parameterPresentation(legacyFlushInterval)).toMatchObject({ label: '日志上传间隔（ms）', group: '日志', common: false });
+
+    const stderrMirror: ConfigField = {
+      path: ['logging', 'duplicate_to_stderr'],
+      key: 'logging.duplicate_to_stderr',
+      label: 'logging.duplicate_to_stderr',
+      hint: '',
+      kind: 'string',
+      value: 'none',
+      options: ['none', 'error', 'warn', 'info', 'debug', 'trace', 'all'],
+      inherited: true,
+      readonly: false,
+    };
+    expect(parameterPresentation(stderrMirror)).toMatchObject({ label: '标准错误镜像级别', group: '日志', common: false });
+    expect(parameterOption(stderrMirror, 'none')).toContain('关闭');
+    expect(parameterOption(stderrMirror, 'warn')).toContain('警告');
+
+    const acqBaud: ConfigField = {
+      path: ['serial', 'baud_rate'],
+      key: 'serial.baud_rate',
+      label: '全局默认波特率（兼容字段，未生效）',
+      hint: '',
+      kind: 'integer',
+      value: 9600,
+      options: [],
+      inherited: false,
+      readonly: true,
+    };
+    expect(parameterPresentation(acqBaud)).toMatchObject({ group: '串口与通信', common: false });
+    expect(parameterPresentation({ ...acqBaud, readonly: false })).toMatchObject({ group: '串口与通信', common: false });
+    expect(parameterPresentation({ ...acqBaud, label: '波特率', readonly: false })).toMatchObject({
+      label: '全局默认波特率（兼容字段，未生效）',
+      group: '串口与通信',
+      common: false,
+    });
+
+    const commBaud: ConfigField = {
+      path: ['ports', 0, 'baud_rate'],
+      key: 'ports.1.baud_rate',
+      label: '波特率',
+      hint: '',
+      kind: 'integer',
+      value: 9600,
+      options: [],
+      inherited: false,
+      readonly: false,
+    };
+    expect(parameterPresentation(commBaud)).toMatchObject({ group: '串口与通信', common: true });
+
+    const runOn: ConfigField = {
+      path: ['server', 'run_on'],
+      key: 'server.run_on',
+      label: '本机部署角色',
+      hint: '',
+      kind: 'string',
+      value: 'primary',
+      options: ['primary', 'secondary'],
+      inherited: false,
+      readonly: false,
+    };
+    const currentRun: ConfigField = { ...runOn, path: ['server', 'current_run'], key: 'server.current_run', label: '串口轮询主备角色' };
+    expect(parameterPresentation(runOn)).toMatchObject({ group: '主备与网络', common: false });
+    expect(parameterOption(runOn, 'primary')).toContain('主机');
+    expect(parameterOption(runOn, 'secondary')).toContain('备机');
+    expect(parameterOption(currentRun, 'primary')).toContain('主动轮询');
+    expect(parameterOption(currentRun, 'secondary')).toContain('被动监听');
+
+    const dataBits: ConfigField = { ...acqBaud, path: ['serial', 'data_bits'], key: 'serial.data_bits', kind: 'string', value: 'Eight', readonly: false };
+    const stopBits: ConfigField = { ...acqBaud, path: ['serial', 'stop_bits'], key: 'serial.stop_bits', kind: 'string', value: 'One', readonly: false };
+    const logLevel: ConfigField = { ...stderrMirror, path: ['logging', 'level'], key: 'logging.level', value: 'warn,rcd_server=info' };
+    expect(parameterOption(dataBits, 'Five')).toBe('5 位（Five）');
+    expect(parameterOption(dataBits, 'Eight')).toBe('8 位（Eight）');
+    expect(parameterOption(stopBits, 'One')).toBe('1 位（One）');
+    expect(parameterOption(stopBits, 'Two')).toBe('2 位（Two）');
+    expect(parameterOption(logLevel, 'warn,rcd_server=info')).toContain('常规运行信息');
+    expect(parameterOption(logLevel, 'warn,rcd_server=debug')).toContain('调试日志');
+  });
 });

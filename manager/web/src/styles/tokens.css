@@ -1,0 +1,98 @@
+/* Industrial Precision Light-First Design Tokens */
+:root {
+  /* Layered Surfaces */
+  --bg-canvas: #eef2f6;
+  --bg-chrome: #f6f8fb;
+  --bg-statusbar: #f1f5f9;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f3f6fa;
+  --bg-hover: #f5f8fc;
+  --border: #c9d4e2;
+  --border-subtle: #e2e8f0;
+  --border-strong: #aebccc;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-drawer: -8px 0 24px rgba(15, 23, 42, 0.08);
+  --shadow-modal: 0 18px 44px rgba(15, 23, 42, 0.22);
+
+  /* Deep Slate Navigation Rail Tokens (isolated from light-surface legacy aliases) */
+  --rail-bg: #0f172a;
+  --rail-surface: #162338;
+  --rail-active: #1b2e47;
+  --rail-active-border: #2b4566;
+  --rail-hair: #223247;
+  --rail-hair-strong: #2f435e;
+  --rail-ink: #f1f5f9;
+  --rail-ink-2: #cbd5e1;
+  --rail-ink-3: #94a8bf;
+  --rail-accent: #59c7ff;
+  --rail-ok: #3fd6a0;
+  --rail-warn: #f5be64;
+  --rail-bad: #ff7777;
+
+  /* Ink & Primary Accent (WCAG AA >= 4.5:1 on white/subtle surfaces) */
+  --ink-1: #0f172a;
+  --ink-2: #334155;
+  --ink-3: #526074;
+  --accent: #155eef;
+  --accent-hover: #104bc6;
+  --accent-soft: #eff6ff;
+  --accent-border: #bfdbfe;
+
+  /* Calm-Baseline Semantic Status Tokens */
+  --ok-text: #166534;
+  --ok-dot: #16a34a;
+  --ok-bg: #f0fdf4;
+  --ok-border: #bbf7d0;
+
+  --warn-text: #9a5b00;
+  --warn-dot: #d97706;
+  --warn-bg: #fffbeb;
+  --warn-border: #fcd34d;
+
+  --bad-text: #b91c1c;
+  --bad-dot: #dc2626;
+  --bad-bg: #fef2f2;
+  --bad-border: #fca5a5;
+
+  --neutral-text: #475569;
+  --neutral-dot: #64748b;
+  --neutral-bg: #f1f5f9;
+  --neutral-border: #cbd5e1;
+
+  /* Typography (Kylin / Linux CJK + Engineering Monospace) */
+  --font-sans: "Inter", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", "Noto Sans Mono CJK SC", ui-monospace, monospace;
+
+  /* Geometry & Layout Dimensions */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --topbar-height: 44px;
+  --statusbar-height: 28px;
+  --sidebar-width: 192px;
+  --sidebar-collapsed-width: 60px;
+  --drawer-width: 420px;
+  --control-height: 34px;
+  --control-compact-height: 32px;
+
+  /* Legacy Compatibility Aliases (for page/feature stylesheets) */
+  --white: var(--bg-surface);
+  --workspace: var(--bg-canvas);
+  --sidebar: var(--bg-chrome);
+  --surface: var(--bg-chrome);
+  --surface-soft: var(--bg-subtle);
+  --surface-blue: var(--accent-soft);
+  --text: var(--ink-1);
+  --muted: var(--ink-3);
+  --navy: var(--ink-1);
+  --border-color: var(--border);
+  --blue: var(--accent);
+  --blue-dark: var(--accent-hover);
+  --blue-soft: var(--accent-soft);
+  --green: var(--ok-text);
+  --green-soft: var(--ok-bg);
+  --red: var(--bad-text);
+  --red-soft: var(--bad-bg);
+  --amber: var(--warn-text);
+  --amber-soft: var(--warn-bg);
+  --radius: var(--radius-md);
+}
