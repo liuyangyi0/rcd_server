@@ -14,14 +14,23 @@ import (
 // SubscriptionManager manages the subscriptions for a server.
 type SubscriptionManager struct {
 	sync.RWMutex
-	server               *Server
-	subscriptionsByID    map[uint32]*Subscription
-	maxSubscriptionCount int
+	server                           *Server
+	subscriptionsByID                map[uint32]*Subscription
+	maxSubscriptionCount             int
+	maxMonitoredItemsPerSubscription int
+	maxMonitoredItems                int
+	totalMonitoredItems              atomic.Int64
 }
 
 // NewSubscriptionManager instantiates a new SubscriptionManager.
 func NewSubscriptionManager(server *Server) *SubscriptionManager {
-	m := &SubscriptionManager{server: server, subscriptionsByID: make(map[uint32]*Subscription), maxSubscriptionCount: int(server.MaxSubscriptionCount())}
+	m := &SubscriptionManager{
+		server:                           server,
+		subscriptionsByID:                make(map[uint32]*Subscription),
+		maxSubscriptionCount:             int(server.MaxSubscriptionCount()),
+		maxMonitoredItemsPerSubscription: int(server.MaxMonitoredItemsPerSubscription()),
+		maxMonitoredItems:                int(server.MaxMonitoredItems()),
+	}
 	go func(m *SubscriptionManager) {
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
@@ -85,6 +94,39 @@ func (m *SubscriptionManager) Len() int {
 	m.RLock()
 	defer m.RUnlock()
 	return len(m.subscriptionsByID)
+}
+
+func (m *SubscriptionManager) reserveMonitoredItem() bool {
+	limit := int64(m.maxMonitoredItems)
+	if limit <= 0 {
+		m.totalMonitoredItems.Add(1)
+		return true
+	}
+	for {
+		cur := m.totalMonitoredItems.Load()
+		if cur >= limit {
+			return false
+		}
+		if m.totalMonitoredItems.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (m *SubscriptionManager) releaseMonitoredItems(delta int64) {
+	if delta <= 0 {
+		return
+	}
+	for {
+		cur := m.totalMonitoredItems.Load()
+		next := cur - delta
+		if next < 0 {
+			next = 0
+		}
+		if m.totalMonitoredItems.CompareAndSwap(cur, next) {
+			return
+		}
+	}
 }
 
 // GetBySession returns subscriptions for the session.

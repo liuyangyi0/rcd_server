@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -368,6 +369,9 @@ func (r *Runtime) applyFleet(ctx context.Context, platform, sourceID string, mac
 				r.recordLowerStartFailure(proposed, e)
 			}
 		}
+	}
+	if err := r.reconcileUpstream(); err != nil {
+		slog.Error("reconcile upstream after fleet update", "source_id", sourceID, "error", err)
 	}
 	r.audit(ctx, "fleet.binding", sourceID, proposed.Revision, map[string]any{"device_id": machine.ID, "machine_revision": machine.Revision})
 	r.broker.Publish(api.Event{Type: "source.process", SourceID: sourceID, Data: map[string]any{"action": "fleet_binding"}})

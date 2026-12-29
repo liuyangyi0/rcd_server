@@ -31,6 +31,9 @@ func (s *LowerSupervisor) trackedRPC(ctx context.Context, epoch uint64, request 
 	if err != nil {
 		return operationTransportError(err)
 	}
+	if response != nil && response.StatusCode == gu.StatusBadTimeout {
+		return operationTransportError(response.StatusCode)
+	}
 	if response == nil || response.StatusCode != gu.StatusOK || len(response.OutputArguments) != 1 || response.OutputArguments[0] == nil {
 		return fmt.Errorf("invalid command RPC response")
 	}

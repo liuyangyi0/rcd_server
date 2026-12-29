@@ -76,7 +76,7 @@ func (r *Runtime) writeSynchronizationInput(ctx context.Context, sid string, key
 	// One reservation per input lets OPC's parallel multi-node Write update
 	// different fields without falsely reporting a busy physical serial port.
 	// Every in-flight input still fences group selection and maintenance.
-	reservation, err := r.routes.BeginCommandWithDetails(sid, point.GroupID, "sync-input:"+key.Identifier, "SynchronizationInput", key.Identifier, "")
+	reservation, err := r.routes.BeginCommandWithDetails(sid, point.GroupID, "sync-input:"+key.Identifier, domain.CommandKindSynchronizationInput, key.Identifier, "")
 	if err != nil {
 		return reject(commandErrorStatus(err), err)
 	}

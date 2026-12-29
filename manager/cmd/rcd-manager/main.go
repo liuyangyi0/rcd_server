@@ -49,7 +49,7 @@ func execute(args []string) error {
 			if err != nil {
 				return err
 			}
-			repo, err := store.Open(context.Background(), cfg.DatabasePath, secrets.NewMachineProtector())
+			repo, err := store.Open(context.Background(), cfg.DatabasePath, secrets.NewMachineProtector(cfg.DataDir))
 			if err != nil {
 				return err
 			}

@@ -355,6 +355,7 @@ func TestMaintenanceHTTPRequiresCASAndFixedBinding(t *testing.T) {
 	s, _ := maintenanceFixture(t)
 	send := func(body string, match string) int {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/maintenance/actions", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
 		req.Header.Set(domain.ProcessInstanceHeader, s.cfg.InstanceID)
 		req.Header.Set("If-Match", match)
 		out := httptest.NewRecorder()
@@ -377,6 +378,7 @@ func TestMaintenanceHTTPRequiresCASAndFixedBinding(t *testing.T) {
 	}
 	process, _ := json.Marshal(ownedRequest(s, "start"))
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/process/actions", strings.NewReader(string(process)))
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set(domain.ProcessInstanceHeader, s.cfg.InstanceID)
 	out := httptest.NewRecorder()
 	s.Handler().ServeHTTP(out, req)

@@ -419,3 +419,53 @@ func TestLifecycleDrainsAcceptedWorkBeforeStoppingAndBlocksPublisher(t *testing.
 		t.Fatal(v)
 	}
 }
+
+func TestLifecycleResolveRollsBackInMemoryStateWhenPersistenceFails(t *testing.T) {
+	s, _ := lifecycleFixture(t, "graceful")
+	safeAction(t, s, "start", "manager-46")
+	stop := safeAction(t, s, "stop", "manager-46")
+	s.mu.Lock()
+	s.state.DesiredState, s.snapshot.State = "running", "failed"
+	s.state.Maintenance, s.state.DeferredFence = s.state.DeferredFence, nil
+	s.state.Lifecycle.State = "unknown"
+	s.state.Lifecycle.Phase = "unknown"
+	s.findLocked(stop.RequestID).Operation.State = "unknown"
+	if err := s.saveLifecycleLocked(); err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	s.mu.Unlock()
+
+	statePath := filepath.Join(s.cfg.DataDir, "process-state.json")
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(statePath) })
+
+	if _, err := s.Resolve(stop); err == nil {
+		t.Fatal("Resolve succeeded despite persistence failure")
+	}
+	op, ok := s.Operation(stop.RequestID)
+	if !ok || op.State != "unknown" || op.ErrorCode != "persistence_failed" {
+		t.Fatalf("in-memory operation not rolled back to unknown: %+v ok=%v", op, ok)
+	}
+	snap := s.Snapshot()
+	if snap.Lifecycle == nil || snap.Lifecycle.State != "unknown" {
+		t.Fatalf("in-memory lifecycle state not rolled back to unknown: %+v", snap.Lifecycle)
+	}
+}
+
+func TestLifecycleAllowsFailedBeforeExecutionHostMarker(t *testing.T) {
+	s, _ := lifecycleFixture(t, "graceful")
+	marker := filepath.Join(s.cfg.HostReleaseDir, ".rcd-host-release-active.json")
+	if err := os.WriteFile(marker, []byte(`{"state":"failed_before_execution"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	safeAction(t, s, "start", "manager-46")
+	if s.Snapshot().PID == 0 {
+		t.Fatal("failed_before_execution host marker blocked safe start")
+	}
+}

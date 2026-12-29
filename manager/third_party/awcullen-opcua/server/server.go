@@ -31,6 +31,10 @@ const (
 	defaultMaxSessionCount uint32 = 0
 	// the default number of subscriptions that may be active. (no limit)
 	defaultMaxSubscriptionCount uint32 = 0
+	// the default maximum monitored items per subscription (sized for large RCD catalogs).
+	defaultMaxMonitoredItemsPerSubscription uint32 = 131072
+	// the default maximum monitored items across all subscriptions on the server.
+	defaultMaxMonitoredItems uint32 = 524288
 	// the default number of worker threads that may be created.
 	defaultMaxWorkerThreads int = 4
 	// the length of nonce in bytes.
@@ -49,6 +53,8 @@ type Server struct {
 	endpoints                            []ua.EndpointDescription
 	maxSessionCount                      uint32
 	maxSubscriptionCount                 uint32
+	maxMonitoredItemsPerSubscription     uint32
+	maxMonitoredItems                    uint32
 	serverCapabilities                   *ua.ServerCapabilities
 	buildInfo                            ua.BuildInfo
 	certPath                             string
@@ -112,6 +118,8 @@ func New(localDescription ua.ApplicationDescription, certPath, keyPath, endpoint
 		endpointURL:                        endpointURL,
 		maxSessionCount:                    defaultMaxSessionCount,
 		maxSubscriptionCount:               defaultMaxSubscriptionCount,
+		maxMonitoredItemsPerSubscription:   defaultMaxMonitoredItemsPerSubscription,
+		maxMonitoredItems:                  defaultMaxMonitoredItems,
 		serverCapabilities:                 ua.NewServerCapabilities(),
 		buildInfo:                          ua.BuildInfo{},
 		suppressCertificateExpired:         false,
@@ -362,6 +370,20 @@ func (srv *Server) MaxSubscriptionCount() uint32 {
 	srv.RLock()
 	defer srv.RUnlock()
 	return srv.maxSubscriptionCount
+}
+
+// MaxMonitoredItemsPerSubscription gets the maximum number of monitored items per subscription.
+func (srv *Server) MaxMonitoredItemsPerSubscription() uint32 {
+	srv.RLock()
+	defer srv.RUnlock()
+	return srv.maxMonitoredItemsPerSubscription
+}
+
+// MaxMonitoredItems gets the maximum total number of monitored items across the server.
+func (srv *Server) MaxMonitoredItems() uint32 {
+	srv.RLock()
+	defer srv.RUnlock()
+	return srv.maxMonitoredItems
 }
 
 // ServerCapabilities gets the capabilities of the server.
@@ -748,6 +770,18 @@ func (srv *Server) requestWorker(ch *serverSecureChannel) error {
 
 // handleRequest directs the request to the correct handler depending on the type of request.
 func (srv *Server) handleRequest(ch *serverSecureChannel, req ua.ServiceRequest, requestid uint32) error {
+	if ch.discoveryOnly {
+		switch req.(type) {
+		case *ua.FindServersRequest, *ua.GetEndpointsRequest, *ua.OpenSecureChannelRequest, *ua.CloseSecureChannelRequest:
+		default:
+			if srv.serverDiagnosticsSummary != nil {
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
+				atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+			}
+			ch.Abort(ua.BadSecurityPolicyRejected, "")
+			return nil
+		}
+	}
 	switch req := req.(type) {
 	case *ua.PublishRequest:
 		return srv.handlePublish(ch, requestid, req)

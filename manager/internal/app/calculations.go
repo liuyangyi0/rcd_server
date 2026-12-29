@@ -185,7 +185,14 @@ func (r *Runtime) validateCalculationContent(content string) (api.CalculationVal
 
 func (r *Runtime) ActivateCalculation(ctx context.Context, draftRevision uint64) (calculation.Version, error) {
 	r.configMu.Lock()
-	defer r.configMu.Unlock()
+	var refreshGroups []string
+	defer func() {
+		r.configMu.Unlock()
+		r.queueGroupRefreshes(refreshGroups...)
+	}()
+	if r.closing.Load() {
+		return calculation.Version{}, domain.ErrShuttingDown
+	}
 	draft, err := r.repo.LoadCalculationDraft(ctx)
 	if err != nil {
 		return calculation.Version{}, err
@@ -209,38 +216,40 @@ func (r *Runtime) ActivateCalculation(ctx context.Context, draftRevision uint64)
 	if _, err = r.repo.SaveCalculationDraft(ctx, draft, draftRevision); err != nil {
 		return calculation.Version{}, err
 	}
-	return r.activateCalculationConfigLocked(ctx, config, "draft")
+	var version calculation.Version
+	version, refreshGroups, err = r.activateCalculationConfigLocked(ctx, config, "draft")
+	return version, err
 }
 
-func (r *Runtime) activateCalculationConfigLocked(ctx context.Context, config calculation.Config, reason string) (calculation.Version, error) {
+func (r *Runtime) activateCalculationConfigLocked(ctx context.Context, config calculation.Config, reason string) (calculation.Version, []string, error) {
 	r.mu.RLock()
 	catalogs := cloneCatalogMap(r.catalogs)
 	old := r.calculations.snapshot()
-	oldPlan, oldResults, oldRetiredResults, oldRetiredPoints := old.plan, old.results, old.retired, old.retiredPoints
+	oldPlan, oldResults, oldRetiredResults, oldRetiredPoints, oldPublishedTypes := old.plan, old.results, old.retired, old.retiredPoints, old.publishedTypes
 	oldIndex := r.index
 	r.mu.RUnlock()
 	rawIndex, _, _, err := validateCatalogs(filterLowerCalculations(catalogs))
 	if err != nil {
-		return calculation.Version{}, err
+		return calculation.Version{}, nil, err
 	}
 	if err = validateStateTargets(config.StateInputs, catalogs, r.routes.Groups(), r.routes.Sources()); err != nil {
-		return calculation.Version{}, err
+		return calculation.Version{}, nil, err
 	}
 	plan, err := calculation.Compile(config, calculationInputs(rawIndex))
 	if err != nil {
-		return calculation.Version{}, err
+		return calculation.Version{}, nil, err
 	}
-	if calculationShapeChanged(oldPlan, oldRetiredPoints, plan) {
+	if calculationShapeChanged(oldPlan, oldRetiredPoints, oldPublishedTypes, plan) {
 		diff := calculation.ComparePlans(oldPlan, plan)
 		version, persistErr := r.repo.ActivateCalculation(ctx, config, requestActor(ctx), "pending_restart", diff)
 		if persistErr != nil {
-			return calculation.Version{}, persistErr
+			return calculation.Version{}, nil, persistErr
 		}
 		r.calculations.setPending(version)
 		_ = r.repo.PruneCalculationVersions(ctx, 50)
 		r.audit(ctx, "calculation.pending_restart", "global", version.Revision, map[string]any{"hash": version.Hash, "rules": version.RuleCount, "reason": reason})
 		r.broker.Publish(api.Event{Type: "calculation_config_changed", Revision: version.Revision})
-		return version, nil
+		return version, nil, nil
 	}
 	newOutputs := make(map[string]struct{}, plan.RuleCount())
 	for _, node := range plan.CatalogNodes() {
@@ -267,29 +276,29 @@ func (r *Runtime) activateCalculationConfigLocked(ctx context.Context, config ca
 	groups, sources := r.routes.Groups(), r.routes.Sources()
 	index, states, conflicts, err := buildCatalogIndexWithCalculations(catalogs, plan, retiredPoints, groups)
 	if err != nil {
-		return calculation.Version{}, err
+		return calculation.Version{}, nil, err
 	}
 	conflicts += r.enforceCatalogQuarantine(index, states, "")
 	for i := range sources {
 		if state, ok := states[sources[i].ID]; ok {
 			sources[i].CatalogState = state
+			catalog := catalogs[sources[i].ID]
+			catalog.State = state
+			catalogs[sources[i].ID] = catalog
 		}
 	}
 	if err = r.validateUpstream(index, groups, sources); err != nil {
-		return calculation.Version{}, err
+		return calculation.Version{}, nil, err
 	}
 	diff := calculation.ComparePlans(oldPlan, plan)
-	version, err := r.repo.ActivateCalculation(ctx, config, requestActor(ctx), "active", diff)
+	var version calculation.Version
+	routeChanges, err := r.routes.CommitConfiguration(groups, sources, func() error {
+		var persistErr error
+		version, persistErr = r.repo.ActivateCalculation(ctx, config, requestActor(ctx), "active", diff)
+		return persistErr
+	})
 	if err != nil {
-		return calculation.Version{}, err
-	}
-	for sourceID, state := range states {
-		catalog := catalogs[sourceID]
-		catalog.State = state
-		catalogs[sourceID] = catalog
-	}
-	if _, err = r.routes.ApplyConfiguration(groups, sources); err != nil {
-		return calculation.Version{}, err
+		return calculation.Version{}, nil, err
 	}
 	now := time.Now().UTC()
 	retired := make(map[string]calculation.Result)
@@ -308,6 +317,11 @@ func (r *Runtime) activateCalculationConfigLocked(ctx context.Context, config ca
 		}
 	}
 	r.mu.Lock()
+	for sourceID, catalog := range catalogs {
+		if r.catalogs[sourceID].State != catalog.State {
+			r.catalogPersistence.queue(catalog)
+		}
+	}
 	r.catalogs, r.index, r.conflictCount = catalogs, index, conflicts
 	for id, value := range oldRetiredResults {
 		if _, active := newOutputs[id]; !active {
@@ -317,8 +331,10 @@ func (r *Runtime) activateCalculationConfigLocked(ctx context.Context, config ca
 	}
 	r.calculations.install(plan, version, retired, retiredPoints)
 	r.mu.Unlock()
+	r.emitSessionRouteChanges(routeChanges)
+	refreshGroups := r.syncCatalogStatuses()
 	if err = r.publishCatalog(index, groups, sources); err != nil {
-		return calculation.Version{}, err
+		return calculation.Version{}, refreshGroups, err
 	}
 	_ = r.repo.PruneCalculationVersions(ctx, 50)
 	r.audit(ctx, "calculation.activated", "global", version.Revision, map[string]any{
@@ -326,7 +342,7 @@ func (r *Runtime) activateCalculationConfigLocked(ctx context.Context, config ca
 	})
 	r.broker.Publish(api.Event{Type: "calculation_config_changed", Revision: version.Revision})
 	r.requestCalculationFull()
-	return version, nil
+	return version, refreshGroups, nil
 }
 
 func (r *Runtime) DeactivateCalculation(ctx context.Context, activeRevision uint64) error {
@@ -378,9 +394,10 @@ func (r *Runtime) DeactivateCalculation(ctx context.Context, activeRevision uint
 	}
 	// Validate the route transition before archiving the active definition.
 	// After persistence succeeds CommitConfiguration has no failing apply step.
-	if _, err = r.routes.CommitConfiguration(groups, sources, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(groups, sources, func() error {
 		return r.repo.DeactivateCalculation(ctx)
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -392,6 +409,7 @@ func (r *Runtime) DeactivateCalculation(ctx context.Context, activeRevision uint
 	r.catalogs, r.index, r.conflictCount = catalogs, index, conflicts
 	r.calculations.install(nil, calculation.Version{}, nil, nil)
 	r.mu.Unlock()
+	r.emitSessionRouteChanges(routeChanges)
 	refreshGroups = r.syncCatalogStatuses()
 	if err = r.publishCatalog(index, groups, sources); err != nil {
 		return err
@@ -414,7 +432,14 @@ func (r *Runtime) ListCalculationVersions(ctx context.Context, request api.PageR
 
 func (r *Runtime) RestoreCalculationVersion(ctx context.Context, id int64, activeRevision uint64) (calculation.Version, error) {
 	r.configMu.Lock()
-	defer r.configMu.Unlock()
+	var refreshGroups []string
+	defer func() {
+		r.configMu.Unlock()
+		r.queueGroupRefreshes(refreshGroups...)
+	}()
+	if r.closing.Load() {
+		return calculation.Version{}, domain.ErrShuttingDown
+	}
 	_, active := r.calculations.definition()
 	current := active.Revision
 	if current != activeRevision {
@@ -428,14 +453,19 @@ func (r *Runtime) RestoreCalculationVersion(ctx context.Context, id int64, activ
 	if err != nil {
 		return calculation.Version{}, err
 	}
-	return r.activateCalculationConfigLocked(ctx, config, fmt.Sprintf("restore:%d", id))
+	var version calculation.Version
+	version, refreshGroups, err = r.activateCalculationConfigLocked(ctx, config, fmt.Sprintf("restore:%d", id))
+	return version, err
 }
 
-func calculationShapeChanged(before *calculation.Plan, retired map[string]indexedPoint, after *calculation.Plan) bool {
+func calculationShapeChanged(before *calculation.Plan, retired map[string]indexedPoint, published map[string]domain.DataType, after *calculation.Plan) bool {
 	if after == nil {
 		return false
 	}
-	types := make(map[string]domain.DataType, len(retired))
+	types := make(map[string]domain.DataType, len(retired)+len(published))
+	for identifier, dataType := range published {
+		types[identifier] = dataType
+	}
 	if before != nil {
 		for _, node := range before.CatalogNodes() {
 			types[node.Key.Identifier] = node.DataType

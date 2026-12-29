@@ -43,6 +43,11 @@ const (
 	maxTokenLifetime uint32 = 3600 * 1000
 	// defaultWriteTimeout bounds socket writes so a blackholed peer cannot stall shutdown or publishing.
 	defaultWriteTimeout = 10 * time.Second
+	// minRSAModulusBytes enforces a minimum 1024-bit RSA key size (required for safe OAEP/PSS padding).
+	minRSAModulusBytes = 128
+	// OPC UA Part 6 §6.7.2.4 sequence number wraparound bounds.
+	sequenceWrapThreshold uint32 = math.MaxUint32 - 1024
+	sequenceWrapTargetMax uint32 = 1024
 )
 
 // serverSecureChannel implements a secure channel for binary data over Tcp.
@@ -67,6 +72,8 @@ type serverSecureChannel struct {
 	sendingSemaphore            sync.Mutex
 	receivingSemaphore          sync.Mutex
 	lastSequenceNumber          uint32
+	hasRemoteSequenceNumber     bool
+	remoteSequenceNumber        uint32
 	pendingTokenID              uint32
 	pendingTokenExpiration      time.Time
 	tokenID                     uint32
@@ -169,6 +176,57 @@ func (ch *serverSecureChannel) NamespaceURIs() []string {
 // ServerURIs gets the server uris.
 func (ch *serverSecureChannel) ServerURIs() []string {
 	return ch.srv.ServerUris()
+}
+
+// MaxStringLength returns the server's configured maximum string decode length.
+func (ch *serverSecureChannel) MaxStringLength() int {
+	if ch.srv == nil {
+		return 0
+	}
+	if caps := ch.srv.ServerCapabilities(); caps != nil && caps.MaxStringLength > 0 {
+		return int(caps.MaxStringLength)
+	}
+	return 0
+}
+
+// MaxByteStringLength returns the server's configured maximum byte string decode length.
+func (ch *serverSecureChannel) MaxByteStringLength() int {
+	if ch.srv == nil {
+		return 0
+	}
+	if caps := ch.srv.ServerCapabilities(); caps != nil && caps.MaxByteStringLength > 0 {
+		return int(caps.MaxByteStringLength)
+	}
+	return 0
+}
+
+// MaxArrayLength returns the server's configured maximum array decode length.
+func (ch *serverSecureChannel) MaxArrayLength() int {
+	if ch.srv == nil {
+		return 0
+	}
+	if caps := ch.srv.ServerCapabilities(); caps != nil && caps.MaxArrayLength > 0 {
+		return int(caps.MaxArrayLength)
+	}
+	return 0
+}
+
+func (ch *serverSecureChannel) validateRemoteSequenceNumber(seq uint32) bool {
+	if !ch.hasRemoteSequenceNumber {
+		ch.hasRemoteSequenceNumber = true
+		ch.remoteSequenceNumber = seq
+		return true
+	}
+	prev := ch.remoteSequenceNumber
+	if prev < math.MaxUint32 && seq == prev+1 {
+		ch.remoteSequenceNumber = seq
+		return true
+	}
+	if prev > sequenceWrapThreshold && seq < sequenceWrapTargetMax {
+		ch.remoteSequenceNumber = seq
+		return true
+	}
+	return false
 }
 
 // SecurityPolicyURI returns the SecurityPolicyURI.
@@ -385,7 +443,10 @@ func (ch *serverSecureChannel) Open() error {
 		}
 		cert := certs[0]
 		pub, ok := cert.PublicKey.(*rsa.PublicKey)
-		if !ok || pub == nil {
+		if !ok || pub == nil || pub.Size() < minRSAModulusBytes {
+			return ua.BadSecurityChecksFailed
+		}
+		if ch.securityPolicy != nil && pub.Size() <= ch.securityPolicy.RSAPaddingSize() {
 			return ua.BadSecurityChecksFailed
 		}
 		ch.remotePublicKey = pub
@@ -527,16 +588,25 @@ func (ch *serverSecureChannel) sendOpenSecureChannelResponse(res *ua.OpenSecureC
 		var plainTextBlockSize int
 		switch ch.securityMode {
 		case ua.MessageSecurityModeSignAndEncrypt, ua.MessageSecurityModeSign:
+			if ch.localPrivateKey == nil || ch.remotePublicKey == nil || ch.securityPolicy == nil {
+				return ua.BadSecurityChecksFailed
+			}
 			plainHeaderSize = 16 + len(ch.securityPolicyURI) + 28 + len(ch.localCertificate)
 			signatureSize = ch.localPrivateKey.Size()
 			cipherTextBlockSize = ch.remotePublicKey.Size()
 			plainTextBlockSize = cipherTextBlockSize - ch.securityPolicy.RSAPaddingSize()
+			if cipherTextBlockSize < minRSAModulusBytes || plainTextBlockSize <= 0 {
+				return ua.BadSecurityChecksFailed
+			}
 			if cipherTextBlockSize > 256 {
 				paddingHeaderSize = 2
 			} else {
 				paddingHeaderSize = 1
 			}
 			maxBodySize = (((int(ch.sendBufferSize) - plainHeaderSize) / cipherTextBlockSize) * plainTextBlockSize) - sequenceHeaderSize - paddingHeaderSize - signatureSize
+			if maxBodySize <= 0 {
+				return ua.BadEncodingError
+			}
 			if bodyCount < maxBodySize {
 				bodySize = bodyCount
 				paddingSize = (plainTextBlockSize - ((sequenceHeaderSize + bodySize + paddingHeaderSize + signatureSize) % plainTextBlockSize)) % plainTextBlockSize
@@ -554,6 +624,9 @@ func (ch *serverSecureChannel) sendOpenSecureChannelResponse(res *ua.OpenSecureC
 			cipherTextBlockSize = 1
 			plainTextBlockSize = 1
 			maxBodySize = int(ch.sendBufferSize) - plainHeaderSize - sequenceHeaderSize - paddingHeaderSize - signatureSize
+			if maxBodySize <= 0 {
+				return ua.BadEncodingError
+			}
 			if bodyCount < maxBodySize {
 				bodySize = bodyCount
 			} else {
@@ -1194,13 +1267,6 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 				if newTokenID != ch.pendingTokenID {
 					return nil, 0, ua.BadSecureChannelTokenUnknown
 				}
-				ch.tokenID = ch.pendingTokenID
-				// Publish queue admission may inspect token expiration while the
-				// receive worker accepts a renewed token on this same channel.
-				ch.Lock()
-				ch.tokenExpiration = ch.pendingTokenExpiration
-				ch.conn.SetDeadline(ch.tokenExpiration)
-				ch.Unlock()
 				if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
 					nextRemoteSigningKey = make([]byte, ch.securityPolicy.SymSignatureKeySize())
 					nextRemoteEncKey = make([]byte, ch.securityPolicy.SymEncryptionKeySize())
@@ -1277,7 +1343,26 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 				}
 			}
 
-			// Commit pending token and symmetric sending/receiving keys ONLY after HMAC verification succeeds.
+			// Read and validate sequence header after decryption/HMAC verification
+			// and before committing any pending token switch.
+			var seq uint32
+			if err = decoder.ReadUInt32(&seq); err != nil {
+				return nil, 0, ua.BadDecodingError
+			}
+			if !ch.validateRemoteSequenceNumber(seq) {
+				return nil, 0, ua.BadSecurityChecksFailed
+			}
+			var chunkReqID uint32
+			if err = decoder.ReadUInt32(&chunkReqID); err != nil {
+				return nil, 0, ua.BadDecodingError
+			}
+			if chunkCount > 1 && chunkReqID != id {
+				return nil, 0, ua.BadDecodingError
+			}
+			id = chunkReqID
+
+			// Commit pending token and symmetric sending/receiving keys ONLY after
+			// HMAC and sequence verification succeed.
 			if switchingToken {
 				if ch.securityMode == ua.MessageSecurityModeSignAndEncrypt || ch.securityMode == ua.MessageSecurityModeSign {
 					ch.remoteSigningKey = nextRemoteSigningKey
@@ -1313,16 +1398,6 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 				if ch.conn != nil {
 					_ = ch.conn.SetReadDeadline(expiration)
 				}
-			}
-
-			// read sequence header
-			var unused uint32
-			if err = decoder.ReadUInt32(&unused); err != nil {
-				return nil, 0, ua.BadDecodingError
-			}
-
-			if err = decoder.ReadUInt32(&id); err != nil {
-				return nil, 0, ua.BadDecodingError
 			}
 
 			// body
@@ -1438,7 +1513,10 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 						return nil, 0, ua.BadSecurityChecksFailed
 					}
 					pub, ok := crts[0].PublicKey.(*rsa.PublicKey)
-					if !ok || pub == nil {
+					if !ok || pub == nil || pub.Size() < minRSAModulusBytes || pub.Size() <= securityPolicy.RSAPaddingSize() {
+						return nil, 0, ua.BadSecurityChecksFailed
+					}
+					if ch.localPrivateKey.Size() < minRSAModulusBytes || ch.localPrivateKey.Size() <= securityPolicy.RSAPaddingSize() {
 						return nil, 0, ua.BadSecurityChecksFailed
 					}
 					ch.remotePublicKey = pub
@@ -1490,9 +1568,12 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 			}
 
 			// sequence header
-			var unused uint32
-			if err := decoder.ReadUInt32(&unused); err != nil {
+			var seq uint32
+			if err := decoder.ReadUInt32(&seq); err != nil {
 				return nil, 0, ua.BadDecodingError
+			}
+			if !ch.validateRemoteSequenceNumber(seq) {
+				return nil, 0, ua.BadSecurityChecksFailed
 			}
 
 			if err := decoder.ReadUInt32(&id); err != nil {
@@ -1565,6 +1646,24 @@ func (ch *serverSecureChannel) readRequest() (ua.ServiceRequest, uint32, error) 
 	var nodeID ua.NodeID
 	if err := bodyDecoder.ReadNodeID(&nodeID); err != nil {
 		return nil, 0, ua.BadDecodingError
+	}
+	if !ch.opened && nodeID != ua.ObjectIDOpenSecureChannelRequestEncodingDefaultBinary {
+		return nil, 0, ua.BadDecodingError
+	}
+	if ch.discoveryOnly {
+		switch nodeID {
+		case ua.ObjectIDGetEndpointsRequestEncodingDefaultBinary,
+			ua.ObjectIDFindServersRequestEncodingDefaultBinary,
+			ua.ObjectIDOpenSecureChannelRequestEncodingDefaultBinary,
+			ua.ObjectIDCloseSecureChannelRequestEncodingDefaultBinary:
+		default:
+			if ch.srv != nil && ch.srv.serverDiagnosticsSummary != nil {
+				atomic.AddUint32(&ch.srv.serverDiagnosticsSummary.SecurityRejectedRequestsCount, 1)
+				atomic.AddUint32(&ch.srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+			}
+			ch.Abort(ua.BadSecurityPolicyRejected, "")
+			return nil, 0, ua.BadSecurityPolicyRejected
+		}
 	}
 	var temp any
 	switch nodeID {

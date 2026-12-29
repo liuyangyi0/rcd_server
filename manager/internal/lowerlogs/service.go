@@ -14,8 +14,19 @@ import (
 )
 
 func (r *Service) IngestLowerLogs(ctx context.Context, batch domain.LowerLogBatch) (domain.LowerLogAck, error) {
-	if len(batch.Events) == 0 {
+	if len(batch.Events) == 0 || strings.TrimSpace(batch.SourceID) == "" || strings.TrimSpace(batch.BootID) == "" {
 		return domain.LowerLogAck{}, domain.ErrInvalid
+	}
+	if batch.FirstSequence != 0 && batch.Events[0].Sequence != batch.FirstSequence {
+		return domain.LowerLogAck{}, domain.ErrInvalid
+	}
+	for i, event := range batch.Events {
+		if event.SourceID != batch.SourceID || event.BootID != batch.BootID || event.Sequence == 0 {
+			return domain.LowerLogAck{}, domain.ErrInvalid
+		}
+		if i > 0 && event.Sequence != batch.Events[i-1].Sequence+1 {
+			return domain.LowerLogAck{}, domain.ErrInvalid
+		}
 	}
 	if r.lowerLogs == nil {
 		return domain.LowerLogAck{}, errors.New("central lower log store is not configured")

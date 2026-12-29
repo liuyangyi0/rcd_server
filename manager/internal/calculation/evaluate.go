@@ -9,7 +9,12 @@ import (
 	"rcd_manager/internal/domain"
 )
 
-const floatEqualityEpsilon = 1e-9
+const (
+	floatEqualityEpsilon = 1e-9
+	// 2^63 is exact in IEEE 754 float64, while float64(math.MaxInt64) rounds up
+	// to 2^63. Integer conversion must reject values >= 2^63 to avoid overflow.
+	i64UpperBoundFloat64 = float64(uint64(1) << 63)
+)
 
 type valueKind uint8
 
@@ -29,14 +34,35 @@ type evalValue struct {
 func intValue(value int64) evalValue     { return evalValue{kind: valueInt, integer: value} }
 func boolValue(value bool) evalValue     { return evalValue{kind: valueBool, boolean: value} }
 func floatValue(value float64) evalValue { return evalValue{kind: valueFloat, floating: value} }
-func (v evalValue) asBool() bool {
+
+func checkFinite(value float64) (float64, error) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("non-finite floating value %v", value)
+	}
+	return value, nil
+}
+
+func checkValueFinite(value evalValue) (evalValue, error) {
+	if value.kind == valueFloat {
+		if _, err := checkFinite(value.floating); err != nil {
+			return evalValue{}, err
+		}
+	}
+	return value, nil
+}
+
+func (v evalValue) asBool() (bool, error) {
 	switch v.kind {
 	case valueBool:
-		return v.boolean
+		return v.boolean, nil
 	case valueInt:
-		return v.integer != 0
+		return v.integer != 0, nil
 	default:
-		return v.floating != 0
+		f, err := checkFinite(v.floating)
+		if err != nil {
+			return false, err
+		}
+		return f != 0, nil
 	}
 }
 func (v evalValue) asFloat() float64 {
@@ -62,11 +88,14 @@ func (v evalValue) asInteger() (int64, error) {
 		}
 		return 0, nil
 	default:
-		if math.IsNaN(v.floating) || math.IsInf(v.floating, 0) || math.Trunc(v.floating) != v.floating ||
-			v.floating < float64(math.MinInt64) || v.floating > float64(math.MaxInt64) {
-			return 0, fmt.Errorf("floating value %v is not an i64 integer", v.floating)
+		f, err := checkFinite(v.floating)
+		if err != nil {
+			return 0, err
 		}
-		return int64(v.floating), nil
+		if math.Trunc(f) != f || f < float64(math.MinInt64) || f >= i64UpperBoundFloat64 {
+			return 0, fmt.Errorf("floating value %v is not an i64 integer", f)
+		}
+		return int64(f), nil
 	}
 }
 
@@ -82,7 +111,11 @@ var errDivisionByZero = errors.New("division by zero")
 func eval(expr *expression, variables map[string]operand) (operand, error) {
 	switch expr.kind {
 	case exprLiteral:
-		return operand{value: expr.value, status: domain.StatusGood}, nil
+		value, err := checkValueFinite(expr.value)
+		if err != nil {
+			return operand{}, err
+		}
+		return operand{value: value, status: domain.StatusGood}, nil
 	case exprVariable:
 		value, exists := variables[expr.name]
 		if !exists {
@@ -92,33 +125,45 @@ func eval(expr *expression, variables map[string]operand) (operand, error) {
 	case exprUnary:
 		value, err := eval(expr.left, variables)
 		if err != nil {
-			return operand{}, err
+			return value, err
 		}
 		value.value, err = evalUnary(expr.unary, value.value)
 		return value, err
 	case exprBinary:
 		left, err := eval(expr.left, variables)
 		if err != nil {
-			return operand{}, err
+			return left, err
 		}
-		if expr.binary == opAnd && !left.value.asBool() {
-			left.value = boolValue(false)
-			return left, nil
+		if expr.binary == opAnd {
+			truthy, boolErr := left.value.asBool()
+			if boolErr != nil {
+				return left, boolErr
+			}
+			if !truthy {
+				left.value = boolValue(false)
+				return left, nil
+			}
 		}
-		if expr.binary == opOr && left.value.asBool() {
-			left.value = boolValue(true)
-			return left, nil
+		if expr.binary == opOr {
+			truthy, boolErr := left.value.asBool()
+			if boolErr != nil {
+				return left, boolErr
+			}
+			if truthy {
+				left.value = boolValue(true)
+				return left, nil
+			}
 		}
 		right, err := eval(expr.right, variables)
-		if err != nil {
-			return operand{}, err
-		}
-		result, err := evalBinary(expr.binary, left.value, right.value)
 		combined := operand{
 			status:              worseStatus(left.status, right.status),
 			sourceTimestamp:     laterTime(left.sourceTimestamp, right.sourceTimestamp),
 			communicationInputs: mergeSortedUniqueStrings(left.communicationInputs, right.communicationInputs),
 		}
+		if err != nil {
+			return combined, err
+		}
+		result, err := evalBinary(expr.binary, left.value, right.value)
 		if err != nil {
 			// Keep the metadata of inputs that were actually evaluated. The
 			// runner replaces only the value/status with the configured fallback.
@@ -131,8 +176,12 @@ func eval(expr *expression, variables map[string]operand) (operand, error) {
 		if err != nil {
 			return condition, err
 		}
+		truthy, err := condition.value.asBool()
+		if err != nil {
+			return condition, err
+		}
 		branch := expr.elseBranch
-		if condition.value.asBool() {
+		if truthy {
 			branch = expr.thenBranch
 		}
 		selected, err := eval(branch, variables)
@@ -187,7 +236,11 @@ func mergeSortedUniqueStrings(left, right []string) []string {
 func evalUnary(operator unaryOp, value evalValue) (evalValue, error) {
 	switch operator {
 	case opNot:
-		return boolValue(!value.asBool()), nil
+		truthy, err := value.asBool()
+		if err != nil {
+			return evalValue{}, err
+		}
+		return boolValue(!truthy), nil
 	case opBitNot:
 		integer, err := value.asInteger()
 		if err != nil {
@@ -196,7 +249,11 @@ func evalUnary(operator unaryOp, value evalValue) (evalValue, error) {
 		return intValue(^integer), nil
 	default:
 		if value.kind == valueFloat {
-			return floatValue(-value.floating), nil
+			neg, err := checkFinite(-value.floating)
+			if err != nil {
+				return evalValue{}, err
+			}
+			return floatValue(neg), nil
 		}
 		integer, err := value.asInteger()
 		if err != nil {
@@ -212,32 +269,58 @@ func evalUnary(operator unaryOp, value evalValue) (evalValue, error) {
 func evalBinary(operator binaryOp, left, right evalValue) (evalValue, error) {
 	switch operator {
 	case opAnd:
-		return boolValue(right.asBool()), nil
+		truthy, err := right.asBool()
+		if err != nil {
+			return evalValue{}, err
+		}
+		return boolValue(truthy), nil
 	case opOr:
-		return boolValue(right.asBool()), nil
+		truthy, err := right.asBool()
+		if err != nil {
+			return evalValue{}, err
+		}
+		return boolValue(truthy), nil
 	case opEq:
 		return boolValue(equalValues(left, right)), nil
 	case opNotEq:
 		return boolValue(!equalValues(left, right)), nil
-	case opLt:
-		return boolValue(left.asFloat() < right.asFloat()), nil
-	case opGt:
-		return boolValue(left.asFloat() > right.asFloat()), nil
-	case opLtEq:
-		return boolValue(left.asFloat() <= right.asFloat()), nil
-	case opGtEq:
-		return boolValue(left.asFloat() >= right.asFloat()), nil
+	case opLt, opGt, opLtEq, opGtEq:
+		return boolValue(compareOrdered(operator, left, right)), nil
 	case opDiv:
-		if right.asFloat() == 0 {
+		lf, err := checkFinite(left.asFloat())
+		if err != nil {
+			return evalValue{}, err
+		}
+		rf, err := checkFinite(right.asFloat())
+		if err != nil {
+			return evalValue{}, err
+		}
+		if rf == 0 {
 			return evalValue{}, errDivisionByZero
 		}
-		return floatValue(left.asFloat() / right.asFloat()), nil
+		res, err := checkFinite(lf / rf)
+		if err != nil {
+			return evalValue{}, err
+		}
+		return floatValue(res), nil
 	case opMod:
-		if right.asFloat() == 0 {
-			return evalValue{}, errDivisionByZero
-		}
 		if left.kind == valueFloat || right.kind == valueFloat {
-			return floatValue(math.Mod(left.asFloat(), right.asFloat())), nil
+			lf, err := checkFinite(left.asFloat())
+			if err != nil {
+				return evalValue{}, err
+			}
+			rf, err := checkFinite(right.asFloat())
+			if err != nil {
+				return evalValue{}, err
+			}
+			if rf == 0 {
+				return evalValue{}, errDivisionByZero
+			}
+			res, err := checkFinite(math.Mod(lf, rf))
+			if err != nil {
+				return evalValue{}, err
+			}
+			return floatValue(res), nil
 		}
 		li, err := left.asInteger()
 		if err != nil {
@@ -247,20 +330,37 @@ func evalBinary(operator binaryOp, left, right evalValue) (evalValue, error) {
 		if err != nil {
 			return evalValue{}, err
 		}
+		if ri == 0 {
+			return evalValue{}, errDivisionByZero
+		}
 		if li == math.MinInt64 && ri == -1 {
 			return evalValue{}, errors.New("integer remainder overflow")
 		}
 		return intValue(li % ri), nil
 	case opAdd, opSub, opMul:
 		if left.kind == valueFloat || right.kind == valueFloat {
+			lf, err := checkFinite(left.asFloat())
+			if err != nil {
+				return evalValue{}, err
+			}
+			rf, err := checkFinite(right.asFloat())
+			if err != nil {
+				return evalValue{}, err
+			}
+			var raw float64
 			switch operator {
 			case opAdd:
-				return floatValue(left.asFloat() + right.asFloat()), nil
+				raw = lf + rf
 			case opSub:
-				return floatValue(left.asFloat() - right.asFloat()), nil
+				raw = lf - rf
 			default:
-				return floatValue(left.asFloat() * right.asFloat()), nil
+				raw = lf * rf
 			}
+			res, err := checkFinite(raw)
+			if err != nil {
+				return evalValue{}, err
+			}
+			return floatValue(res), nil
 		}
 		li, err := left.asInteger()
 		if err != nil {
@@ -345,6 +445,24 @@ func checkedMul(a, b int64) (int64, bool) {
 	return value, value/b == a
 }
 
+func boolToInt64(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func compareInt64(a, b int64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func equalValues(left, right evalValue) bool {
 	if left.kind == valueBool && right.kind == valueBool {
 		return left.boolean == right.boolean
@@ -352,7 +470,55 @@ func equalValues(left, right evalValue) bool {
 	if left.kind == valueInt && right.kind == valueInt {
 		return left.integer == right.integer
 	}
+	if left.kind == valueInt && right.kind == valueBool {
+		return left.integer == boolToInt64(right.boolean)
+	}
+	if left.kind == valueBool && right.kind == valueInt {
+		return boolToInt64(left.boolean) == right.integer
+	}
 	return math.Abs(left.asFloat()-right.asFloat()) <= floatEqualityEpsilon
+}
+
+func compareOrdered(operator binaryOp, left, right evalValue) bool {
+	if left.kind != valueFloat && right.kind != valueFloat {
+		var li, ri int64
+		if left.kind == valueBool {
+			li = boolToInt64(left.boolean)
+		} else {
+			li = left.integer
+		}
+		if right.kind == valueBool {
+			ri = boolToInt64(right.boolean)
+		} else {
+			ri = right.integer
+		}
+		cmp := compareInt64(li, ri)
+		switch operator {
+		case opLt:
+			return cmp < 0
+		case opGt:
+			return cmp > 0
+		case opLtEq:
+			return cmp <= 0
+		case opGtEq:
+			return cmp >= 0
+		default:
+			return false
+		}
+	}
+	lf, rf := left.asFloat(), right.asFloat()
+	switch operator {
+	case opLt:
+		return lf < rf
+	case opGt:
+		return lf > rf
+	case opLtEq:
+		return lf <= rf
+	case opGtEq:
+		return lf >= rf
+	default:
+		return false
+	}
 }
 
 func laterTime(left, right time.Time) time.Time {

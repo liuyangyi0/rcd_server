@@ -93,6 +93,9 @@ func (r *Runtime) ExportConfiguration(_ context.Context) (api.ConfigurationDocum
 }
 
 func (r *Runtime) ImportConfiguration(ctx context.Context, request api.ConfigurationImportRequest) (api.ConfigurationImportResult, error) {
+	if !request.DryRun && r.closing.Load() {
+		return api.ConfigurationImportResult{}, domain.ErrShuttingDown
+	}
 	document := request.Document
 	groups, sources, warnings, err := r.validateConfigurationDocument(document)
 	if err != nil {
@@ -126,14 +129,27 @@ func (r *Runtime) ImportConfiguration(ctx context.Context, request api.Configura
 	}
 	r.configMu.Lock()
 	defer r.configMu.Unlock()
+	if r.closing.Load() {
+		return api.ConfigurationImportResult{}, domain.ErrShuttingDown
+	}
 	if len(r.routes.Groups()) > 0 || len(r.routes.Sources()) > 0 {
 		return api.ConfigurationImportResult{}, fmt.Errorf("configuration changed during import: %w", domain.ErrSourceInUse)
+	}
+	previewCatalogs := make(map[string]domain.SourceCatalog, len(sources))
+	for _, source := range sources {
+		previewCatalogs[source.ID] = domain.SourceCatalog{SourceID: source.ID, GroupID: source.GroupID, State: domain.CatalogDiscovering}
+	}
+	if previewIndex, _, _, err := r.buildCatalogWithCalculations(previewCatalogs, groups); err != nil {
+		return api.ConfigurationImportResult{}, err
+	} else if err := r.validateUpstream(previewIndex, groups, sources); err != nil {
+		return api.ConfigurationImportResult{}, err
 	}
 	persistedGroups, persistedSources, err := r.repo.ImportEmptyConfiguration(ctx, groups, sources, policies...)
 	if err != nil {
 		return api.ConfigurationImportResult{}, err
 	}
-	if _, err := r.routes.ApplyConfiguration(persistedGroups, persistedSources); err != nil {
+	routeChanges, err := r.routes.ApplyConfiguration(persistedGroups, persistedSources)
+	if err != nil {
 		return api.ConfigurationImportResult{}, err
 	}
 	for _, policy := range policies {
@@ -154,6 +170,7 @@ func (r *Runtime) ImportConfiguration(ctx context.Context, request api.Configura
 		r.statuses[source.ID] = lowerDisconnectedStatus(source, now)
 	}
 	r.mu.Unlock()
+	r.emitSessionRouteChanges(routeChanges)
 	if r.running.Load() {
 		for _, source := range persistedSources {
 			if source.Enabled {

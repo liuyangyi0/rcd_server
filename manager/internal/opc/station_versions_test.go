@@ -151,3 +151,25 @@ func TestStationVersionQualityRules(t *testing.T) {
 		t.Fatalf("offline empty status = %#x", got)
 	}
 }
+
+func TestDecodeStationVersionStatusSupportsNestedStationVersionOverlay(t *testing.T) {
+	result := json.RawMessage(`{
+		"schema_version":1,"revision":"4","station_revision":"7","software_version":"1.2.3","build_commit":"abc",
+		"ports":[{"port_id":"/dev/ttyWCH0","port_name":"ttyWCH0","enabled":true,"applied_enabled":true,
+		"open":true,"control_pending":false,"pending_commands":0,"devices":[{
+		"device_id":"12","name":"station-12","read_enabled":true,"applied_read_enabled":true,"communication_ok":true,
+		"station_version":{
+			"configured_module_type":"domestic","detected_module_type":"unknown","type_mismatch":false,
+			"communication_module_version":"V1.4","communication_module_version_raw":260,"plc_version":"","plc_version_raw":null,
+			"version_payload":"01040000","version_state":"ready","last_version_attempt_at":null,"last_version_success_at":null,
+			"last_version_error":"","consecutive_failures":0,"stale":false
+		}}]}]}`)
+	snapshot, present, err := DecodeStationVersionStatus(domain.OperationRequest{Action: "status"}, result, "source-a", "fingerprint", time.Now())
+	if err != nil || !present {
+		t.Fatalf("nested overlay decode failed: present=%v err=%v", present, err)
+	}
+	_, device, ok := snapshot.Device("/dev/ttyWCH0", "12")
+	if !ok || device.ConfiguredModuleType != domain.ModuleTypeDomestic || device.CommunicationModuleVersion != "V1.4" || device.CommunicationModuleVersionRaw == nil || *device.CommunicationModuleVersionRaw != 260 {
+		t.Fatalf("unexpected nested device = %#v", device)
+	}
+}

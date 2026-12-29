@@ -1092,3 +1092,39 @@ func TestNewWorkflowRoutesValidateAndEnforceCSRF(t *testing.T) {
 		t.Fatalf("rate-limited probe status=%d body=%s", resp.Code, resp.Body.String())
 	}
 }
+
+func TestRequireRevisionAcceptsWeakETagsAndDecodeJSONReturns413OnMaxBytes(t *testing.T) {
+	service := &fakeService{}
+	handler := New(service, Options{})
+
+	// Weak ETags (e.g. from reverse proxies or legacy scripts) remain accepted.
+	weakReq := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/client/groups/g/selection", strings.NewReader(`{"source_id":"b"}`))
+	weakReq.Header.Set("Content-Type", "application/json")
+	weakReq.Header.Set("If-Match", `W/"5"`)
+	weakResp := httptest.NewRecorder()
+	handler.ServeHTTP(weakResp, weakReq)
+	if weakResp.Code != http.StatusOK || !service.selectionCalled || service.selectionArgs.revision != 5 {
+		t.Fatalf("If-Match=W/\"5\" status=%d called=%v rev=%d body=%s, want 200 rev=5", weakResp.Code, service.selectionCalled, service.selectionArgs.revision, weakResp.Body.String())
+	}
+	service.selectionCalled = false
+
+	for _, badIfMatch := range []string{`""5""`, `"05"`, `W/"05"`, `W/"0"`, `"1","2"`, `*`, `"0"`, `"+5"`} {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/client/groups/g/selection", strings.NewReader(`{"source_id":"b"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("If-Match", badIfMatch)
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest || service.selectionCalled {
+			t.Fatalf("If-Match=%s status=%d called=%v body=%s, want 400", badIfMatch, resp.Code, service.selectionCalled, resp.Body.String())
+		}
+	}
+
+	oversized := `{"id":"g1","name":"` + strings.Repeat("a", (1<<20)+128) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/groups", strings.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusRequestEntityTooLarge || !strings.Contains(resp.Body.String(), `"too_large"`) {
+		t.Fatalf("oversized JSON status=%d body=%s, want 413 too_large", resp.Code, resp.Body.String())
+	}
+}

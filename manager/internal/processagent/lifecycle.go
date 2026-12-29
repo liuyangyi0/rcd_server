@@ -139,7 +139,7 @@ func (s *Supervisor) acquireLifecycleHost(ownRequest string) (*os.File, error) {
 			terminal = s.reconcileLifecycleMarker(raw, ownRequest)
 		}
 		if filepath.Base(path) == ".rcd-host-release-active.json" {
-			terminal = terminal || v.State == "recovered" || v.State == "failed_before_install"
+			terminal = terminal || v.State == "recovered" || v.State == "failed_before_install" || v.State == "failed_before_execution"
 		}
 		if !valid || !terminal {
 			f.Close()
@@ -564,7 +564,11 @@ func (s *Supervisor) Resolve(req domain.ProcessActionRequest) (domain.ProcessOpe
 	snap := s.snapshotLocked()
 	item.Operation.Snapshot = &snap
 	if err := s.saveLifecycleLocked(); err != nil {
-		return domain.ProcessOperation{}, err
+		s.state.Lifecycle.State, s.state.Lifecycle.Phase, s.state.Lifecycle.Error = "unknown", "unknown", "对账结果保存未确认"
+		item.Operation.State, item.Operation.ErrorCode, item.Operation.Error = "unknown", "persistence_failed", "对账结果保存未确认"
+		snap = s.snapshotLocked()
+		item.Operation.Snapshot = &snap
+		return domain.ProcessOperation{}, maintenanceError("persistence_failed", "对账结果保存未确认")
 	}
 	return cloneOperation(item.Operation), nil
 }

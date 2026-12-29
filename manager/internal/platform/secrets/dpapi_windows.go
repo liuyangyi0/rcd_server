@@ -16,7 +16,7 @@ var machineEntropy = []byte("RcdManager/credentials/v1")
 // decrypt credentials after restart without storing a separate key on disk.
 type DPAPIProtector struct{}
 
-func NewMachineProtector() Protector { return DPAPIProtector{} }
+func NewMachineProtector(_ ...string) Protector { return DPAPIProtector{} }
 
 func (DPAPIProtector) Protect(_ context.Context, plaintext []byte) ([]byte, error) {
 	input := blobFromBytes(plaintext)

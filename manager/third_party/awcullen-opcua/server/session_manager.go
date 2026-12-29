@@ -1422,9 +1422,9 @@ func (m *SessionManager) addDiagnosticsNode(s *Session) {
 			AuthenticationMechanism: security.AuthenticationMechanism,
 			Encoding:                "UA Binary",
 			TransportProtocol:       ua.TransportProfileURIUaTcpTransport,
-			SecurityMode:            session.SecurityMode(),
-			SecurityPolicyURI:       session.SecurityPolicyURI(),
-			ClientCertificate:       session.ClientCertificate(),
+			SecurityMode:            security.SecurityMode,
+			SecurityPolicyURI:       security.SecurityPolicyURI,
+			ClientCertificate:       security.ClientCertificate,
 		}, 0, time.Now(), 0, time.Now(), 0)
 	})
 	nodes = append(nodes, sessionSecurityDiagnosticsVariable)
@@ -1726,7 +1726,7 @@ func (m *SessionManager) addDiagnosticsNode(s *Session) {
 		if session.SecurityMode() != ua.MessageSecurityModeSignAndEncrypt {
 			return ua.NewDataValue(nil, ua.BadSecurityModeInsufficient, time.Now(), 0, time.Now(), 0)
 		}
-		return ua.NewDataValue(int32(session.SecurityMode()), 0, time.Now(), 0, time.Now(), 0)
+		return ua.NewDataValue(int32(s.securityDiagnosticsSnapshot().SecurityMode), 0, time.Now(), 0, time.Now(), 0)
 	})
 	nodes = append(nodes, n)
 	n = NewVariableNode(
@@ -1769,7 +1769,7 @@ func (m *SessionManager) addDiagnosticsNode(s *Session) {
 		if session.SecurityMode() != ua.MessageSecurityModeSignAndEncrypt {
 			return ua.NewDataValue(nil, ua.BadSecurityModeInsufficient, time.Now(), 0, time.Now(), 0)
 		}
-		return ua.NewDataValue(session.SecurityPolicyURI(), 0, time.Now(), 0, time.Now(), 0)
+		return ua.NewDataValue(s.securityDiagnosticsSnapshot().SecurityPolicyURI, 0, time.Now(), 0, time.Now(), 0)
 	})
 	nodes = append(nodes, n)
 	n = NewVariableNode(
@@ -1812,7 +1812,7 @@ func (m *SessionManager) addDiagnosticsNode(s *Session) {
 		if session.SecurityMode() != ua.MessageSecurityModeSignAndEncrypt {
 			return ua.NewDataValue(nil, ua.BadSecurityModeInsufficient, time.Now(), 0, time.Now(), 0)
 		}
-		return ua.NewDataValue(session.ClientCertificate(), 0, time.Now(), 0, time.Now(), 0)
+		return ua.NewDataValue(s.securityDiagnosticsSnapshot().ClientCertificate, 0, time.Now(), 0, time.Now(), 0)
 	})
 	nodes = append(nodes, n)
 

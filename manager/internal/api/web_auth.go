@@ -22,6 +22,7 @@ import (
 
 const webCookie = "rcd_web_session"
 const webSessionTTL = 8 * time.Hour
+const webAuthReadTimeout = 5 * time.Second
 const passwordRounds = 600000
 
 type webSession struct {
@@ -94,7 +95,7 @@ func NewWebAuth(ctx context.Context, repo *store.Repository, dataDir, username, 
 		if hashErr != nil {
 			return nil, hashErr
 		}
-		user = store.WebAdmin{Username: username, PasswordHash: hash, MustChange: generated}
+		user = store.WebAdmin{Username: username, PasswordHash: hash, MustChange: generated || len(password) < 8}
 		if err = repo.CreateWebAdmin(ctx, user); err != nil {
 			return nil, err
 		}
@@ -249,25 +250,34 @@ func (a *WebAuth) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 429, "login_rate_limited", "登录尝试过多，请一分钟后重试", nil)
 		return
 	}
-	select {
-	case a.slots <- struct{}{}:
-		defer func() { <-a.slots }()
-	default:
-		writeError(w, 429, "login_busy", "登录服务忙，请稍后重试", nil)
-		return
-	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(webAuthReadTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if decodeJSON(w, r, &body) != nil {
+		return
+	}
+	if len(body.Username) == 0 || len(body.Username) > 64 || len(body.Password) == 0 || len(body.Password) > 128 {
+		writeError(w, 401, "invalid_credentials", "账号或密码错误", nil)
+		return
+	}
+	select {
+	case a.slots <- struct{}{}:
+	default:
+		writeError(w, 429, "login_busy", "登录服务忙，请稍后重试", nil)
 		return
 	}
 	a.mu.Lock()
 	user := a.user
 	a.mu.Unlock()
-	valid := matchPassword(user.PasswordHash, body.Password)
+	valid := func() bool {
+		defer func() { <-a.slots }()
+		return matchPassword(user.PasswordHash, body.Password)
+	}()
 	if body.Username != user.Username || !valid {
 		writeError(w, 401, "invalid_credentials", "账号或密码错误", nil)
 		return
@@ -281,15 +291,11 @@ func (a *WebAuth) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 401, "invalid_credentials", "密码已更新，请重新登录", nil)
 		return
 	}
-	for key, s := range a.sessions {
+	for k, s := range a.sessions {
 		if !now.Before(s.deadline) {
 			s.cancel()
-			delete(a.sessions, key)
+			delete(a.sessions, k)
 		}
-	}
-	if len(a.sessions) >= 128 {
-		writeError(w, 429, "session_limit", "登录会话数量已达上限", nil)
-		return
 	}
 	if cookie, err := r.Cookie(webCookie); err == nil {
 		oldKey := sha256.Sum256([]byte(cookie.Value))
@@ -297,6 +303,10 @@ func (a *WebAuth) login(w http.ResponseWriter, r *http.Request) {
 			old.cancel()
 			delete(a.sessions, oldKey)
 		}
+	}
+	if len(a.sessions) >= 128 {
+		writeError(w, 429, "session_limit", "登录会话数量已达上限", nil)
+		return
 	}
 	deadline := now.Add(webSessionTTL)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
@@ -310,17 +320,13 @@ func (a *WebAuth) changePassword(w http.ResponseWriter, r *http.Request, s *webS
 		writeError(w, 429, "login_rate_limited", "操作过于频繁，请一分钟后重试", nil)
 		return
 	}
-	select {
-	case a.slots <- struct{}{}:
-		defer func() { <-a.slots }()
-	default:
-		writeError(w, 429, "login_busy", "服务忙，请稍后重试", nil)
-		return
-	}
 	var body struct {
 		Current string `json:"current_password"`
 		New     string `json:"new_password"`
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(webAuthReadTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if decodeJSON(w, r, &body) != nil {
 		return
@@ -329,19 +335,46 @@ func (a *WebAuth) changePassword(w http.ResponseWriter, r *http.Request, s *webS
 		writeError(w, 422, "invalid_password", "新密码长度须为 8～128 字节", nil)
 		return
 	}
-	a.mu.Lock()
-	user := a.user
-	a.mu.Unlock()
-	if !matchPassword(user.PasswordHash, body.Current) {
+	if len(body.Current) == 0 || len(body.Current) > 128 {
 		writeError(w, 401, "invalid_credentials", "原密码错误", nil)
 		return
 	}
-	if body.New == body.Current {
+	select {
+	case a.slots <- struct{}{}:
+	default:
+		writeError(w, 429, "login_busy", "服务忙，请稍后重试", nil)
+		return
+	}
+	a.mu.Lock()
+	user := a.user
+	a.mu.Unlock()
+	var (
+		matched bool
+		same    bool
+		hash    string
+		hashErr error
+	)
+	func() {
+		defer func() { <-a.slots }()
+		matched = matchPassword(user.PasswordHash, body.Current)
+		if !matched {
+			return
+		}
+		if body.New == body.Current {
+			same = true
+			return
+		}
+		hash, hashErr = hashPassword(body.New)
+	}()
+	if !matched {
+		writeError(w, 401, "invalid_credentials", "原密码错误", nil)
+		return
+	}
+	if same {
 		writeError(w, 422, "invalid_password", "新密码不能与原密码相同", nil)
 		return
 	}
-	hash, err := hashPassword(body.New)
-	if err != nil {
+	if hashErr != nil {
 		writeError(w, 500, "password_error", "密码更新失败", nil)
 		return
 	}

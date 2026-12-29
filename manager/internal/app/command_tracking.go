@@ -281,7 +281,17 @@ func (r *Runtime) acceptCommandEvidence(source string, v domain.TrackedCommand) 
 		if v.Error == "ack_timeout" {
 			terminal.state = domain.CommandTimedOut
 			terminal.status = domain.StatusBadTimeout
+			terminal.uncertain = true
+		} else if v.SentCount > 0 {
+			terminal.uncertain = true
 		}
+	case "SentUnconfirmed":
+		terminal.state = domain.CommandTimedOut
+		terminal.status = domain.StatusBadTimeout
+		if terminal.message == "" {
+			terminal.message = "命令已发送但未收到串口确认"
+		}
+		terminal.uncertain = true
 	case "Unknown":
 		terminal.message = "下级结果未知：" + v.Error
 		terminal.uncertain = true

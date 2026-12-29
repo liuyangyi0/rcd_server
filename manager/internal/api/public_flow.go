@@ -3,9 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
+
+	"rcd_manager/internal/domain"
 )
 
 // These DTOs are the entire anonymous surface. Never embed Source, Session,
@@ -166,7 +169,16 @@ func (h *Handler) publicFlowPoints(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	value, err := service.PublicFlowPoints(ctx, PageRequest{SourceID: q.Get("source_id"), PortID: q.Get("port_id"), DeviceID: q.Get("device_id"), Query: q.Get("q"), Limit: 20, Offset: offset})
 	if err != nil {
-		writeError(w, 404, "flow_source_missing", "来源不存在或目录尚未就绪", nil)
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			writeError(w, http.StatusGatewayTimeout, "flow_timeout", "读取点位超时", nil)
+		case errors.Is(err, context.Canceled):
+			writeError(w, http.StatusServiceUnavailable, "flow_canceled", "读取点位已取消", nil)
+		case errors.Is(err, domain.ErrNotFound):
+			writeError(w, http.StatusNotFound, "flow_source_missing", "来源不存在或目录尚未就绪", nil)
+		default:
+			writeError(w, http.StatusServiceUnavailable, "flow_unavailable", "读取点位失败", nil)
+		}
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

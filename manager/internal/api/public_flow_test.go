@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"rcd_manager/internal/domain"
 	"rcd_manager/internal/store"
 )
 
@@ -52,8 +54,9 @@ func TestPublicFlowSlowReaderDoesNotHoldSnapshotLock(t *testing.T) {
 
 type flowStub struct {
 	fakeService
-	calls   int
-	request PageRequest
+	calls     int
+	request   PageRequest
+	pointsErr error
 }
 
 func (f *flowStub) PublicFlow(context.Context) (FlowSnapshot, error) {
@@ -62,6 +65,9 @@ func (f *flowStub) PublicFlow(context.Context) (FlowSnapshot, error) {
 }
 func (f *flowStub) PublicFlowPoints(_ context.Context, request PageRequest) (FlowPointPage, error) {
 	f.request = request
+	if f.pointsErr != nil {
+		return FlowPointPage{}, f.pointsErr
+	}
 	return FlowPointPage{Items: []FlowPoint{}, Total: 0}, nil
 }
 
@@ -72,7 +78,7 @@ func TestPublicFlowExactReadOnlyAuthBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer repo.Close()
-	auth, err := NewWebAuth(context.Background(), repo, dir, "admin", "admin")
+	auth, err := NewWebAuth(context.Background(), repo, dir, "admin", "initial-pass")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,5 +142,28 @@ func TestPublicFlowSharedSnapshotAndCancellation(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/public/flow", nil))
 	if f.calls != 2 || !strings.Contains(w.Body.String(), `"samples":"9007199254740993"`) {
 		t.Fatal("snapshot not refreshed losslessly")
+	}
+}
+
+func TestPublicFlowPointsErrorStatusMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+		code string
+	}{
+		{"timeout", context.DeadlineExceeded, http.StatusGatewayTimeout, "flow_timeout"},
+		{"canceled", context.Canceled, http.StatusServiceUnavailable, "flow_canceled"},
+		{"missing", domain.ErrNotFound, http.StatusNotFound, "flow_source_missing"},
+		{"other", errors.New("storage busy"), http.StatusServiceUnavailable, "flow_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New(&flowStub{pointsErr: tc.err}, Options{})
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/public/flow/points?source_id=rcd-46", nil))
+			if w.Code != tc.want || !strings.Contains(w.Body.String(), tc.code) {
+				t.Fatalf("status=%d body=%s, want %d/%s", w.Code, w.Body.String(), tc.want, tc.code)
+			}
+		})
 	}
 }

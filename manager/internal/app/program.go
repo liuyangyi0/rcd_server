@@ -49,7 +49,7 @@ func RunProgramWithReady(ctx context.Context, cfg config.Config, onReady func())
 	if err != nil {
 		return err
 	}
-	repository, err := store.Open(ctx, cfg.DatabasePath, secrets.NewMachineProtector())
+	repository, err := store.Open(ctx, cfg.DatabasePath, secrets.NewMachineProtector(cfg.DataDir))
 	if err != nil {
 		return err
 	}

@@ -316,6 +316,47 @@ func (s *UpstreamServer) ReconcileCatalog(catalog domain.CatalogUnion, groups []
 			return fmt.Errorf("cannot hot-change shape of node %q", identifier)
 		}
 	}
+	type businessRollbackState struct {
+		retired  bool
+		writable bool
+	}
+	prevBusiness := make(map[string]businessRollbackState, len(s.business))
+	for identifier, entry := range s.business {
+		prevBusiness[identifier] = businessRollbackState{
+			retired:  entry.retired.Load(),
+			writable: entry.spec.Writable,
+		}
+	}
+	addedBusiness := make([]string, 0)
+	rollbackBusiness := func() {
+		ns := s.server.NamespaceManager()
+		for _, identifier := range addedBusiness {
+			if entry := s.business[identifier]; entry != nil && entry.node != nil {
+				_ = ns.DeleteNode(entry.node, true)
+			}
+			delete(s.business, identifier)
+		}
+		for identifier, prev := range prevBusiness {
+			entry := s.business[identifier]
+			if entry == nil {
+				continue
+			}
+			entry.retired.Store(prev.retired)
+			if node, ok := entry.node.(*awserver.VariableNode); ok && entry.spec.Writable != prev.writable {
+				if !prev.writable {
+					entry.writable.Store(false)
+				}
+				access := awu.AccessLevelsCurrentRead
+				if prev.writable {
+					access |= awu.AccessLevelsCurrentWrite
+				}
+				node.SetAccessLevel(access)
+				entry.writable.Store(prev.writable)
+				entry.spec.Writable = prev.writable
+			}
+		}
+	}
+
 	for identifier, entry := range s.business {
 		_, exists := desired[identifier]
 		entry.retired.Store(!exists)
@@ -341,13 +382,16 @@ func (s *UpstreamServer) ReconcileCatalog(catalog domain.CatalogUnion, groups []
 		}
 		entry, err := s.addBusinessNodeLocked(spec)
 		if err != nil {
+			rollbackBusiness()
 			return err
 		}
 		entry.retired.Store(spec.Retired)
 		s.business[identifier] = entry
+		addedBusiness = append(addedBusiness, identifier)
 	}
 
 	if err := s.reconcileManagementLocked(catalog, groups, sources); err != nil {
+		rollbackBusiness()
 		return err
 	}
 	s.groupNodeIDs = make(map[string][]awu.NodeID, len(catalog.Groups))

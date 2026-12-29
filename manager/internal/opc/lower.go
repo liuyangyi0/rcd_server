@@ -34,6 +34,7 @@ type observedVersion struct {
 	epoch     uint64
 	timestamp time.Time
 	strict    bool
+	ack       string
 }
 
 type legacyCommandFence struct {
@@ -218,7 +219,7 @@ func (s *LowerSupervisor) Run(ctx context.Context) error {
 	}
 }
 
-func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) error {
+func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) (retErr error) {
 	connectCtx, cancelConnect := context.WithTimeout(parent, s.cfg.ConnectTimeout)
 	defer cancelConnect()
 
@@ -232,7 +233,7 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 	}
 	defer func() {
 		closeTimeout := s.cfg.OperationTimeout
-		if parent.Err() != nil && closeTimeout > 1500*time.Millisecond {
+		if (parent.Err() != nil || retErr != nil) && closeTimeout > 1500*time.Millisecond {
 			closeTimeout = 1500 * time.Millisecond
 		}
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), closeTimeout)
@@ -241,6 +242,7 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 	}()
 	runCtx, cancelRun := context.WithCancel(parent)
 	probeWg := &sync.WaitGroup{}
+	var subs []*monitor.Subscription
 	defer func() {
 		s.mu.Lock()
 		if s.client == client {
@@ -251,6 +253,16 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 		s.mu.Unlock()
 		cancelRun()
 		probeWg.Wait()
+		// On shutdown or transport/probe failure, skip remote Unsubscribe to avoid
+		// stalling disconnect handling on an unreachable peer; client.Close tears
+		// down server subscriptions directly.
+		if parent.Err() == nil && retErr == nil && len(subs) > 0 {
+			unsubscribeCtx, cancel := context.WithTimeout(context.Background(), s.cfg.OperationTimeout)
+			defer cancel()
+			for _, sub := range subs {
+				_ = sub.Unsubscribe(unsubscribeCtx)
+			}
+		}
 	}()
 
 	namespaces := namespaceIndex(client.Namespaces())
@@ -311,23 +323,10 @@ func (s *LowerSupervisor) runConnection(parent context.Context, epoch uint64) er
 		}
 	})
 
-	subs, err := s.subscribeBatches(runCtx, monitorClient, nodes, stationRevisionNode, epoch, monitorErr, commandRevisionNode)
+	subs, err = s.subscribeBatches(runCtx, monitorClient, nodes, stationRevisionNode, epoch, monitorErr, commandRevisionNode)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		// On manager shutdown, closing the client/session already tears down
-		// server subscriptions; avoid burning extra shutdown budget on a
-		// redundant Unsubscribe against an unreachable peer.
-		if parent.Err() != nil {
-			return
-		}
-		unsubscribeCtx, cancel := context.WithTimeout(context.Background(), s.cfg.OperationTimeout)
-		defer cancel()
-		for _, sub := range subs {
-			_ = sub.Unsubscribe(unsubscribeCtx)
-		}
-	}()
 	s.mu.Lock()
 	s.client = client
 	s.connCtx = runCtx
@@ -937,7 +936,8 @@ func (s *LowerSupervisor) writeFencedLegacyCommand(ctx context.Context, client o
 		return domain.StatusBadNoCommunication, errors.New("legacy ACK baseline cannot be confirmed; command not sent")
 	}
 	baseline := response.Results[0].ServerTimestamp
-	if strings.TrimSpace(fmt.Sprint(response.Results[0].Value.Value())) == "2" {
+	baselineAck := strings.TrimSpace(fmt.Sprint(response.Results[0].Value.Value()))
+	if baselineAck == "2" {
 		return domain.StatusBadWaitingForResponse, errors.New("lower port is still awaiting the previous ACK; command not sent")
 	}
 	s.commandMu.Lock()
@@ -956,7 +956,7 @@ func (s *LowerSupervisor) writeFencedLegacyCommand(ctx context.Context, client o
 		s.commandMu.Unlock()
 		return domain.StatusBadNoCommunication, errors.New("legacy ACK clock moved backwards; command not sent")
 	}
-	s.versions[nodeID.String()] = observedVersion{epoch: epoch, timestamp: baseline, strict: true}
+	s.versions[nodeID.String()] = observedVersion{epoch: epoch, timestamp: baseline, strict: true, ack: baselineAck}
 	s.mu.Unlock()
 	if ready != nil && !ready() {
 		s.commandMu.Unlock()
@@ -984,23 +984,29 @@ func (s *LowerSupervisor) writeFencedLegacyCommand(ctx context.Context, client o
 		if !s.finishLegacyCommandFence(id, key, dataType, epoch, fence, true) {
 			return domain.StatusBadNoCommunication, ErrLowerUnavailable
 		}
-		s.startCommandAckProbe(client, nodeID, key, dataType, epoch, baseline, "", false)
+		s.startCommandAckProbe(client, nodeID, key, dataType, epoch, baseline, baselineAck, baselineAck != "")
 	}
 	return status, nil
 }
 
 func (s *LowerSupervisor) finishLegacyCommandFence(id string, key domain.NodeKey, dataType domain.DataType, epoch uint64, fence *legacyCommandFence, deliver bool) bool {
 	s.commandMu.Lock()
-	defer s.commandMu.Unlock()
 	if s.commandFences[id] != fence {
+		s.commandMu.Unlock()
 		return false
 	}
 	delete(s.commandFences, id)
 	if s.epoch.Load() != epoch {
+		s.commandMu.Unlock()
 		return false
 	}
-	if deliver && fence.pending != nil {
-		s.emitCommandSampleLocked(id, key, dataType, fence.pending, epoch)
+	var pending *gu.DataValue
+	if deliver && fence.pending != nil && s.acceptCommandSampleLocked(id, fence.pending, epoch) {
+		pending = fence.pending
+	}
+	s.commandMu.Unlock()
+	if pending != nil {
+		s.emitObservedSample(id, key, dataType, pending, epoch)
 	}
 	return true
 }
@@ -1090,6 +1096,8 @@ func (s *LowerSupervisor) pollCommandAckWithBaseline(ctx context.Context, client
 				continue
 			}
 			lastTimestamp = value.ServerTimestamp
+			lastAck = ack
+			hasLastAck = true
 			s.emitCommandSample(nodeID.String(), key, dataType, value, epoch)
 			if ack == "1" || ack == "3" {
 				return
@@ -1119,40 +1127,58 @@ func (s *LowerSupervisor) emitMonitoredSample(nodeID string, node observedNode, 
 func (s *LowerSupervisor) emitCommandSample(nodeID string, key domain.NodeKey, dataType domain.DataType, value *gu.DataValue, epoch uint64) bool {
 	// Only actual writable command variables merge subscription notifications
 	// with ACK probe reads. Retain their timestamp guard so an old terminal ACK
-	// cannot be replayed after a newer Waiting/terminal notification. Serialize
-	// delivery as well as the version check to prevent the two paths overtaking
-	// each other after accepting their versions.
+	// cannot be replayed after a newer Waiting/terminal notification. Release
+	// commandMu before invoking OnSample so upper-layer audit persistence and
+	// queued command dispatch cannot block other command nodes or callbacks.
 	s.commandMu.Lock()
-	defer s.commandMu.Unlock()
 	if value == nil || s.epoch.Load() != epoch {
+		s.commandMu.Unlock()
 		return false
 	}
 	if fence := s.commandFences[nodeID]; fence != nil && fence.epoch == epoch {
 		// Zero/older timestamps cannot replace a reliable buffered transition.
-		if !value.ServerTimestamp.IsZero() && (fence.pending == nil || value.ServerTimestamp.After(fence.pending.ServerTimestamp)) {
+		if !value.ServerTimestamp.IsZero() && (fence.pending == nil || !value.ServerTimestamp.Before(fence.pending.ServerTimestamp)) {
 			copy := *value
 			fence.pending = &copy
 		}
+		s.commandMu.Unlock()
 		return false
 	}
-	return s.emitCommandSampleLocked(nodeID, key, dataType, value, epoch)
+	accepted := s.acceptCommandSampleLocked(nodeID, value, epoch)
+	s.commandMu.Unlock()
+	if !accepted {
+		return false
+	}
+	return s.emitObservedSample(nodeID, key, dataType, value, epoch)
 }
 
-func (s *LowerSupervisor) emitCommandSampleLocked(nodeID string, key domain.NodeKey, dataType domain.DataType, value *gu.DataValue, epoch uint64) bool {
+func (s *LowerSupervisor) acceptCommandSampleLocked(nodeID string, value *gu.DataValue, epoch uint64) bool {
 	timestamp := value.ServerTimestamp
+	ack := ""
+	if value.Value != nil {
+		ack = strings.TrimSpace(fmt.Sprint(value.Value.Value()))
+	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.versions == nil {
 		s.versions = make(map[string]observedVersion)
 	}
 	version := s.versions[nodeID]
-	if version.epoch == epoch && ((version.strict && timestamp.IsZero()) ||
-		(!timestamp.IsZero() && !version.timestamp.IsZero() && !timestamp.After(version.timestamp))) {
-		s.mu.Unlock()
-		return false
+	if version.epoch == epoch {
+		if version.strict && timestamp.IsZero() {
+			return false
+		}
+		if !timestamp.IsZero() && !version.timestamp.IsZero() {
+			if timestamp.Before(version.timestamp) {
+				return false
+			}
+			if timestamp.Equal(version.timestamp) && (ack == "" || version.ack == "" || ack == version.ack) {
+				return false
+			}
+		}
 	}
-	s.versions[nodeID] = observedVersion{epoch: epoch, timestamp: timestamp, strict: version.epoch == epoch && version.strict}
-	s.mu.Unlock()
-	return s.emitObservedSample(nodeID, key, dataType, value, epoch)
+	s.versions[nodeID] = observedVersion{epoch: epoch, timestamp: timestamp, strict: version.epoch == epoch && version.strict, ack: ack}
+	return true
 }
 
 func (s *LowerSupervisor) Call(ctx context.Context, key domain.NodeKey, hexData string) (string, domain.StatusCode, error) {

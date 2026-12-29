@@ -180,3 +180,106 @@ func TestCommandAckProbeRejectsResponseAfterEpochChanges(t *testing.T) {
 	default:
 	}
 }
+
+type fakeGatewayClient struct {
+	namespaces []string
+	capJSON    string
+	capErr     error
+	lastAction string
+	gatewayID  string
+}
+
+func (f *fakeGatewayClient) Namespaces() []string { return f.namespaces }
+func (f *fakeGatewayClient) Read(context.Context, *gu.ReadRequest) (*gu.ReadResponse, error) {
+	if f.capErr != nil {
+		return nil, f.capErr
+	}
+	return &gu.ReadResponse{Results: []*gu.DataValue{{Status: gu.StatusOK, Value: gu.MustVariant(f.capJSON)}}}, nil
+}
+func (f *fakeGatewayClient) Call(_ context.Context, req *gu.CallMethodRequest) (*gu.CallMethodResult, error) {
+	raw, _ := req.InputArguments[0].Value().(string)
+	f.lastAction = raw
+	reply := `{"ok":true,"result":{"gateway_instance_id":"` + f.gatewayID + `","boot_id":"boot-1"}}`
+	return &gu.CallMethodResult{StatusCode: gu.StatusOK, OutputArguments: []*gu.Variant{gu.MustVariant(reply)}}, nil
+}
+
+func TestVerifyGatewayIdentityPrefersMaintenanceIdentityAndFallsBack(t *testing.T) {
+	ns := []string{"http://opcfoundation.org/UA/", "urn:local", domain.OperationsNamespaceURI}
+	comm := &fakeGatewayClient{
+		namespaces: ns,
+		capJSON:    `{"schema_version":1,"features":["configuration","maintenance_identity_v1"]}`,
+		gatewayID:  "communicate-46",
+	}
+	if err := verifyGateway(context.Background(), comm, "communicate-46"); err != nil {
+		t.Fatalf("maintenance_identity_v1 verify failed: %v", err)
+	}
+	if comm.lastAction != `{"action":"maintenance_identity","schema_version":1}` {
+		t.Fatalf("unexpected identity action: %s", comm.lastAction)
+	}
+	if err := verifyGateway(context.Background(), comm, "other-gw"); err == nil {
+		t.Fatal("mismatched gateway accepted")
+	}
+
+	legacy := &fakeGatewayClient{
+		namespaces: ns,
+		capJSON:    `{"schema_version":1,"features":["configuration","command_tracking"]}`,
+		gatewayID:  "lower-46",
+	}
+	if err := verifyGateway(context.Background(), legacy, "lower-46"); err != nil {
+		t.Fatalf("legacy fallback verify failed: %v", err)
+	}
+	if legacy.lastAction != `{"action":"command_tracking_status"}` {
+		t.Fatalf("unexpected legacy identity action: %s", legacy.lastAction)
+	}
+}
+
+type callbackSink struct {
+	fn func(domain.NodeKey, domain.Sample)
+}
+
+func (s callbackSink) OnLowerStatus(LowerStatus)      {}
+func (s callbackSink) OnCatalog(domain.SourceCatalog) {}
+func (s callbackSink) OnSample(_ string, key domain.NodeKey, sample domain.Sample) {
+	s.fn(key, sample)
+}
+
+func TestCommandAckProbeEqualTimestampTransitionsAndNonBlockingCommandMu(t *testing.T) {
+	baseline := time.Now().UTC()
+	var received []string
+	var supervisor *LowerSupervisor
+	supervisor = &LowerSupervisor{
+		cfg: LowerConfig{Source: domain.Source{ID: "source-a"}, OperationTimeout: time.Second},
+		sink: callbackSink{fn: func(key domain.NodeKey, sample domain.Sample) {
+			received = append(received, key.Identifier+"="+sample.Value.(string))
+			// Re-entering emitCommandSample for a peer port inside OnSample must
+			// never deadlock on commandMu.
+			if key.Identifier == "COM1_Send" && sample.Value == "2" {
+				otherKey := domain.NodeKey{NamespaceURI: BusinessNamespaceURI, Identifier: "COM2_Send"}
+				supervisor.emitCommandSample("ns=2;s=COM2_Send", otherKey, domain.DataTypeString, ackReadResponse("1", baseline).Results[0], 7)
+			}
+		}},
+	}
+	supervisor.epoch.Store(7)
+	key := domain.NodeKey{NamespaceURI: BusinessNamespaceURI, Identifier: "COM1_Send"}
+	nodeID := gu.NewStringNodeID(2, key.Identifier)
+	supervisor.versions = map[string]observedVersion{
+		nodeID.String(): {epoch: 7, timestamp: baseline, strict: true, ack: "1"},
+	}
+	reader := &sequenceValueReader{responses: []*gu.ReadResponse{
+		ackReadResponse("2", baseline),
+		ackReadResponse("2", baseline),
+		ackReadResponse("1", baseline),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	supervisor.pollCommandAckWithBaseline(ctx, reader, nodeID, key, domain.DataTypeString, 7, baseline, "1", true)
+	want := []string{"COM1_Send=2", "COM2_Send=1", "COM1_Send=1"}
+	if len(received) != len(want) {
+		t.Fatalf("received=%v want=%v", received, want)
+	}
+	for i := range want {
+		if received[i] != want[i] {
+			t.Fatalf("received=%v want=%v", received, want)
+		}
+	}
+}

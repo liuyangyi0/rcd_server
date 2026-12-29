@@ -91,6 +91,7 @@ func TestProcessAgentHTTPRejectsWrongIdentityMalformedAndOversizedResponses(t *t
 		{"oversize", strings.Repeat("x", domain.MaxProcessResponseBytes+1), 200, "invalid_response"},
 		{"html_error", `<html>unavailable</html>`, 503, "invalid_response"},
 		{"conflict", `{"error":{"code":"conflict","message":"refresh state","current_revision":"4"}}`, 409, "conflict"},
+		{"forbidden", `{"error":{"code":"forbidden","message":"manager address is not allowed"}}`, 403, "forbidden"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +104,9 @@ func TestProcessAgentHTTPRejectsWrongIdentityMalformedAndOversizedResponses(t *t
 				t.Fatalf("error %v want %s", err, test.want)
 			}
 		})
+	}
+	if !processDefinitiveRejection(&domain.OperationError{Code: "forbidden", Message: "manager address is not allowed"}) {
+		t.Fatal("forbidden response must be treated as definitive pre-execution rejection")
 	}
 }
 

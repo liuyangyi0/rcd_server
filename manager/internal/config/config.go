@@ -238,13 +238,13 @@ func (c Config) ServiceArguments() ([]string, error) {
 			args = append(args, "--dev=false")
 		}
 	}
-	if c.LocalHostIP != "" {
+	if (c.ExplicitFlags == nil || c.ExplicitFlags["local-host-ip"]) && c.LocalHostIP != "" {
 		args = append(args, "--local-host-ip", c.LocalHostIP)
 	}
-	if c.LocalBindingsFile != "" {
+	if (c.ExplicitFlags == nil || c.ExplicitFlags["local-bindings"]) && c.LocalBindingsFile != "" {
 		args = append(args, "--local-bindings", c.LocalBindingsFile)
 	}
-	if c.FleetConfigFile != "" {
+	if (c.ExplicitFlags == nil || c.ExplicitFlags["fleet-config"]) && c.FleetConfigFile != "" {
 		args = append(args, "--fleet-config", c.FleetConfigFile)
 	}
 	return args, nil

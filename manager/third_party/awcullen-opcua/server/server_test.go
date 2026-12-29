@@ -950,13 +950,14 @@ func createNewCertificate(appName, certFile, keyFile string) error {
 	// get local hostname.
 	host, _ := os.Hostname()
 
-	// get local ip address.
-	conn, err := net.Dial("udp", "8.8.8.8:53")
-	if err != nil {
-		return ua.BadCertificateInvalid
+	// get local ip address; fall back to loopback on offline hosts without a default route.
+	localIP := net.ParseIP("127.0.0.1")
+	if conn, err := net.Dial("udp", "8.8.8.8:53"); err == nil {
+		if localAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && localAddr.IP != nil {
+			localIP = localAddr.IP
+		}
+		conn.Close()
 	}
-	conn.Close()
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
 
 	// Create a certificate.
 	applicationURI, _ := url.Parse(fmt.Sprintf("urn:%s:%s", host, appName))
@@ -965,6 +966,11 @@ func createNewCertificate(appName, certFile, keyFile string) error {
 	subjectKeyHash.Write(key.PublicKey.N.Bytes())
 	subjectKeyId := subjectKeyHash.Sum(nil)
 	oidDC := asn1.ObjectIdentifier([]int{0, 9, 2342, 19200300, 100, 1, 25})
+	loopbackIP := net.ParseIP("127.0.0.1")
+	ipAddresses := []net.IP{loopbackIP}
+	if localIP != nil && !localIP.Equal(loopbackIP) {
+		ipAddresses = []net.IP{localIP, loopbackIP}
+	}
 
 	template := x509.Certificate{
 		SerialNumber:          serialNumber,
@@ -977,7 +983,7 @@ func createNewCertificate(appName, certFile, keyFile string) error {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 		DNSNames:              []string{host, "localhost"},
-		IPAddresses:           []net.IP{localAddr.IP, []byte{127, 0, 0, 1}},
+		IPAddresses:           ipAddresses,
 		URIs:                  []*url.URL{applicationURI},
 	}
 
@@ -1013,24 +1019,28 @@ func createNewCertificate(appName, certFile, keyFile string) error {
 
 func ensurePKI() error {
 
-	// check if ./pki already exists
-	if _, err := os.Stat("./pki"); !os.IsNotExist(err) {
-		return nil
-	}
-
 	// make a pki directory, if not exist
 	if err := os.MkdirAll("./pki", os.ModeDir|0755); err != nil {
 		return err
 	}
 
-	// create a client cert in ./pki
-	if err := createNewCertificate("test-client", "./pki/client.crt", "./pki/client.key"); err != nil {
-		return err
+	// create a client cert in ./pki if missing
+	if !pkiFileExists("./pki/client.crt") || !pkiFileExists("./pki/client.key") {
+		if err := createNewCertificate("test-client", "./pki/client.crt", "./pki/client.key"); err != nil {
+			return err
+		}
 	}
 
-	// create a server cert in ./pki
-	if err := createNewCertificate("testserver", "./pki/server.crt", "./pki/server.key"); err != nil {
-		return err
+	// create a server cert in ./pki if missing
+	if !pkiFileExists("./pki/server.crt") || !pkiFileExists("./pki/server.key") {
+		if err := createNewCertificate("testserver", "./pki/server.crt", "./pki/server.key"); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func pkiFileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }

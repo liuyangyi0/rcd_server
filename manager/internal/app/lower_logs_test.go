@@ -106,3 +106,51 @@ func TestLowerLogIngestSmallerReplayDoesNotRewindCursor(t *testing.T) {
 		t.Fatalf("total=%d err=%v", page.Total, err)
 	}
 }
+
+func TestLowerLogIngestValidatesEventIdentityAndContiguousSequence(t *testing.T) {
+	runtime := seededRuntime(t)
+	logStore, err := lowerlogs.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.lowerLogs = lowerlogs.NewService(runtime.repo, logStore, nil)
+	now := time.Now().UTC()
+	invalidBatches := []struct {
+		name  string
+		batch api.LowerLogBatch
+	}{
+		{
+			name: "mismatched_source_id",
+			batch: api.LowerLogBatch{SourceID: "source-a", BootID: "boot-a", FirstSequence: 1, Events: []api.LowerLogEvent{
+				{SourceID: "source-b", BootID: "boot-a", Sequence: 1, Timestamp: now, Level: "INFO", Message: "bad source"},
+			}},
+		},
+		{
+			name: "mismatched_boot_id",
+			batch: api.LowerLogBatch{SourceID: "source-a", BootID: "boot-a", FirstSequence: 1, Events: []api.LowerLogEvent{
+				{SourceID: "source-a", BootID: "boot-b", Sequence: 1, Timestamp: now, Level: "INFO", Message: "bad boot"},
+			}},
+		},
+		{
+			name: "gap_within_batch",
+			batch: api.LowerLogBatch{SourceID: "source-a", BootID: "boot-a", FirstSequence: 1, Events: []api.LowerLogEvent{
+				{SourceID: "source-a", BootID: "boot-a", Sequence: 1, Timestamp: now, Level: "INFO", Message: "one"},
+				{SourceID: "source-a", BootID: "boot-a", Sequence: 3, Timestamp: now, Level: "INFO", Message: "three"},
+			}},
+		},
+		{
+			name: "duplicate_sequence_in_batch",
+			batch: api.LowerLogBatch{SourceID: "source-a", BootID: "boot-a", FirstSequence: 1, Events: []api.LowerLogEvent{
+				{SourceID: "source-a", BootID: "boot-a", Sequence: 1, Timestamp: now, Level: "INFO", Message: "one"},
+				{SourceID: "source-a", BootID: "boot-a", Sequence: 1, Timestamp: now, Level: "INFO", Message: "dup"},
+			}},
+		},
+	}
+	for _, tc := range invalidBatches {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := runtime.IngestLowerLogs(context.Background(), tc.batch); !errors.Is(err, domain.ErrInvalid) {
+				t.Fatalf("got err=%v, want ErrInvalid", err)
+			}
+		})
+	}
+}

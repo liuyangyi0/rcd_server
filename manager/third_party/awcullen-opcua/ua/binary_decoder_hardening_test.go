@@ -571,3 +571,50 @@ func TestBinaryDecoderSliceDecoderGCSafety(t *testing.T) {
 	close(stopGC)
 	gcWG.Wait()
 }
+
+func TestBinaryDecoderIncrementalSliceAllocationAvoidsOOMAmplification(t *testing.T) {
+	ec := ua.NewEncodingContext()
+
+	// Build a 128 KiB payload declaring 100,000 AddNodesItem structs (~180 B each in RAM).
+	// Upfront MakeSlice would allocate ~18 MiB; incremental growth stops on first failed element.
+	var payload bytes.Buffer
+	enc := ua.NewBinaryEncoder(&payload, ec)
+	_ = enc.WriteInt32(100_000)
+	// Fill remaining bytes with invalid/short data so checkLength passes minWireBytes=1.
+	payload.Write(bytes.Repeat([]byte{0xFF}, 130_000))
+	raw := payload.Bytes()
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	var holder struct {
+		Items []ua.AddNodesItem
+	}
+	dec := ua.NewBinaryDecoder(bytes.NewReader(raw), ec)
+	if err := dec.Decode(&holder); err == nil {
+		t.Fatal("expected Decode error on malformed AddNodesItem slice")
+	}
+
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if allocated > 4<<20 {
+		t.Fatalf("Decode allocated %d bytes (> 4 MiB) for malformed large struct slice", allocated)
+	}
+
+	// Verify ReadDataValueArray also avoids upfront full allocation on truncated stream.
+	var dvBuf bytes.Buffer
+	_ = binary.Write(&dvBuf, binary.LittleEndian, int32(100_000))
+	dvBuf.Write(bytes.Repeat([]byte{0x01, 0xFF}, 60_000)) // HasValue with invalid variant type 0xFF
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	var dvs []ua.DataValue
+	dec = ua.NewBinaryDecoder(bytes.NewReader(dvBuf.Bytes()), ec)
+	if err := dec.ReadDataValueArray(&dvs); err == nil {
+		t.Fatal("expected ReadDataValueArray error on invalid variant type")
+	}
+	runtime.ReadMemStats(&after)
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 4<<20 {
+		t.Fatalf("ReadDataValueArray allocated %d bytes (> 4 MiB)", delta)
+	}
+}

@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"encoding/csv"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"rcd_manager/internal/calculation"
 	"rcd_manager/internal/domain"
@@ -14,6 +16,7 @@ import (
 type calculationServiceStub struct {
 	fakeService
 	draft           calculation.Draft
+	results         []calculation.Result
 	page            PageRequest
 	savedExpected   uint64
 	savedContent    string
@@ -35,7 +38,11 @@ func (f *calculationServiceStub) GetCalculationStatus(context.Context) (Calculat
 }
 func (f *calculationServiceStub) ListCalculationResults(_ context.Context, request PageRequest) (CalculationResultPage, error) {
 	f.page = request
-	return CalculationResultPage{Items: []calculation.Result{}, Total: 0, Limit: request.Limit, Offset: request.Offset}, nil
+	items := f.results
+	if items == nil {
+		items = []calculation.Result{}
+	}
+	return CalculationResultPage{Items: items, Total: len(items), Limit: request.Limit, Offset: request.Offset}, nil
 }
 func (f *calculationServiceStub) ListCalculationRules(_ context.Context, request PageRequest) (CalculationRulePage, error) {
 	f.page = request
@@ -177,6 +184,58 @@ func TestCalculationRestoreRequiresExplicitPreconditionAndKeepsOtherWritesPositi
 	response := calculationHTTP(&calculationServiceStub{}, http.MethodPut, "/api/v1/calculations/config/draft", `{"content":""}`, `"0"`)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("save unexpectedly accepts zero: %d", response.Code)
+	}
+}
+
+func TestCalculationExportCSVWritesBOMSanitizesFormulasAndBlanksZeroTime(t *testing.T) {
+	validTime := time.Date(2026, 12, 25, 8, 30, 0, 0, time.UTC)
+	service := &calculationServiceStub{
+		results: []calculation.Result{
+			{
+				NodeID:               "=CALC_INJ",
+				DataType:             domain.DataTypeString,
+				Expression:           "+A + B",
+				Value:                "=CMD|' /C calc'!A0",
+				StatusCode:           domain.StatusGood,
+				EvaluatedAt:          time.Time{},
+				Error:                "@ERR(1)",
+				DependencyCount:      2,
+				ConfigRevision:       3,
+				DefaultRouteRevision: 4,
+			},
+			{
+				NodeID:               "CALC_NEG",
+				DataType:             domain.DataTypeDouble,
+				Expression:           "-X",
+				Value:                -42.5,
+				StatusCode:           domain.StatusGood,
+				EvaluatedAt:          validTime,
+				DependencyCount:      1,
+				ConfigRevision:       3,
+				DefaultRouteRevision: 4,
+			},
+		},
+	}
+	resp := calculationHTTP(service, http.MethodGet, "/api/v1/calculations/results/export", "", "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("export status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	raw := resp.Body.String()
+	if !strings.HasPrefix(raw, "\uFEFF") {
+		t.Fatalf("export missing UTF-8 BOM: %q", raw)
+	}
+	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(raw, "\uFEFF"))).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows=%d want 3", len(rows))
+	}
+	if rows[1][0] != "'=CALC_INJ" || rows[1][2] != "'+A + B" || rows[1][3] != "'=CMD|' /C calc'!A0" || rows[1][5] != "" || rows[1][6] != "'@ERR(1)" {
+		t.Fatalf("row 1 not sanitized or zero time not blank: %#v", rows[1])
+	}
+	if rows[2][2] != "'-X" || rows[2][3] != "-42.5" || rows[2][5] != validTime.Format(time.RFC3339Nano) {
+		t.Fatalf("row 2 unexpected: %#v", rows[2])
 	}
 }
 

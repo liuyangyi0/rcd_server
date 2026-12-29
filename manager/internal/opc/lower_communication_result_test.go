@@ -8,7 +8,8 @@ import (
 
 func TestCommunicationResultValidation(t *testing.T) {
 	const at = "2026-10-30T03:00:00Z"
-	point := map[string]any{"name": "DATA.Buildings.91UBH.Fire", "node_id": "ns=2;s=DATA.Buildings.91UBH.Fire", "direction": "rx", "writable": false, "description": "fire", "data_type": "UInt32", "value": 1, "quality": "Good", "source_timestamp": at, "error": ""}
+	point := map[string]any{"name": "DATA.Buildings.91UBH.Fire", "node_id": "ns=2;s=DATA.Buildings.91UBH.Fire", "direction": "rx", "writable": false, "description": "fire", "data_type": "UInt32", "value": 10, "quality": "Good", "source_timestamp": at, "error": ""}
+	fireExtra := map[string]any{"name": "DATA.Buildings.91UBH.Fire_01", "node_id": "ns=2;s=DATA.Buildings.91UBH.Fire_01", "direction": "rx", "writable": false, "description": SynchronizationFireExtraDescription, "data_type": "UInt32", "value": uint32(0x85000600), "quality": "Good", "source_timestamp": at, "error": ""}
 	frame := map[string]any{"id": "2", "port_id": "sync", "direction": "rx", "state": "decode_error", "wire_hex": "3200", "payload_hex": "0900", "wire_length": 50, "payload_length": 100, "truncated": false, "observed_at": at, "finished_at": nil, "error": "wrong layout"}
 	for _, action := range []string{"communication_points", "communication_frames"} {
 		item := point
@@ -55,10 +56,16 @@ func TestCommunicationResultValidation(t *testing.T) {
 		}
 		item[field] = old
 	}
+	fireExtraPage, _ := json.Marshal(map[string]any{"captured_at": at, "items": []any{point, fireExtra}, "total": 2, "offset": 0, "limit": 25, "generation": "test-boot"})
+	if err := validateOperationResult(domain.OperationRequest{Action: "communication_points", PortID: "sync", Direction: "rx"}, fireExtraPage); err != nil {
+		t.Fatalf("valid Fire/Fire_01 rx pair: %v", err)
+	}
 	point["direction"] = "tx"
+	fireExtra["direction"] = "tx"
+	fireExtra["writable"] = true
 	for _, writable := range []any{false, true, nil, "false"} {
 		point["writable"] = writable
-		page, _ := json.Marshal(map[string]any{"captured_at": at, "items": []any{point}, "total": 1, "offset": 0, "limit": 25})
+		page, _ := json.Marshal(map[string]any{"captured_at": at, "items": []any{point, fireExtra}, "total": 2, "offset": 0, "limit": 25})
 		err := validateOperationResult(domain.OperationRequest{Action: "communication_points", Direction: "tx"}, page)
 		if _, valid := writable.(bool); valid != (err == nil) {
 			t.Fatalf("tx writable=%#v: %v", writable, err)

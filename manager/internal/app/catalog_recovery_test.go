@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"rcd_manager/internal/api"
 	"rcd_manager/internal/domain"
@@ -155,5 +158,114 @@ func TestCorrectedTypeConflictRemainsRecoverableAcrossRestart(t *testing.T) {
 		if !source.CatalogState.Selectable() {
 			t.Fatalf("corrected peer remains locked after restart: source=%s state=%q", source.ID, source.CatalogState)
 		}
+	}
+}
+
+type sampleRefreshingLower struct {
+	fakeLowerClient
+	refreshed atomic.Int32
+	sample    domain.Sample
+}
+
+func (f *sampleRefreshingLower) RefreshSamples(_ context.Context, emit func(domain.NodeKey, domain.Sample)) error {
+	f.refreshed.Add(1)
+	emit(testKey("KKS001"), f.sample)
+	return nil
+}
+
+func TestCatalogConflictRecoveryTriggersAsyncSampleRefresh(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime := seededRuntime(t)
+	lower := &sampleRefreshingLower{
+		sample: domain.Sample{Type: domain.DataTypeDouble, Value: 77.5, StatusCode: domain.StatusGood, Epoch: 1},
+	}
+	runtime.mu.Lock()
+	runtime.runContext = ctx
+	installTestLower(runtime, "source-a", lowerHandle{client: lower, generation: 1, cancel: func() {}})
+	runtime.statuses["source-a"] = connectedStatus("source-a", 1<<32|1)
+	runtime.mu.Unlock()
+	runtime.running.Store(true)
+	defer func() {
+		runtime.running.Store(false)
+		runtime.wg.Wait()
+	}()
+
+	mismatch := testNode("KKS001")
+	mismatch.DataType = domain.DataTypeUInt32
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", State: domain.CatalogReady,
+		Nodes: []domain.CatalogNode{mismatch},
+	})
+	if src, _ := runtime.source("source-a"); src.CatalogState != domain.CatalogConflict {
+		t.Fatalf("expected source-a conflict, got %s", src.CatalogState)
+	}
+	if err := runtime.DeleteSource(ctx, "source-b", 1); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for lower.refreshed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	runtime.wg.Wait()
+	if lower.refreshed.Load() != 1 {
+		t.Fatalf("RefreshSamples calls=%d, want 1", lower.refreshed.Load())
+	}
+	if err := runtime.openSession("refreshed"); err != nil {
+		t.Fatal(err)
+	}
+	if got := runtime.ReadSample("refreshed", testKey("KKS001")); got.StatusCode != domain.StatusGood || got.Value != 77.5 {
+		t.Fatalf("refreshed static sample not cached: %+v", got)
+	}
+}
+
+func TestUpdateSourceDisableRefreshesSessionsAndSwitchGroupRequiresRevisionForDefault(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime := seededRuntime(t)
+	if err := runtime.openSession("session"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.selectSource("session", "line", "source-b", 1, "test"); err != nil {
+		t.Fatal(err)
+	}
+	runtime.mu.Lock()
+	runtime.runContext = ctx
+	runtime.refreshSession = func(string, string) {}
+	runtime.mu.Unlock()
+	runtime.running.Store(true)
+	defer runtime.running.Store(false)
+	for runtime.refreshes.depth() > 0 {
+		runtime.refreshes.take()
+	}
+
+	sourceB, _ := runtime.source("source-b")
+	if _, err := runtime.UpdateSource(ctx, sourceB.ID, sourceB.Revision, api.SourceMutation{
+		ID: sourceB.ID, GroupID: sourceB.GroupID, Name: sourceB.Name, Endpoint: sourceB.Endpoint,
+		SecurityPolicy: sourceB.SecurityPolicy, SecurityMode: sourceB.SecurityMode, Enabled: false,
+	}); err != nil {
+		t.Fatalf("disable source-b: %v", err)
+	}
+	req, ok := runtime.refreshes.take()
+	if !ok || req.sessionID != "session" || req.groupID != "line" {
+		t.Fatalf("disabling selected source did not refresh session: ok=%v req=%+v", ok, req)
+	}
+
+	// SwitchGroup with UpdateDefault=true must reject expectedRevision==0.
+	if _, err := runtime.SwitchGroup(ctx, "line", 0, api.GroupSwitchRequest{
+		SourceID: "source-a", UpdateDefault: true,
+	}); err == nil {
+		t.Fatal("SwitchGroup allowed UpdateDefault=true with expectedRevision=0")
+	}
+
+	// ImportConfiguration must reject when runtime is closing.
+	runtime.closing.Store(true)
+	if _, err := runtime.ImportConfiguration(ctx, api.ConfigurationImportRequest{
+		Document: api.ConfigurationDocument{
+			SchemaVersion: 1,
+			Groups:        []api.GroupMutation{{ID: "g1", Name: "G1"}},
+		},
+	}); !errors.Is(err, domain.ErrShuttingDown) {
+		t.Fatalf("closing ImportConfiguration err=%v, want ErrShuttingDown", err)
 	}
 }

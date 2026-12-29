@@ -3,6 +3,7 @@ package calculation
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -271,4 +272,169 @@ func resultNames(results []Result) []string {
 		names[index] = result.NodeID
 	}
 	return names
+}
+
+func TestEvalMatchesRustParityNonFiniteShiftInt64AndUpperBound(t *testing.T) {
+	t.Run("non-finite outputs, bool casts, and intermediate overflow fault", func(t *testing.T) {
+		nonFiniteExprs := []string{
+			"X",
+			"IF(X, 1, 2)",
+			"!X",
+			"X && 1",
+			"X || 0",
+			"1 && X",
+			"0 || X",
+			"-X",
+			"X + 1",
+		}
+		for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			for _, expr := range nonFiniteExprs {
+				cfg := testConfig(t, fmt.Sprintf("[[rules]]\nkks_calc=\"OUT\"\ndata_type=\"double\"\nexpression=%q\ndefault_value=42\n", expr))
+				plan, err := Compile(cfg, scalarInputs("X"))
+				if err != nil {
+					t.Fatalf("compile %s: %v", expr, err)
+				}
+				res := NewRunner(plan).Reset(map[string]Input{
+					"X": {Type: domain.DataTypeDouble, Value: v, StatusCode: domain.StatusGood},
+				}, 1, 1)[0]
+				if res.StatusCode != domain.StatusBadConfigurationError || res.Value != float64(42) || res.Error == "" {
+					t.Fatalf("expr=%s input=%v got=%#v, want BadConfigurationError with default 42", expr, v, res)
+				}
+			}
+		}
+		for _, expr := range []string{
+			"(1.0e308 * 2.0) > 0",
+			"(1.0e308 * 2.0) == (1.0e308 * 2.0)",
+			"1.0e308 + 1.0e308",
+			"1.0e308 / 1.0e-308",
+		} {
+			cfg := testConfig(t, fmt.Sprintf("[[rules]]\nkks_calc=\"OUT\"\ndata_type=\"double\"\nexpression=%q\ndefault_value=7\n", expr))
+			plan, err := Compile(cfg, nil)
+			if err != nil {
+				t.Fatalf("compile %s: %v", expr, err)
+			}
+			res := NewRunner(plan).Reset(nil, 1, 1)[0]
+			if res.StatusCode != domain.StatusBadConfigurationError || res.Value != float64(7) || res.Error == "" {
+				t.Fatalf("overflow expr=%s got=%#v, want BadConfigurationError", expr, res)
+			}
+		}
+	})
+
+	t.Run("NaN and Inf comparison guards work while non-finite outputs still fault", func(t *testing.T) {
+		for _, expr := range []string{
+			"IF(X > 0, X, 0)",
+			"IF(X >= 0, X, 0)",
+			"IF(X < 0, X, 0)",
+			"IF(X <= 0, X, 0)",
+			"IF(X == X, X, 0)",
+			"IF(X != X, 0, X)",
+		} {
+			cfg := testConfig(t, fmt.Sprintf("[[rules]]\nkks_calc=\"OUT\"\ndata_type=\"double\"\nexpression=%q\ndefault_value=42\n", expr))
+			plan, err := Compile(cfg, scalarInputs("X"))
+			if err != nil {
+				t.Fatalf("compile %s: %v", expr, err)
+			}
+			res := NewRunner(plan).Reset(map[string]Input{
+				"X": {Type: domain.DataTypeDouble, Value: math.NaN(), StatusCode: domain.StatusGood},
+			}, 1, 1)[0]
+			if res.StatusCode != domain.StatusGood || res.Value != float64(0) || res.Error != "" {
+				t.Fatalf("NaN guard expr=%s got=%#v, want 0 Good", expr, res)
+			}
+		}
+
+		// Self-equality guard catches ±Inf too.
+		eqCfg := testConfig(t, "[[rules]]\nkks_calc=\"OUT\"\ndata_type=\"double\"\nexpression=\"IF(X == X, X, 0)\"\ndefault_value=42\n")
+		eqPlan, err := Compile(eqCfg, scalarInputs("X"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []float64{math.Inf(1), math.Inf(-1)} {
+			res := NewRunner(eqPlan).Reset(map[string]Input{
+				"X": {Type: domain.DataTypeDouble, Value: v, StatusCode: domain.StatusGood},
+			}, 1, 1)[0]
+			if res.StatusCode != domain.StatusGood || res.Value != float64(0) || res.Error != "" {
+				t.Fatalf("Inf equality guard input=%v got=%#v, want 0 Good", v, res)
+			}
+		}
+
+		// When a comparison branch still yields +Inf as output, engine.go rejects it.
+		gtCfg := testConfig(t, "[[rules]]\nkks_calc=\"OUT\"\ndata_type=\"double\"\nexpression=\"IF(X > 0, X, 0)\"\ndefault_value=42\n")
+		gtPlan, err := Compile(gtCfg, scalarInputs("X"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		posInfRes := NewRunner(gtPlan).Reset(map[string]Input{
+			"X": {Type: domain.DataTypeDouble, Value: math.Inf(1), StatusCode: domain.StatusGood},
+		}, 1, 1)[0]
+		if posInfRes.StatusCode != domain.StatusBadConfigurationError || posInfRes.Value != float64(42) || posInfRes.Error == "" {
+			t.Fatalf("+Inf output got=%#v, want BadConfigurationError with default 42", posInfRes)
+		}
+		negInfRes := NewRunner(gtPlan).Reset(map[string]Input{
+			"X": {Type: domain.DataTypeDouble, Value: math.Inf(-1), StatusCode: domain.StatusGood},
+		}, 1, 1)[0]
+		if negInfRes.StatusCode != domain.StatusGood || negInfRes.Value != float64(0) || negInfRes.Error != "" {
+			t.Fatalf("-Inf guard got=%#v, want 0 Good", negInfRes)
+		}
+	})
+
+	t.Run("shift rejects negative and clamps >= 64 to 63", func(t *testing.T) {
+		for _, expr := range []string{"1 << -1", "1 >> -1"} {
+			ast, _, err := parseExpression(expr)
+			if err != nil {
+				t.Fatalf("parse %s: %v", expr, err)
+			}
+			if _, err := eval(ast, map[string]operand{}); err == nil {
+				t.Fatalf("negative shift expr %s unexpectedly succeeded", expr)
+			}
+		}
+		for expr, want := range map[string]int64{
+			"1 << 62":         int64(1) << 62,
+			"1 << 64":         math.MinInt64,
+			"1 << 4294967296": math.MinInt64,
+			"1 >> 64":         0,
+			"(-1) >> 64":      -1,
+		} {
+			ast, _, err := parseExpression(expr)
+			if err != nil {
+				t.Fatalf("parse %s: %v", expr, err)
+			}
+			out, err := eval(ast, map[string]operand{})
+			if err != nil || out.value.kind != valueInt || out.value.integer != want {
+				t.Fatalf("%s got=%#v err=%v want=%d", expr, out, err, want)
+			}
+		}
+	})
+
+	t.Run("asInteger rejects 2^63 float overflow", func(t *testing.T) {
+		if _, err := floatValue(float64(uint64(1) << 63)).asInteger(); err == nil {
+			t.Fatal("asInteger accepted 2^63 which overflows int64")
+		}
+		if got, err := floatValue(float64(math.MinInt64)).asInteger(); err != nil || got != math.MinInt64 {
+			t.Fatalf("asInteger(MinInt64) = %d, %v", got, err)
+		}
+	})
+
+	t.Run("exact int64 comparisons preserve precision beyond 2^53", func(t *testing.T) {
+		vars := map[string]operand{
+			"A": {value: intValue(1<<53 + 1), status: domain.StatusGood},
+			"B": {value: intValue(1 << 53), status: domain.StatusGood},
+		}
+		for expr, want := range map[string]bool{
+			"B < A":  true,
+			"A > B":  true,
+			"A <= B": false,
+			"B >= A": false,
+			"A == B": false,
+			"A != B": true,
+		} {
+			ast, _, err := parseExpression(expr)
+			if err != nil {
+				t.Fatalf("parse %s: %v", expr, err)
+			}
+			got, err := eval(ast, vars)
+			if err != nil || got.value.kind != valueBool || got.value.boolean != want {
+				t.Fatalf("%s got=%#v err=%v want=%v", expr, got, err, want)
+			}
+		}
+	})
 }

@@ -17,8 +17,9 @@ const (
 	DefaultMonitorBatchSize = 500
 	// The current Rust lower caps an OPC Session timeout at 60 seconds and does
 	// not treat Publish traffic as Session activity. Probe well inside that cap.
-	DefaultSessionProbeInterval    = 20 * time.Second
-	SynchronizationFireDescription = "UInt32：0=未知（仅接收）；1=正常；2=红色报警；3=红色报警闪；4=黄色报警；5=黄色报警闪；6=故障报警；7=故障报警闪；8=闭锁。故障细因不能由现有报文区分。发送只接受1..8。"
+	DefaultSessionProbeInterval         = 20 * time.Second
+	SynchronizationFireDescription      = "UInt32（0..255）：楼宇 5 字节 Fire 状态第 0 字节（byte 0）。参考值：10(0x0A)=正常；1(0x01)=红色报警/红色报警闪；5(0x05)=黄色报警/黄色报警闪；6(0x06)=故障报警/故障报警闪；9(0x09)=闭锁。常亮与闪烁及细因需结合同名 Fire_01（后 4 字节）。发送仅接受 0..255。"
+	SynchronizationFireExtraDescription = "UInt32（大端）：楼宇 5 字节 Fire 状态后 4 字节（bytes[1..5]）。参考值：正常=0x85000600(2231371264)；红色报警=0x88000700(2281703168)；红色报警闪=0xC8000700(3355444992)；黄色报警=0x86000C00(2248150016)；黄色报警闪=0xA6000C00(2785020928)；故障报警=0x82001200(2181042688)；故障报警闪=0xC2001200(3254784512)；闭锁=0x85000400(2231370752)。"
 )
 
 var ErrLowerUnavailable = errors.New("lower OPC source is unavailable")

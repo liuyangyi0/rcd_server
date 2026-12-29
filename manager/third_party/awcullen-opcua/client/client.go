@@ -141,6 +141,7 @@ func Dial(ctx context.Context, endpointURL string, opts ...Option) (c *Client, e
 		cli.maxMessageSize,
 		cli.maxChunkCount,
 		cli.trace)
+	cli.channel.remoteApplicationURI = selectedEndpoint.Server.ApplicationURI
 
 	// open session and read the namespace table
 	if err := cli.open(ctx); err != nil {
@@ -403,7 +404,7 @@ func (ch *Client) open(ctx context.Context) error {
 
 		case ua.SecurityPolicyURIBasic256, ua.SecurityPolicyURIBasic256Sha256, ua.SecurityPolicyURIAes128Sha256RsaOaep:
 			publickey := ch.channel.remotePublicKey
-			if publickey == nil {
+			if publickey == nil || publickey.Size() <= 42 {
 				return ua.BadIdentityTokenRejected
 			}
 			plainBuf := buffer.NewPartitionAt(ch.channel.bufferPool)
@@ -434,7 +435,7 @@ func (ch *Client) open(ctx context.Context) error {
 
 		case ua.SecurityPolicyURIAes256Sha256RsaPss:
 			publickey := ch.channel.remotePublicKey
-			if publickey == nil {
+			if publickey == nil || publickey.Size() <= 66 {
 				return ua.BadIdentityTokenRejected
 			}
 			plainBuf := buffer.NewPartitionAt(ch.channel.bufferPool)
@@ -606,7 +607,7 @@ func (ch *Client) open(ctx context.Context) error {
 
 		case ua.SecurityPolicyURIBasic256, ua.SecurityPolicyURIBasic256Sha256, ua.SecurityPolicyURIAes128Sha256RsaOaep:
 			publickey := ch.channel.remotePublicKey
-			if publickey == nil {
+			if publickey == nil || publickey.Size() <= 42 {
 				return ua.BadIdentityTokenRejected
 			}
 			plainBuf := buffer.NewPartitionAt(ch.channel.bufferPool)
@@ -639,7 +640,7 @@ func (ch *Client) open(ctx context.Context) error {
 
 		case ua.SecurityPolicyURIAes256Sha256RsaPss:
 			publickey := ch.channel.remotePublicKey
-			if publickey == nil {
+			if publickey == nil || publickey.Size() <= 66 {
 				return ua.BadIdentityTokenRejected
 			}
 			plainBuf := buffer.NewPartitionAt(ch.channel.bufferPool)
@@ -732,13 +733,15 @@ func (ch *Client) open(ctx context.Context) error {
 	}
 	if len(readResponse.Results) == 2 {
 		if readResponse.Results[0].StatusCode.IsGood() {
-			value := readResponse.Results[0].Value.([]string)
-			ch.channel.SetNamespaceURIs(value)
+			if value, ok := readResponse.Results[0].Value.([]string); ok {
+				ch.channel.SetNamespaceURIs(value)
+			}
 		}
 
 		if readResponse.Results[1].StatusCode.IsGood() {
-			value := readResponse.Results[1].Value.([]string)
-			ch.channel.SetServerURIs(value)
+			if value, ok := readResponse.Results[1].Value.([]string); ok {
+				ch.channel.SetServerURIs(value)
+			}
 		}
 	}
 	return nil
@@ -750,11 +753,11 @@ func (ch *Client) Close(ctx context.Context) error {
 		DeleteSubscriptions: true,
 	}
 	_, err := ch.closeSession(ctx, request)
+	closeErr := ch.channel.Close(ctx)
 	if err != nil {
 		return err
 	}
-	ch.channel.Close(ctx)
-	return nil
+	return closeErr
 }
 
 // Abort closes the client abruptly.

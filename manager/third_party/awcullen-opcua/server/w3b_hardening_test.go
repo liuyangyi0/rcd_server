@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/awcullen/opcua/ua"
+	"github.com/gammazero/workerpool"
 )
 
 type countingPollListener struct {
@@ -783,5 +786,500 @@ func TestServerNewFailureDoesNotLeakGoroutines(t *testing.T) {
 	after := runtime.NumGoroutine()
 	if after > before+1 {
 		t.Fatalf("goroutine count grew from %d to %d after failed server.New() calls", before, after)
+	}
+}
+
+type deadlineTrackingConn struct {
+	net.Conn
+	setDeadlineCalls     atomic.Int32
+	setReadDeadlineCalls atomic.Int32
+}
+
+func (c *deadlineTrackingConn) SetDeadline(t time.Time) error {
+	c.setDeadlineCalls.Add(1)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *deadlineTrackingConn) SetReadDeadline(t time.Time) error {
+	c.setReadDeadlineCalls.Add(1)
+	return c.Conn.SetReadDeadline(t)
+}
+
+func buildSignedEncryptedSymFrame(t *testing.T, policy ua.SecurityPolicy, channelID, tokenID, seq, reqID uint32, localNonce, remoteNonce, body []byte, corruptHMAC bool) []byte {
+	t.Helper()
+	sigKeySize := policy.SymSignatureKeySize()
+	encKeySize := policy.SymEncryptionKeySize()
+	ivSize := policy.SymEncryptionBlockSize()
+	keyMaterial := calculatePSHA(localNonce, remoteNonce, sigKeySize+encKeySize+ivSize, policy.PolicyURI())
+	signKey := keyMaterial[:sigKeySize]
+	encKey := keyMaterial[sigKeySize : sigKeySize+encKeySize]
+	iv := keyMaterial[sigKeySize+encKeySize:]
+
+	mac := policy.SymHMACFactory(signKey)
+	block, err := aes.NewCipher(encKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigSize := policy.SymSignatureSize()
+	plainHeaderSize := 16
+	padHeader := 1
+	unpadded := sequenceHeaderSize + len(body) + padHeader + sigSize
+	padSize := (ivSize - (unpadded % ivSize)) % ivSize
+	chunkSize := plainHeaderSize + unpadded + padSize
+
+	var buf bytes.Buffer
+	enc := ua.NewBinaryEncoder(&buf, ua.NewEncodingContext())
+	_ = enc.WriteUInt32(ua.MessageTypeFinal)
+	_ = enc.WriteUInt32(uint32(chunkSize))
+	_ = enc.WriteUInt32(channelID)
+	_ = enc.WriteUInt32(tokenID)
+	_ = enc.WriteUInt32(seq)
+	_ = enc.WriteUInt32(reqID)
+	_, _ = buf.Write(body)
+	for i := 0; i <= padSize; i++ {
+		_ = enc.WriteByte(byte(padSize))
+	}
+	raw := buf.Bytes()
+	mac.Reset()
+	_, _ = mac.Write(raw)
+	sig := mac.Sum(nil)
+	if corruptHMAC {
+		sig[0] ^= 0xFF
+	}
+	raw = append(raw, sig...)
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(raw[plainHeaderSize:], raw[plainHeaderSize:])
+	return raw
+}
+
+func TestServerSecureChannelTokenRenewalCommitsOnlyAfterHMACAndUsesSetReadDeadline(t *testing.T) {
+	srv := newForkUnitServer()
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	tracked := &deadlineTrackingConn{Conn: serverConn}
+
+	ch := newPipeChannel(srv, tracked)
+	ch.opened = true
+	ch.securityPolicyURI = ua.SecurityPolicyURIBasic256Sha256
+	ch.securityPolicy = new(ua.SecurityPolicyBasic256Sha256)
+	ch.securityMode = ua.MessageSecurityModeSignAndEncrypt
+	ch.localNonce = bytes.Repeat([]byte{0x11}, 32)
+	ch.remoteNonce = bytes.Repeat([]byte{0x22}, 32)
+	ch.tokenID = 1
+	ch.pendingTokenID = 2
+	origExp := time.Now().Add(time.Minute)
+	newExp := time.Now().Add(10 * time.Minute)
+	ch.tokenExpiration = origExp
+	ch.pendingTokenExpiration = newExp
+
+	var reqBody bytes.Buffer
+	reqEnc := ua.NewBinaryEncoder(&reqBody, ua.NewEncodingContext())
+	_ = reqEnc.WriteNodeID(ua.ObjectIDGetEndpointsRequestEncodingDefaultBinary)
+	_ = reqEnc.Encode(&ua.GetEndpointsRequest{RequestHeader: ua.RequestHeader{Timestamp: time.Now(), RequestHandle: 7}})
+
+	// 1. Forged HMAC on pendingTokenID must NOT mutate tokenID, tokenExpiration, or deadlines.
+	badFrame := buildSignedEncryptedSymFrame(t, ch.securityPolicy, ch.channelID, 2, 1, 1, ch.localNonce, ch.remoteNonce, reqBody.Bytes(), true)
+	go func() { _, _ = clientConn.Write(badFrame) }()
+	if _, _, err := ch.readRequest(); err != ua.BadSecurityChecksFailed {
+		t.Fatalf("corrupt renewal frame err = %v, want %s", err, ua.BadSecurityChecksFailed)
+	}
+	if ch.tokenID != 1 || !ch.tokenExpiration.Equal(origExp) {
+		t.Fatalf("forged frame mutated channel state: tokenID=%d exp=%v", ch.tokenID, ch.tokenExpiration)
+	}
+	if tracked.setDeadlineCalls.Load() != 0 {
+		t.Fatalf("SetDeadline called %d times, want 0", tracked.setDeadlineCalls.Load())
+	}
+
+	// 2. Valid HMAC commits tokenID atomically and updates SetReadDeadline (never SetDeadline).
+	goodFrame := buildSignedEncryptedSymFrame(t, ch.securityPolicy, ch.channelID, 2, 1, 1, ch.localNonce, ch.remoteNonce, reqBody.Bytes(), false)
+	go func() { _, _ = clientConn.Write(goodFrame) }()
+	req, _, err := ch.readRequest()
+	if err != nil {
+		t.Fatalf("valid renewal frame err = %v", err)
+	}
+	if _, ok := req.(*ua.GetEndpointsRequest); !ok {
+		t.Fatalf("decoded request = %T, want *ua.GetEndpointsRequest", req)
+	}
+	if ch.tokenID != 2 || !ch.tokenExpiration.Equal(newExp) {
+		t.Fatalf("valid renewal did not commit tokenID/expiration: tokenID=%d exp=%v", ch.tokenID, ch.tokenExpiration)
+	}
+	if tracked.setDeadlineCalls.Load() != 0 || tracked.setReadDeadlineCalls.Load() == 0 {
+		t.Fatalf("deadline calls: SetDeadline=%d SetReadDeadline=%d, want 0 and >0", tracked.setDeadlineCalls.Load(), tracked.setReadDeadlineCalls.Load())
+	}
+}
+
+func TestServerSecureChannelSequenceNumberReplayAndWraparound(t *testing.T) {
+	ch := &serverSecureChannel{}
+	if !ch.validateRemoteSequenceNumber(10) {
+		t.Fatal("initial sequence rejected")
+	}
+	if !ch.validateRemoteSequenceNumber(11) {
+		t.Fatal("consecutive sequence rejected")
+	}
+	if ch.validateRemoteSequenceNumber(11) {
+		t.Fatal("replayed sequence accepted")
+	}
+	if ch.validateRemoteSequenceNumber(10) {
+		t.Fatal("older sequence accepted")
+	}
+	if ch.validateRemoteSequenceNumber(1) {
+		t.Fatal("early wraparound accepted")
+	}
+
+	// OPC UA Part 6 §6.7.2.4 wraparound from > MaxUint32-1024 to < 1024.
+	ch.remoteSequenceNumber = math.MaxUint32 - 1023
+	if !ch.validateRemoteSequenceNumber(1) {
+		t.Fatal("valid Part 6 wraparound rejected")
+	}
+	ch.remoteSequenceNumber = math.MaxUint32
+	if ch.validateRemoteSequenceNumber(1024) {
+		t.Fatal("wraparound target >= 1024 accepted")
+	}
+	if !ch.validateRemoteSequenceNumber(0) {
+		t.Fatal("wraparound from MaxUint32 to 0 rejected")
+	}
+
+	// End-to-end replay rejection inside readRequest.
+	srv := newForkUnitServer()
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	wireCh := newPipeChannel(srv, serverConn)
+	wireCh.opened = true
+	wireCh.tokenID = 1
+	wireCh.securityMode = ua.MessageSecurityModeNone
+
+	buildNoneMsg := func(seq uint32) []byte {
+		var body bytes.Buffer
+		enc := ua.NewBinaryEncoder(&body, ua.NewEncodingContext())
+		_ = enc.WriteNodeID(ua.ObjectIDGetEndpointsRequestEncodingDefaultBinary)
+		_ = enc.Encode(&ua.GetEndpointsRequest{RequestHeader: ua.RequestHeader{Timestamp: time.Now(), RequestHandle: 1}})
+		var frame bytes.Buffer
+		fenc := ua.NewBinaryEncoder(&frame, ua.NewEncodingContext())
+		_ = fenc.WriteUInt32(ua.MessageTypeFinal)
+		_ = fenc.WriteUInt32(uint32(24 + body.Len()))
+		_ = fenc.WriteUInt32(wireCh.channelID)
+		_ = fenc.WriteUInt32(1)
+		_ = fenc.WriteUInt32(seq)
+		_ = fenc.WriteUInt32(1)
+		_, _ = frame.Write(body.Bytes())
+		return frame.Bytes()
+	}
+
+	frame1 := buildNoneMsg(5)
+	go func() {
+		_, _ = clientConn.Write(frame1)
+		_, _ = clientConn.Write(frame1) // replay same seq
+	}()
+	if _, _, err := wireCh.readRequest(); err != nil {
+		t.Fatalf("first message err = %v", err)
+	}
+	if _, _, err := wireCh.readRequest(); err != ua.BadSecurityChecksFailed {
+		t.Fatalf("replayed message err = %v, want %s", err, ua.BadSecurityChecksFailed)
+	}
+}
+
+func TestServerSecureChannelCapabilitiesDiscoveryOnlyAndShortRSAKey(t *testing.T) {
+	srv := newForkUnitServer()
+	srv.serverCapabilities.MaxStringLength = 1234
+	srv.serverCapabilities.MaxByteStringLength = 2345
+	srv.serverCapabilities.MaxArrayLength = 3456
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	ch := newPipeChannel(srv, serverConn)
+	if ch.MaxStringLength() != 1234 || ch.MaxByteStringLength() != 2345 || ch.MaxArrayLength() != 3456 {
+		t.Fatalf("forwarded caps = (%d,%d,%d), want (1234,2345,3456)", ch.MaxStringLength(), ch.MaxByteStringLength(), ch.MaxArrayLength())
+	}
+
+	// discoveryOnly rejects non-discovery AddNodesRequest before full decoding.
+	ch.opened = true
+	ch.discoveryOnly = true
+	ch.tokenID = 1
+	ch.securityMode = ua.MessageSecurityModeNone
+	var body bytes.Buffer
+	benc := ua.NewBinaryEncoder(&body, ua.NewEncodingContext())
+	_ = benc.WriteNodeID(ua.ObjectIDAddNodesRequestEncodingDefaultBinary)
+	_ = benc.WriteInt32(0x7fffffff) // malformed/huge remainder never decoded
+	var frame bytes.Buffer
+	fenc := ua.NewBinaryEncoder(&frame, ua.NewEncodingContext())
+	_ = fenc.WriteUInt32(ua.MessageTypeFinal)
+	_ = fenc.WriteUInt32(uint32(24 + body.Len()))
+	_ = fenc.WriteUInt32(ch.channelID)
+	_ = fenc.WriteUInt32(1)
+	_ = fenc.WriteUInt32(1)
+	_ = fenc.WriteUInt32(1)
+	_, _ = frame.Write(body.Bytes())
+
+	go func() {
+		_, _ = clientConn.Write(frame.Bytes())
+		// Drain server Abort ERR chunk so ch.Abort does not stall.
+		buf := make([]byte, 256)
+		_, _ = clientConn.Read(buf)
+	}()
+	if _, _, err := ch.readRequest(); err != ua.BadSecurityPolicyRejected {
+		t.Fatalf("discoveryOnly AddNodes err = %v, want %s", err, ua.BadSecurityPolicyRejected)
+	}
+
+	// Short 528-bit RSA public key under Aes256_Sha256_RsaPss must return error without divide-by-zero panic.
+	shortKey, err := rsa.GenerateKey(rand.Reader, 528)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvKey, srvCert := generateTestRSACert(t, "pss-server")
+	pssCh := newPipeChannel(srv, nil)
+	pssCh.securityPolicyURI = ua.SecurityPolicyURIAes256Sha256RsaPss
+	pssCh.securityPolicy = new(ua.SecurityPolicyAes256Sha256RsaPss)
+	pssCh.securityMode = ua.MessageSecurityModeSignAndEncrypt
+	pssCh.localCertificate = srvCert
+	pssCh.localPrivateKey = srvKey
+	pssCh.remotePublicKey = &shortKey.PublicKey
+	err = pssCh.sendOpenSecureChannelResponse(&ua.OpenSecureChannelResponse{}, 1)
+	if err != ua.BadSecurityChecksFailed {
+		t.Fatalf("short RSA key sendOpenSecureChannelResponse err = %v, want %s", err, ua.BadSecurityChecksFailed)
+	}
+}
+
+func TestHandleCallOwnershipMonitoredItemCapsMonitoringModeBrowsePermAnd2DWriteRange(t *testing.T) {
+	srv := newForkUnitServer()
+	srv.serverDiagnosticsSummary = &ua.ServerDiagnosticsSummaryDataType{}
+	srv.workerpool = workerpool.New(2)
+	defer srv.workerpool.StopWait()
+	srv.rolePermissions = []ua.RolePermissionType{{
+		RoleID:      ua.ObjectIDWellKnownRoleAnonymous,
+		Permissions: ua.PermissionTypeBrowse | ua.PermissionTypeRead | ua.PermissionTypeWrite | ua.PermissionTypeCall,
+	}}
+	session := newForkSession(srv, "service-hardening")
+	if err := srv.sessionManager.Add(session); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. handleCall enforces HasComponent ownership (direct & via ObjectType).
+	typeID := ua.NewNodeIDString(2, "ObjType")
+	typeMethodID := ua.NewNodeIDString(2, "TypeMethod")
+	objAID := ua.NewNodeIDString(2, "ObjA")
+	objBID := ua.NewNodeIDString(2, "ObjB")
+	methodAID := ua.NewNodeIDString(2, "MethodA")
+	objType := NewObjectTypeNode(srv, typeID, ua.NewQualifiedName(2, "ObjType"), ua.NewLocalizedText("ObjType", ""), ua.LocalizedText{}, nil, nil, false)
+	typeMethod := NewMethodNode(srv, typeMethodID, ua.NewQualifiedName(2, "TypeMethod"), ua.NewLocalizedText("TypeMethod", ""), ua.LocalizedText{}, nil, []ua.Reference{
+		ua.NewReference(ua.ReferenceTypeIDHasComponent, true, ua.NewExpandedNodeID(typeID)),
+	}, true)
+	typeMethod.SetCallMethodHandler(func(*Session, ua.CallMethodRequest) ua.CallMethodResult {
+		return ua.CallMethodResult{StatusCode: ua.Good}
+	})
+	objA := NewObjectNode(srv, objAID, ua.NewQualifiedName(2, "ObjA"), ua.NewLocalizedText("ObjA", ""), ua.LocalizedText{}, nil, []ua.Reference{
+		ua.NewReference(ua.ReferenceTypeIDHasTypeDefinition, false, ua.NewExpandedNodeID(typeID)),
+	}, 0)
+	objB := NewObjectNode(srv, objBID, ua.NewQualifiedName(2, "ObjB"), ua.NewLocalizedText("ObjB", ""), ua.LocalizedText{}, nil, nil, 0)
+	methodA := NewMethodNode(srv, methodAID, ua.NewQualifiedName(2, "MethodA"), ua.NewLocalizedText("MethodA", ""), ua.LocalizedText{}, nil, []ua.Reference{
+		ua.NewReference(ua.ReferenceTypeIDHasComponent, true, ua.NewExpandedNodeID(objAID)),
+	}, true)
+	methodA.SetCallMethodHandler(func(*Session, ua.CallMethodRequest) ua.CallMethodResult {
+		return ua.CallMethodResult{StatusCode: ua.Good}
+	})
+	if err := srv.namespaceManager.AddNodes(objType, typeMethod, objA, objB, methodA); err != nil {
+		t.Fatal(err)
+	}
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	ch := newPipeChannel(srv, serverConn)
+	ch.opened = true
+	ch.tokenID = 1
+	ch.securityMode = ua.MessageSecurityModeNone
+	session.SetSecureChannelId(ch.ChannelID())
+
+	callErrCh := make(chan error, 1)
+	go func() {
+		callErrCh <- srv.handleCall(ch, 1, &ua.CallRequest{
+			RequestHeader: ua.RequestHeader{AuthenticationToken: session.AuthenticationToken(), Timestamp: time.Now(), RequestHandle: 1},
+			MethodsToCall: []ua.CallMethodRequest{
+				{ObjectID: objAID, MethodID: methodAID},    // direct HasComponent -> Good
+				{ObjectID: objAID, MethodID: typeMethodID}, // via ObjectType -> Good
+				{ObjectID: objBID, MethodID: methodAID},    // unrelated object -> BadMethodInvalid
+			},
+		})
+	}()
+	var callResp ua.CallResponse
+	decodeServiceResponseFromPipe(t, clientConn, ua.ObjectIDCallResponseEncodingDefaultBinary, &callResp)
+	if err := <-callErrCh; err != nil {
+		t.Fatal(err)
+	}
+	if len(callResp.Results) != 3 || callResp.Results[0].StatusCode != ua.Good || callResp.Results[1].StatusCode != ua.Good || callResp.Results[2].StatusCode != ua.BadMethodInvalid {
+		t.Fatalf("handleCall results = %#v, want [Good, Good, BadMethodInvalid]", callResp.Results)
+	}
+
+	// 2. MonitoredItem per-subscription & global caps + MonitoringMode validation.
+	srv.subscriptionManager.maxMonitoredItemsPerSubscription = 2
+	srv.subscriptionManager.maxMonitoredItems = 3
+	varID := ua.NewNodeIDString(2, "CapVar")
+	varNode := NewVariableNode(srv, varID, ua.NewQualifiedName(2, "CapVar"), ua.NewLocalizedText("CapVar", ""), ua.LocalizedText{}, nil, nil,
+		ua.NewDataValue(int32(1), ua.Good, time.Now(), 0, time.Now(), 0), ua.DataTypeIDInt32, ua.ValueRankScalar, nil, ua.AccessLevelsCurrentRead, 0, false, nil)
+	if err := srv.namespaceManager.AddNode(varNode); err != nil {
+		t.Fatal(err)
+	}
+	sub1 := NewSubscription(srv.subscriptionManager, session, 250, 20, 5, 0, true, 0)
+	sub2 := NewSubscription(srv.subscriptionManager, session, 250, 20, 5, 0, true, 0)
+	if err := srv.subscriptionManager.Add(sub1); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.subscriptionManager.Add(sub2); err != nil {
+		t.Fatal(err)
+	}
+	defer sub1.Delete()
+	defer sub2.Delete()
+
+	createReq := func(subID uint32, modes ...ua.MonitoringMode) ua.CreateMonitoredItemsResponse {
+		items := make([]ua.MonitoredItemCreateRequest, len(modes))
+		for i, m := range modes {
+			items[i] = ua.MonitoredItemCreateRequest{
+				ItemToMonitor:  ua.ReadValueID{NodeID: varID, AttributeID: ua.AttributeIDValue},
+				MonitoringMode: m,
+			}
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.handleCreateMonitoredItems(ch, 2, &ua.CreateMonitoredItemsRequest{
+				RequestHeader:      ua.RequestHeader{AuthenticationToken: session.AuthenticationToken(), Timestamp: time.Now(), RequestHandle: 2},
+				SubscriptionID:     subID,
+				TimestampsToReturn: ua.TimestampsToReturnBoth,
+				ItemsToCreate:      items,
+			})
+		}()
+		var resp ua.CreateMonitoredItemsResponse
+		decodeServiceResponseFromPipe(t, clientConn, ua.ObjectIDCreateMonitoredItemsResponseEncodingDefaultBinary, &resp)
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	r1 := createReq(sub1.id, ua.MonitoringMode(99), ua.MonitoringModeReporting, ua.MonitoringModeReporting, ua.MonitoringModeReporting)
+	if len(r1.Results) != 4 || r1.Results[0].StatusCode != ua.BadMonitoringModeInvalid || r1.Results[1].StatusCode != ua.Good || r1.Results[2].StatusCode != ua.Good || r1.Results[3].StatusCode != ua.BadTooManyMonitoredItems {
+		t.Fatalf("sub1 CreateMonitoredItems = %#v, want [BadMonitoringModeInvalid, Good, Good, BadTooManyMonitoredItems]", r1.Results)
+	}
+	// Global cap is 3 (2 already in sub1): sub2 allows 1, rejects 2nd.
+	r2 := createReq(sub2.id, ua.MonitoringModeReporting, ua.MonitoringModeReporting)
+	if len(r2.Results) != 2 || r2.Results[0].StatusCode != ua.Good || r2.Results[1].StatusCode != ua.BadTooManyMonitoredItems {
+		t.Fatalf("sub2 CreateMonitoredItems = %#v, want [Good, BadTooManyMonitoredItems]", r2.Results)
+	}
+	// Deleting an item from sub1 releases global capacity for sub2.
+	if !sub1.DeleteItem(r1.Results[2].MonitoredItemID) {
+		t.Fatal("failed to delete monitored item from sub1")
+	}
+	r3 := createReq(sub2.id, ua.MonitoringModeReporting)
+	if len(r3.Results) != 1 || r3.Results[0].StatusCode != ua.Good {
+		t.Fatalf("sub2 CreateMonitoredItems after delete = %#v, want [Good]", r3.Results)
+	}
+	// SetMonitoringMode rejects invalid mode with ServiceFault BadMonitoringModeInvalid.
+	modeErrCh := make(chan error, 1)
+	go func() {
+		modeErrCh <- srv.handleSetMonitoringMode(ch, 3, &ua.SetMonitoringModeRequest{
+			RequestHeader:    ua.RequestHeader{AuthenticationToken: session.AuthenticationToken(), Timestamp: time.Now(), RequestHandle: 3},
+			SubscriptionID:   sub1.id,
+			MonitoringMode:   ua.MonitoringMode(5),
+			MonitoredItemIDs: []uint32{r1.Results[1].MonitoredItemID},
+		})
+	}()
+	modeFault := decodeServiceFaultFromPipe(t, clientConn)
+	if err := <-modeErrCh; err != nil {
+		t.Fatal(err)
+	}
+	if modeFault.ServiceResult != ua.BadMonitoringModeInvalid {
+		t.Fatalf("SetMonitoringMode invalid mode fault = %s, want %s", modeFault.ServiceResult, ua.BadMonitoringModeInvalid)
+	}
+
+	// 3. TranslateBrowsePathsToNodeIds enforces PermissionTypeBrowse.
+	secretID := ua.NewNodeIDString(2, "SecretTarget")
+	secretNode := NewObjectNode(srv, secretID, ua.NewQualifiedName(2, "Secret"), ua.NewLocalizedText("Secret", ""), ua.LocalizedText{}, []ua.RolePermissionType{{
+		RoleID:      ua.ObjectIDWellKnownRoleSecurityAdmin,
+		Permissions: ua.PermissionTypeBrowse,
+	}}, []ua.Reference{
+		ua.NewReference(ua.ReferenceTypeIDHasComponent, true, ua.NewExpandedNodeID(objAID)),
+	}, 0)
+	if err := srv.namespaceManager.AddNode(secretNode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.follow(ua.AnonymousIdentity{}, objAID, []ua.RelativePathElement{{
+		ReferenceTypeID: ua.ReferenceTypeIDHasComponent,
+		TargetName:      ua.NewQualifiedName(2, "Secret"),
+	}}); err != ua.BadNoMatch {
+		t.Fatalf("follow unbrowsable target err = %v, want %s", err, ua.BadNoMatch)
+	}
+
+	// 4. 2D IndexRange write patches inner runes/bytes on []string and []ByteString.
+	strOut, status := writeRange(
+		ua.NewDataValue([]string{"abcdef", "ghijkl"}, ua.Good, time.Time{}, 0, time.Time{}, 0),
+		ua.NewDataValue([]string{"XY"}, ua.Good, time.Time{}, 0, time.Time{}, 0),
+		"1,2:3",
+	)
+	if status != ua.Good {
+		t.Fatalf("writeRange []string 2D status = %s", status)
+	}
+	gotStrings := strOut.Value.([]string)
+	if gotStrings[0] != "abcdef" || gotStrings[1] != "ghXYkl" {
+		t.Fatalf("writeRange []string 2D = %#v, want [abcdef ghXYkl]", gotStrings)
+	}
+	bsOut, status := writeRange(
+		ua.NewDataValue([]ua.ByteString{ua.ByteString("0123"), ua.ByteString("4567")}, ua.Good, time.Time{}, 0, time.Time{}, 0),
+		ua.NewDataValue([]ua.ByteString{ua.ByteString("ZZ")}, ua.Good, time.Time{}, 0, time.Time{}, 0),
+		"0,1:2",
+	)
+	if status != ua.Good {
+		t.Fatalf("writeRange []ByteString 2D status = %s", status)
+	}
+	gotBS := bsOut.Value.([]ua.ByteString)
+	if string(gotBS[0]) != "0ZZ3" || string(gotBS[1]) != "4567" {
+		t.Fatalf("writeRange []ByteString 2D = %q, %q, want 0ZZ3, 4567", gotBS[0], gotBS[1])
+	}
+}
+
+func TestSessionSecurityDiagnosticsReadsTargetSessionNotCaller(t *testing.T) {
+	srv := newForkUnitServer()
+	srv.serverDiagnosticsSummary = &ua.ServerDiagnosticsSummaryDataType{}
+	srv.rolePermissions = append(srv.rolePermissions, ua.RolePermissionType{
+		RoleID:      ua.ObjectIDWellKnownRoleAuthenticatedUser,
+		Permissions: ua.PermissionTypeBrowse | ua.PermissionTypeRead,
+	})
+	srv.rolesProvider = GetRolesFunc(func(userIdentity any, _, _ string) ([]ua.NodeID, error) {
+		return []ua.NodeID{ua.ObjectIDWellKnownRoleAuthenticatedUser}, nil
+	})
+	caller := newForkSession(srv, "caller")
+	caller.SetInitialSecurity(ua.SecurityPolicyURIBasic256Sha256, ua.MessageSecurityModeSignAndEncrypt)
+	caller.clientCertificate = ua.ByteString("caller-cert")
+
+	target := newForkSession(srv, "target")
+	target.SetInitialSecurity(ua.SecurityPolicyURIAes128Sha256RsaOaep, ua.MessageSecurityModeSign)
+	target.clientCertificate = ua.ByteString("target-cert")
+	srv.sessionManager.addDiagnosticsNode(target)
+
+	diagObj, ok := srv.namespaceManager.FindNode(target.SessionId())
+	if !ok {
+		t.Fatal("target session diagnostics object missing")
+	}
+	secVar, ok := srv.namespaceManager.FindComponent(diagObj, ua.NewQualifiedName(0, "SessionSecurityDiagnostics"))
+	if !ok {
+		t.Fatal("SessionSecurityDiagnostics missing")
+	}
+	dv := srv.readValue(caller, ua.ReadValueID{NodeID: secVar.NodeID(), AttributeID: ua.AttributeIDValue})
+	if dv.StatusCode.IsBad() {
+		t.Fatalf("read SessionSecurityDiagnostics status = %s", dv.StatusCode)
+	}
+	got := dv.Value.(ua.SessionSecurityDiagnosticsDataType)
+	if got.SecurityMode != ua.MessageSecurityModeSign || got.SecurityPolicyURI != ua.SecurityPolicyURIAes128Sha256RsaOaep || string(got.ClientCertificate) != "target-cert" {
+		t.Fatalf("SessionSecurityDiagnostics leaked caller fields: %+v", got)
+	}
+	modeNode, ok := srv.namespaceManager.FindComponent(secVar, ua.NewQualifiedName(0, "SecurityMode"))
+	if !ok || srv.readValue(caller, ua.ReadValueID{NodeID: modeNode.NodeID(), AttributeID: ua.AttributeIDValue}).Value != int32(ua.MessageSecurityModeSign) {
+		t.Fatal("SecurityMode child node did not read target session")
+	}
+	policyNode, ok := srv.namespaceManager.FindComponent(secVar, ua.NewQualifiedName(0, "SecurityPolicyURI"))
+	if !ok || srv.readValue(caller, ua.ReadValueID{NodeID: policyNode.NodeID(), AttributeID: ua.AttributeIDValue}).Value != ua.SecurityPolicyURIAes128Sha256RsaOaep {
+		t.Fatal("SecurityPolicyURI child node did not read target session")
+	}
+	certNode, ok := srv.namespaceManager.FindComponent(secVar, ua.NewQualifiedName(0, "ClientCertificate"))
+	if !ok || string(srv.readValue(caller, ua.ReadValueID{NodeID: certNode.NodeID(), AttributeID: ua.AttributeIDValue}).Value.(ua.ByteString)) != "target-cert" {
+		t.Fatal("ClientCertificate child node did not read target session")
 	}
 }

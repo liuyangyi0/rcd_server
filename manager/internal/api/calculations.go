@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/csv"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -317,12 +316,27 @@ func (h *Handler) exportCalculationResults(w http.ResponseWriter, r *http.Reques
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="rcd-manager-calculations.csv"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
 	writer := csv.NewWriter(w)
 	_ = writer.Write([]string{"KKS", "DataType", "Expression", "Value", "StatusCode", "EvaluatedAt", "Error", "Dependencies", "ConfigRevision", "DefaultRouteRevision"})
 	for _, item := range page.Items {
-		_ = writer.Write([]string{item.NodeID, string(item.DataType), item.Expression, stringifyCSVValue(item.Value),
-			strconv.FormatUint(uint64(item.StatusCode), 10), item.EvaluatedAt.Format(time.RFC3339Nano), item.Error,
-			strconv.Itoa(item.DependencyCount), strconv.FormatUint(item.ConfigRevision, 10), strconv.FormatUint(item.DefaultRouteRevision, 10)})
+		evaluatedAt := ""
+		if !item.EvaluatedAt.IsZero() {
+			evaluatedAt = item.EvaluatedAt.Format(time.RFC3339Nano)
+		}
+		_ = writer.Write([]string{
+			sanitizeCSVCell(item.NodeID),
+			sanitizeCSVCell(string(item.DataType)),
+			sanitizeCSVCell(item.Expression),
+			formatCSVSampleValue(item.Value),
+			strconv.FormatUint(uint64(item.StatusCode), 10),
+			evaluatedAt,
+			sanitizeCSVCell(item.Error),
+			strconv.Itoa(item.DependencyCount),
+			strconv.FormatUint(item.ConfigRevision, 10),
+			strconv.FormatUint(item.DefaultRouteRevision, 10),
+		})
 	}
 	writer.Flush()
 }
@@ -354,11 +368,4 @@ func decodeCalculationJSON(w http.ResponseWriter, r *http.Request, target any) e
 	// Reuse the hardened operations decoder because it allows the configured
 	// 4 MiB calculation ceiling plus JSON escaping overhead.
 	return decodeOperationConfig(w, r, target)
-}
-
-func stringifyCSVValue(value any) string {
-	if value == nil {
-		return ""
-	}
-	return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(fmt.Sprint(value), "\r", " "), "\n", " "))
 }

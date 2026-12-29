@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -148,5 +149,103 @@ expression = "KKS001 + 20"
 	}
 	if got := runtime.ReadSample("", testKey("KEEP")); got.Type != domain.DataTypeDouble || got.Value != 14.0 {
 		t.Fatalf("pending restart changed current node shape/value: %#v", got)
+	}
+}
+
+func TestIsolateRejectedCatalogPreservesCentralCalculations(t *testing.T) {
+	runtime := seededRuntime(t)
+	activateTestCalculation(t, runtime, `[[rules]]
+kks_calc = "CENTRAL"
+data_type = "double"
+expression = "KKS001 + 5"
+`)
+	runtime.OnLowerStatus(connectedStatus("source-a", 1))
+	runtime.OnSample("source-a", testKey("KKS001"), domain.Sample{Type: domain.DataTypeDouble, Value: 10.0, StatusCode: domain.StatusGood, Epoch: 1})
+	runtime.runCalculationBatch()
+	if got := runtime.ReadSample("", testKey("CENTRAL")); got.Value != 15.0 || got.StatusCode != domain.StatusGood {
+		t.Fatalf("initial central result=%#v", got)
+	}
+
+	var publishedUnion domain.CatalogUnion
+	if err := runtime.SetCatalogHandlers(
+		func(union domain.CatalogUnion, _ []domain.Group, _ []domain.Source) error {
+			if _, bad := union.SourceNodes["source-b"]["BAD_NODE"]; bad {
+				return errors.New("hot-incompatible node BAD_NODE")
+			}
+			return nil
+		},
+		func(union domain.CatalogUnion, _ []domain.Group, _ []domain.Source) error {
+			publishedUnion = union
+			return nil
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.OnCatalog(domain.SourceCatalog{
+		SourceID: "source-b", GroupID: "line", State: domain.CatalogReady,
+		Nodes: []domain.CatalogNode{testNode("KKS001"), testNode("BAD_NODE")},
+	})
+	assertSourceQuarantined(t, runtime, "source-b")
+	node, exists := publishedUnion.Groups["line"]["CENTRAL"]
+	if !exists || node.Retired || node.Kind != "manager_calculation" {
+		t.Fatalf("isolated catalog retired or dropped central calculation node: exists=%v node=%+v", exists, node)
+	}
+	if got := runtime.ReadSample("", testKey("CENTRAL")); got.Value != 15.0 || got.StatusCode != domain.StatusGood {
+		t.Fatalf("central calculation broken by single-source catalog rejection: %#v", got)
+	}
+}
+
+func TestDeactivateThenReactivateChangedTypeTriggersPendingRestart(t *testing.T) {
+	runtime := seededRuntime(t)
+	first := activateTestCalculation(t, runtime, `[[rules]]
+kks_calc = "KEEP"
+data_type = "double"
+expression = "KKS001 + 1"
+`)
+	if first.State != "active" {
+		t.Fatalf("first state=%q", first.State)
+	}
+	// Restore lower local calculation mode with topology ownership so
+	// AssignCatalogGroups retains Kind="calculation" and deactivation succeeds.
+	for _, id := range []string{"source-a", "source-b"} {
+		runtime.mu.RLock()
+		cat := runtime.catalogs[id].Clone()
+		runtime.mu.RUnlock()
+		pointIDs := []string{"KKS001"}
+		if id == "source-b" {
+			pointIDs = append(pointIDs, "KKS002")
+		}
+		calcNode := testNode("KEEP")
+		calcNode.Kind = "calculation"
+		calcNode.DataType = domain.DataTypeDouble
+		cat.Nodes = append(cat.Nodes, calcNode)
+		cat.Topology = &domain.SourceTopology{
+			SchemaVersion: 1,
+			Ports: []domain.TopologyPort{{
+				PortID:       "COM1",
+				PortName:     "COM1",
+				SendNodeID:   "COM1_Send",
+				SendMethodID: "COM1_SendCommand",
+				Devices:      []domain.TopologyDevice{{DeviceID: "1", DeviceAddress: 1, NodeIDs: pointIDs}},
+			}},
+			Calculations: []domain.TopologyCalculation{{
+				NodeID:            "KEEP",
+				DependencyNodeIDs: []string{"KKS001"},
+				Owners:            []domain.TopologyOwner{{PortID: "COM1", DeviceID: "1"}},
+			}},
+		}
+		runtime.OnCatalog(cat)
+	}
+	if err := runtime.DeactivateCalculation(context.Background(), first.Revision); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+	pending := activateTestCalculation(t, runtime, `[[rules]]
+kks_calc = "KEEP"
+data_type = "uint"
+expression = "KKS001 + 2"
+`)
+	if pending.State != "pending_restart" {
+		t.Fatalf("reactivation with changed type after deactivation: state=%q, want pending_restart", pending.State)
 	}
 }

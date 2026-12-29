@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,11 +16,13 @@ import (
 type lowerLogFakeService struct {
 	*fakeService
 	batch   LowerLogBatch
+	calls   int
 	err     error
 	request LowerLogRequest
 }
 
 func (f *lowerLogFakeService) IngestLowerLogs(_ context.Context, batch LowerLogBatch) (LowerLogAck, error) {
+	f.calls++
 	f.batch = batch
 	if f.err != nil {
 		return LowerLogAck{}, f.err
@@ -85,4 +89,104 @@ func TestLowerLogIngestMapsSequenceGapToConflict(t *testing.T) {
 	if response.Code != http.StatusConflict || !bytes.Contains(response.Body.Bytes(), []byte("log_sequence_gap")) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
+}
+
+func TestLowerLogIngestHardeningChecks(t *testing.T) {
+	t.Run("case-insensitive Content-Type accepted", func(t *testing.T) {
+		service := &lowerLogFakeService{fakeService: &fakeService{}}
+		handler := New(service, Options{})
+		batch := LowerLogBatch{SourceID: "source-a", BootID: "boot", FirstSequence: 1, Events: []LowerLogEvent{{
+			SourceID: "source-a", BootID: "boot", Sequence: 1, Timestamp: time.Now().UTC(), Level: "INFO", Message: "ok",
+		}}}
+		body, _ := json.Marshal(batch)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/lower-ingest/logs", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "Application/JSON; charset=utf-8")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || service.calls != 1 {
+			t.Fatalf("status=%d calls=%d body=%s", rec.Code, service.calls, rec.Body.String())
+		}
+	})
+
+	t.Run("FirstSequence uint64 overflow rejected before service", func(t *testing.T) {
+		service := &lowerLogFakeService{fakeService: &fakeService{}}
+		handler := New(service, Options{})
+		batch := LowerLogBatch{
+			SourceID:      "source-a",
+			BootID:        "boot",
+			FirstSequence: math.MaxUint64,
+			Events: []LowerLogEvent{
+				{SourceID: "source-a", BootID: "boot", Sequence: math.MaxUint64, Timestamp: time.Now().UTC(), Level: "INFO", Message: "a"},
+				{SourceID: "source-a", BootID: "boot", Sequence: 0, Timestamp: time.Now().UTC(), Level: "INFO", Message: "b"},
+			},
+		}
+		body, _ := json.Marshal(batch)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/lower-ingest/logs", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnprocessableEntity || service.calls != 0 {
+			t.Fatalf("overflow status=%d calls=%d body=%s", rec.Code, service.calls, rec.Body.String())
+		}
+	})
+
+	t.Run("oversized event Fields rejected with 422 before store append", func(t *testing.T) {
+		service := &lowerLogFakeService{fakeService: &fakeService{}}
+		handler := New(service, Options{})
+		batch := LowerLogBatch{
+			SourceID:      "source-a",
+			BootID:        "boot",
+			FirstSequence: 1,
+			Events: []LowerLogEvent{{
+				SourceID:  "source-a",
+				BootID:    "boot",
+				Sequence:  1,
+				Timestamp: time.Now().UTC(),
+				Level:     "INFO",
+				Message:   "ok",
+				Fields:    map[string]any{"blob": strings.Repeat("x", maxLowerLogEventJSONBytes)},
+			}},
+		}
+		body, _ := json.Marshal(batch)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/lower-ingest/logs", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnprocessableEntity || service.calls != 0 {
+			t.Fatalf("oversized Fields status=%d calls=%d body=%s", rec.Code, service.calls, rec.Body.String())
+		}
+	})
+
+	t.Run("compressed body exceeding 1 MiB returns 413", func(t *testing.T) {
+		service := &lowerLogFakeService{fakeService: &fakeService{}}
+		handler := New(service, Options{})
+		oversized := bytes.Repeat([]byte(" "), maxLowerLogCompressedBody+16)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/lower-ingest/logs", bytes.NewReader(oversized))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge || service.calls != 0 {
+			t.Fatalf("oversized compressed status=%d calls=%d body=%s", rec.Code, service.calls, rec.Body.String())
+		}
+	})
+
+	t.Run("concurrency limiter accommodates MaxSources burst and returns 429 when full", func(t *testing.T) {
+		if maxLowerLogConcurrentIngests < 20 {
+			t.Fatalf("maxLowerLogConcurrentIngests = %d, want >= 20 (MaxSources)", maxLowerLogConcurrentIngests)
+		}
+		service := &lowerLogFakeService{fakeService: &fakeService{}}
+		h := &Handler{service: service, now: time.Now, logIngestSlots: make(chan struct{}, 1)}
+		h.logIngestSlots <- struct{}{}
+		batch := LowerLogBatch{SourceID: "source-a", BootID: "boot", FirstSequence: 1, Events: []LowerLogEvent{{
+			SourceID: "source-a", BootID: "boot", Sequence: 1, Timestamp: time.Now().UTC(), Level: "INFO", Message: "ok",
+		}}}
+		body, _ := json.Marshal(batch)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/lower-ingest/logs", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ingestLowerLogs(rec, req)
+		if rec.Code != http.StatusTooManyRequests || service.calls != 0 {
+			t.Fatalf("busy ingest status=%d calls=%d body=%s", rec.Code, service.calls, rec.Body.String())
+		}
+	})
 }

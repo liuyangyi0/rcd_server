@@ -103,9 +103,13 @@ func (s *Subscription) deleteImpl() {
 	}
 	s.deleted = true
 	s.stopPublishingLocked()
+	removed := int64(len(s.items))
 	for id, item := range s.items {
 		delete(s.items, id)
 		item.Delete()
+	}
+	if removed > 0 && s.manager != nil {
+		s.manager.releaseMonitoredItems(removed)
 	}
 	q := s.retransmissionQueue
 	if q != nil {
@@ -151,22 +155,50 @@ func (s *Subscription) FindItem(id uint32) (MonitoredItem, bool) {
 	return item, ok
 }
 
-func (s *Subscription) AppendItem(item MonitoredItem) bool {
+func (s *Subscription) checkItemCapacity() ua.StatusCode {
+	s.RLock()
+	defer s.RUnlock()
+	if s.deleted {
+		return ua.BadSubscriptionIDInvalid
+	}
+	if s.manager != nil {
+		if s.manager.maxMonitoredItemsPerSubscription > 0 && len(s.items) >= s.manager.maxMonitoredItemsPerSubscription {
+			return ua.BadTooManyMonitoredItems
+		}
+		if s.manager.maxMonitoredItems > 0 && s.manager.totalMonitoredItems.Load() >= int64(s.manager.maxMonitoredItems) {
+			return ua.BadTooManyMonitoredItems
+		}
+	}
+	return ua.Good
+}
+
+func (s *Subscription) appendItemWithStatus(item MonitoredItem) ua.StatusCode {
 	s.Lock()
 	defer s.Unlock()
 	if s.deleted || item == nil {
-		return false
+		return ua.BadSubscriptionIDInvalid
 	}
-	ret := false
-	if _, ok := s.items[item.ID()]; !ok {
-		s.items[item.ID()] = item
-		s.monitoredItemCount++
-		if item.MonitoringMode() == ua.MonitoringModeDisabled {
-			atomic.AddUint32(&s.disabledMonitoredItemCount, 1)
+	if _, ok := s.items[item.ID()]; ok {
+		return ua.BadInternalError
+	}
+	if s.manager != nil {
+		if s.manager.maxMonitoredItemsPerSubscription > 0 && len(s.items) >= s.manager.maxMonitoredItemsPerSubscription {
+			return ua.BadTooManyMonitoredItems
 		}
-		ret = true
+		if !s.manager.reserveMonitoredItem() {
+			return ua.BadTooManyMonitoredItems
+		}
 	}
-	return ret
+	s.items[item.ID()] = item
+	s.monitoredItemCount++
+	if item.MonitoringMode() == ua.MonitoringModeDisabled {
+		atomic.AddUint32(&s.disabledMonitoredItemCount, 1)
+	}
+	return ua.Good
+}
+
+func (s *Subscription) AppendItem(item MonitoredItem) bool {
+	return s.appendItemWithStatus(item) == ua.Good
 }
 
 func (s *Subscription) DeleteItem(id uint32) bool {
@@ -180,6 +212,9 @@ func (s *Subscription) DeleteItem(id uint32) bool {
 		delete(s.items, id)
 		item.Delete()
 		s.monitoredItemCount--
+		if s.manager != nil {
+			s.manager.releaseMonitoredItems(1)
+		}
 		if item.MonitoringMode() == ua.MonitoringModeDisabled {
 			atomic.AddUint32(&s.disabledMonitoredItemCount, ^uint32(0))
 		}

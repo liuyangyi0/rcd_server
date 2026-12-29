@@ -128,3 +128,36 @@ func TestSynchronizationInputsRespectMaintenanceAndExcludeDiagnosticDifferences(
 		t.Fatal("input diagnostic entered source comparison")
 	}
 }
+
+func TestSynchronizationInputsForwardFireExtraUInt32(t *testing.T) {
+	r := seededRuntime(t)
+	txKey := testKey("DATA.Buildings.11UBE.Fire_01")
+	rxKey := testKey("DATA.Buildings.91UBH.Fire_01")
+	txNode := testNode(txKey.Identifier)
+	txNode.Writable = true
+	txNode.DataType = domain.DataTypeUInt32
+	rxNode := testNode(rxKey.Identifier)
+	rxNode.Writable = false
+	rxNode.DataType = domain.DataTypeUInt32
+	lower := &syncInputLower{fakeLowerClient: fakeLowerClient{writeStatus: domain.StatusGood}}
+	r.OnCatalog(domain.SourceCatalog{SourceID: "source-a", GroupID: "line", State: domain.CatalogReady, DiscoveredAt: time.Now(), Nodes: []domain.CatalogNode{txNode, rxNode}})
+	r.mu.Lock()
+	installTestLower(r, "source-a", lowerHandle{client: lower, generation: 1, cancel: func() {}})
+	r.statuses["source-a"] = connectedStatus("source-a", 11)
+	r.mu.Unlock()
+	if err := r.openSession("sender"); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := r.WriteCommand(context.Background(), "sender", txKey, uint32(0xC8000700)); err != nil || !status.IsGood() {
+		t.Fatalf("Fire_01 write=%x %v", status, err)
+	}
+	if lower.epoch != 11 || lower.lastWrite != uint32(0xC8000700) {
+		t.Fatalf("unexpected Fire_01 dispatch: epoch=%d value=%#v", lower.epoch, lower.lastWrite)
+	}
+	if status, _ := r.WriteCommand(context.Background(), "sender", rxKey, uint32(0x85000600)); status.IsGood() {
+		t.Fatal("read-only RX Fire_01 write was accepted")
+	}
+	if status, _ := r.WriteCommand(context.Background(), "sender", txKey, "85000600"); status.IsGood() {
+		t.Fatal("non-UInt32 Fire_01 write was accepted")
+	}
+}

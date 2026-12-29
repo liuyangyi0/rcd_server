@@ -228,9 +228,59 @@ func TestQueuedCommandsAreRetiredAfterRestart(t *testing.T) {
 	}
 }
 
-func TestQueuedWritesConfirmedTimeoutContinuesButUnknownStops(t *testing.T) {
-	for _, phase := range []string{"Failed", "Unknown", "Expired"} {
-		t.Run(phase, func(t *testing.T) {
+func TestQueuedWritesUncertainAndSentFailuresStopTailWhilePreSendFailureContinues(t *testing.T) {
+	cases := []struct {
+		name      string
+		evidence  domain.TrackedCommand
+		allowNext bool
+		wantState domain.CommandState
+		wantCode  domain.StatusCode
+	}{
+		{
+			name:      "failed_pre_send_continues",
+			evidence:  domain.TrackedCommand{Phase: "Failed", Error: "port_closed", SentCount: 0},
+			allowNext: true,
+			wantState: domain.CommandFailed,
+			wantCode:  domain.StatusBadUnexpectedError,
+		},
+		{
+			name:      "failed_ack_timeout_stops_tail",
+			evidence:  domain.TrackedCommand{Phase: "Failed", Error: "ack_timeout", SentCount: 1},
+			allowNext: false,
+			wantState: domain.CommandTimedOut,
+			wantCode:  domain.StatusBadTimeout,
+		},
+		{
+			name:      "failed_after_send_stops_tail",
+			evidence:  domain.TrackedCommand{Phase: "Failed", Error: "ack_mismatch", SentCount: 1},
+			allowNext: false,
+			wantState: domain.CommandFailed,
+			wantCode:  domain.StatusBadUnexpectedError,
+		},
+		{
+			name:      "sent_unconfirmed_stops_tail",
+			evidence:  domain.TrackedCommand{Phase: "SentUnconfirmed", Error: "", SentCount: 1},
+			allowNext: false,
+			wantState: domain.CommandTimedOut,
+			wantCode:  domain.StatusBadTimeout,
+		},
+		{
+			name:      "unknown_stops_tail",
+			evidence:  domain.TrackedCommand{Phase: "Unknown", Error: "serial_io_lost"},
+			allowNext: false,
+			wantState: domain.CommandFailed,
+			wantCode:  domain.StatusBadUnexpectedError,
+		},
+		{
+			name:      "expired_without_presend_proof_stops_tail",
+			evidence:  domain.TrackedCommand{Phase: "Expired", Error: "ack_timeout"},
+			allowNext: false,
+			wantState: domain.CommandTimedOut,
+			wantCode:  domain.StatusBadTimeout,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			r, clients := deviceRuntime(t)
 			_ = r.openSession("s")
 			for i := 0; i < 2; i++ {
@@ -240,10 +290,12 @@ func TestQueuedWritesConfirmedTimeoutContinuesButUnknownStops(t *testing.T) {
 			if !r.commands.markTracked(first.ID) {
 				t.Fatal("missing active command")
 			}
-			r.acceptCommandEvidence("a", domain.TrackedCommand{CommandID: first.ID, Phase: phase, Error: "ack_timeout"})
-			if phase != "Failed" {
+			ev := tc.evidence
+			ev.CommandID = first.ID
+			r.acceptCommandEvidence("a", ev)
+			if !tc.allowNext {
 				if r.routes.TotalPending() != 0 {
-					t.Fatal("unknown or watchdog-expired result left replayable queue")
+					t.Fatal("uncertain result left replayable queue")
 				}
 			} else {
 				awaitQueueCondition(t, func() bool {
@@ -254,20 +306,18 @@ func TestQueuedWritesConfirmedTimeoutContinuesButUnknownStops(t *testing.T) {
 				r.OnSample("a", testKey("ttya_Send"), domain.Sample{Type: domain.DataTypeString, Value: "1", StatusCode: domain.StatusGood, Epoch: 1})
 			}
 			r.wg.Wait()
-			if phase == "Expired" {
-				detail, err := r.repo.CommandDetail(context.Background(), first.ID)
-				if err != nil || detail.Command.State != domain.CommandTimedOut || detail.Command.StatusCode != domain.StatusBadTimeout {
-					t.Fatalf("expiration lost timeout verdict: %+v %v", detail.Command, err)
-				}
+			detail, err := r.repo.CommandDetail(context.Background(), first.ID)
+			if err != nil || detail.Command.State != tc.wantState || detail.Command.StatusCode != tc.wantCode {
+				t.Fatalf("unexpected verdict: %+v err=%v want=%s/%#x", detail.Command, err, tc.wantState, tc.wantCode)
 			}
 			clients["a"].recordMu.Lock()
 			defer clients["a"].recordMu.Unlock()
-			want := 1
-			if phase == "Failed" {
-				want = 2
+			wantWrites := 1
+			if tc.allowNext {
+				wantWrites = 2
 			}
-			if clients["a"].writes != want {
-				t.Fatalf("writes=%d", clients["a"].writes)
+			if clients["a"].writes != wantWrites {
+				t.Fatalf("writes=%d want=%d", clients["a"].writes, wantWrites)
 			}
 		})
 	}

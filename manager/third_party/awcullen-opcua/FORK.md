@@ -73,6 +73,38 @@ not silently move to a different server implementation.
 copy to the manager's read-only visualization. Notification counts describe
 generated notifications, not remote receipt or hardware acknowledgement.
 
+- Security and resource hardening:
+  - `serverSecureChannel.readRequest` commits renewed `tokenID`, symmetric keys,
+    and `SetReadDeadline` only after decryption, HMAC verification, and
+    monotonic peer `SequenceNumber` validation (with OPC UA Part 6 wraparound).
+  - `serverSecureChannel` forwards `ServerCapabilities` decode limits
+    (`MaxStringLength`, `MaxByteStringLength`, `MaxArrayLength`), rejects
+    unopened/non-discovery requests on `discoveryOnly` channels prior to full
+    request decoding, and enforces RSA modulus >= 128 bytes with positive
+    block/body guards.
+  - `ua.BinaryDecoder` grows slice and array decoders incrementally from a
+    bounded initial capacity (256) to prevent pre-allocation OOM amplification.
+  - `DataChangeMonitoredItem.QueueValue` advances `sampleGen` under lock and
+    delivers triggered-item notifications after unlocking so in-flight `Poll`
+    reads cannot regress explicit terminal command outcomes.
+  - `handleCall` verifies `MethodID` is a `HasComponent` of `ObjectID` (or its
+    type hierarchy); `handleCreateMonitoredItems` enforces per-subscription and
+    server-wide limits (`WithMaxMonitoredItemsPerSubscription`,
+    `WithMaxMonitoredItems`) and validates `MonitoringMode` (also in
+    `handleSetMonitoringMode`); `TranslateBrowsePathsToNodeIds` enforces
+    `PermissionTypeBrowse`; 2D `IndexRange` writes patch `[]string` /
+    `[]ByteString` element sub-ranges; `SessionSecurityDiagnostics` reads target
+    session security fields.
+  - `ua.ValidateCertificate` / `ValidateCertificateWithApplicationURI` cap
+    `rejectedCertsPath` file count, enforce CRL `ThisUpdate` and issuer
+    `KeyUsageCRLSign`, and check leaf ApplicationURI SAN when chain verification
+    is enabled.
+  - `client` synchronizes `pendingResponses` cleanly with timeout/close cleanup,
+    separates metadata locking (`NamespaceURIs`/`ServerURIs`) from `Close()`,
+    commits symmetric receive keys only after HMAC verification under write
+    lock, enforces socket read/write deadlines, and guards all response type
+    assertions with comma-ok checks.
+
 The focused regression suites are `server/fork_extensions_test.go` and
 `server/publish_reconnect_test.go`. When
 upgrading the base version, port these named APIs and tests first, then run both
@@ -84,4 +116,6 @@ The upstream network test fixtures now use separate client/server ports
 exiting. They no longer silently borrow another process's listener. An external
 test endpoint requires explicit `OPCUA_TEST_ENDPOINT`; the client examples still
 use localhost:46010, so select `-run '^Test'` for an external endpoint elsewhere.
-These changes are test-only and do not change production listeners.
+Test PKI generation falls back to `127.0.0.1` when outbound UDP routing is
+unavailable so offline test runs succeed. These changes are test-only and do
+not change production listeners.

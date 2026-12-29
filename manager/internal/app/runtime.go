@@ -118,9 +118,12 @@ type Runtime struct {
 	options  RuntimeOptions
 
 	configMu             sync.RWMutex
+	redundancyTickMu     sync.Mutex
 	redundancy           *redundancyService
+	redundancyAlarms     *redundancyAlarmQueue
 	maintenance          maintenanceService
 	release              managerReleaseState // guarded by configMu
+	releaseStateSaver    func(managerReleaseState) error
 	releaseDispatches    atomic.Int64
 	lifecycleMu          sync.Mutex
 	mu                   sync.RWMutex
@@ -393,6 +396,7 @@ func NewRuntime(ctx context.Context, repo *store.Repository, options RuntimeOpti
 		quarantinedSources: quarantinedSources,
 		commands:           newCommandExecutionService(routes),
 		refreshes:          newSessionRefreshQueue(),
+		redundancyAlarms:   newRedundancyAlarmQueue(),
 		statusPersistWake:  make(chan struct{}, 1),
 		conflictCount:      conflicts, selectionCount: selectionCount, lastSelectionAt: lastSelectionAt,
 		groupLastSelectedAt: groupLastSelectedAt, startedAt: now,
@@ -438,15 +442,13 @@ func NewRuntime(ctx context.Context, repo *store.Repository, options RuntimeOpti
 			return nil, fmt.Errorf("load pending commands: %w", loadErr)
 		}
 		for _, command := range pending {
-			detail, detailErr := repo.CommandDetail(ctx, command.ID)
-			if detailErr == nil {
-				runtime.tracking.audit.put(detail)
-			}
 			if restoreErr := routes.RestorePending(command); restoreErr != nil {
 				slog.Warn("ignore invalid persisted command", "command_id", command.ID, "error", restoreErr)
 				continue
 			}
+			detail, detailErr := repo.CommandDetail(ctx, command.ID)
 			if detailErr == nil {
+				runtime.tracking.audit.put(detail)
 				runtime.commands.restoreTracked(detail, now, options.CommandPendingTTL)
 			}
 		}
@@ -534,6 +536,8 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.wg.Add(1)
 	go r.redundancyWorker()
 	r.wg.Add(1)
+	go r.redundancyAlarmWorker()
+	r.wg.Add(1)
 	go r.softwareVersionWorker()
 	if r.options.FleetConfigFile != "" {
 		r.wg.Add(1)
@@ -584,6 +588,7 @@ func (r *Runtime) CloseContext(ctx context.Context) error {
 			r.retryDirtyCommands()
 			r.persistDirtyCatalogs(flushContext)
 			r.drainManagementAudits(flushContext)
+			r.drainRedundancyAlarms(flushContext)
 			r.publishStatusWrites(r.statusHistory.drain(flushContext, r.appendStatusEvent, r.reconcileStatusAlarms))
 			flushCancel()
 			audits := r.managementAudit.status()
@@ -982,12 +987,17 @@ func (r *Runtime) onCatalog(sourceID string, generation uint64, discovered domai
 			slog.Error("persist catalog", "source_id", catalog.SourceID, "error", err)
 		}
 	}
-	if _, err := r.routes.ApplyConfiguration(groups, sources); err != nil {
+	if routeChanges, err := r.routes.ApplyConfiguration(groups, sources); err != nil {
 		slog.Error("apply catalog selection state", "error", err)
+	} else {
+		r.emitSessionRouteChanges(routeChanges)
 	}
 	changedSources := []string{sourceID}
 	for _, change := range statusChanges {
 		changedSources = append(changedSources, change.current.SourceID)
+		if change.previous.Catalog == domain.CatalogConflict && change.current.Catalog.Selectable() {
+			r.triggerSourceSampleRefreshLocked(change.current.SourceID)
+		}
 	}
 	refreshGroups = r.groupsForSources(changedSources...)
 	if err := r.publishCatalog(index, groups, sources); err != nil {
@@ -1097,20 +1107,27 @@ func (r *Runtime) isolateRejectedCatalog(sourceID string, generation uint64, dis
 		rejected.Nodes[index].Retired = true
 	}
 	rejectedCatalogs[sourceID] = rejected
-	visible := make([]domain.SourceCatalog, 0, len(rejectedCatalogs))
-	for id, catalog := range rejectedCatalogs {
-		if id == sourceID || catalog.State != domain.CatalogConflict {
-			visible = append(visible, catalog)
-		}
-	}
-	index, buildErr := buildCatalogIndex(visible)
+	index, states, conflicts, buildErr := r.buildCatalogWithCalculations(rejectedCatalogs, groups)
 	if buildErr != nil {
 		slog.Error("build isolated catalog", "source_id", sourceID, "error", buildErr)
 		return false
 	}
+	conflicts += r.enforceCatalogQuarantine(index, states, "")
+	if states[sourceID] != domain.CatalogConflict {
+		states[sourceID] = domain.CatalogConflict
+		if index != nil {
+			index.union.SourceStates[sourceID] = domain.CatalogConflict
+		}
+		conflicts++
+	}
+	for id, state := range states {
+		catalog := rejectedCatalogs[id]
+		catalog.State = state
+		rejectedCatalogs[id] = catalog
+	}
 	for sourceIndex := range sources {
-		if sources[sourceIndex].ID == sourceID {
-			sources[sourceIndex].CatalogState = domain.CatalogConflict
+		if state, ok := states[sources[sourceIndex].ID]; ok {
+			sources[sourceIndex].CatalogState = state
 		}
 	}
 	r.mu.Lock()
@@ -1118,13 +1135,10 @@ func (r *Runtime) isolateRejectedCatalog(sourceID string, generation uint64, dis
 		r.mu.Unlock()
 		return false
 	}
-	_, wasQuarantined := r.quarantinedSources[sourceID]
 	r.catalogs = rejectedCatalogs
 	r.index = index
+	r.conflictCount = conflicts
 	r.quarantinedSources[sourceID] = validationErr.Error()
-	if !wasQuarantined {
-		r.conflictCount++
-	}
 	previousStatus, statusExisted := r.statuses[sourceID]
 	status := previousStatus
 	status.SourceID = sourceID
@@ -1133,20 +1147,68 @@ func (r *Runtime) isolateRejectedCatalog(sourceID string, generation uint64, dis
 	status.UpdatedAt = time.Now().UTC()
 	r.statuses[sourceID] = status
 	r.mu.Unlock()
-	if _, err := r.routes.ApplyConfiguration(groups, sources); err != nil {
+	if routeChanges, err := r.routes.ApplyConfiguration(groups, sources); err != nil {
 		slog.Error("isolate rejected catalog route", "source_id", sourceID, "error", err)
+	} else {
+		r.emitSessionRouteChanges(routeChanges)
 	}
 	if !statusExisted || lowerStatusControlChanged(previousStatus, status) {
 		r.persistLowerStatusTransition(previousStatus, status, statusExisted)
 	}
-	if err := r.catalogPersistence.save(context.Background(), rejected); err != nil {
-		slog.Error("persist isolated catalog", "source_id", sourceID, "error", err)
+	for id, catalog := range rejectedCatalogs {
+		if id == sourceID || before[id].State != catalog.State {
+			if err := r.catalogPersistence.save(context.Background(), catalog); err != nil {
+				slog.Error("persist isolated catalog", "source_id", id, "error", err)
+			}
+		}
 	}
+	r.syncCatalogStatuses()
 	if err := r.publishCatalog(index, groups, sources); err != nil {
 		slog.Error("reconcile isolated catalog", "source_id", sourceID, "error", err)
 	}
 	r.broker.Publish(api.Event{Type: "catalog.changed", Data: map[string]any{"source_id": sourceID, "rejected": true}})
+	r.requestCalculationFull()
 	return true
+}
+
+// triggerSourceSampleRefreshLocked backfills subscribed values from a live lower
+// connection when a source recovers from CatalogConflict without reconnecting.
+// Caller holds configMu.
+func (r *Runtime) triggerSourceSampleRefreshLocked(sourceID string) {
+	if !r.running.Load() || r.closing.Load() {
+		return
+	}
+	r.mu.RLock()
+	ctx := r.runContext
+	handle, ok := r.connections.handle(sourceID)
+	r.mu.RUnlock()
+	if ctx == nil || !ok {
+		return
+	}
+	refresher, ok := handle.client.(opc.SampleRefresher)
+	if !ok {
+		return
+	}
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		err := refresher.RefreshSamples(refreshCtx, func(key domain.NodeKey, sample domain.Sample) {
+			if sample.Epoch>>32 == 0 {
+				r.mu.RLock()
+				genPrefix := r.statuses[sourceID].Epoch >> 32
+				r.mu.RUnlock()
+				if genPrefix == handle.generation {
+					sample.Epoch = handle.generation<<32 | sample.Epoch&0xffffffff
+				}
+			}
+			r.onSample(sourceID, key, sample, handle.generation)
+		})
+		if err != nil && refreshCtx.Err() == nil {
+			slog.Warn("refresh samples after catalog recovery", "source_id", sourceID, "error", err)
+		}
+	}()
 }
 
 func (r *Runtime) enforceCatalogQuarantine(index *catalogIndex, states map[string]domain.CatalogState, recoveringSourceID string) int {

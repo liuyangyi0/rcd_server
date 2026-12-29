@@ -151,18 +151,21 @@ func TestCommunicateConfigurationSetInterop(t *testing.T) {
 		t.Fatalf("unexpected ports: %v", ports)
 	}
 	tx := ports[0].(map[string]any)["transmit"].(map[string]any)
-	if tx["single_write_allowed"] != false || tx["send_ready"] != false || tx["last_complete_filled_inputs"] != nil {
-		t.Fatalf("disabled diagnostics advertised writes or invented a previous frame: %v", tx)
+	if tx["single_write_allowed"] != false || tx["send_ready"] != false || tx["last_complete_filled_inputs"] != nil || tx["required_inputs"] != float64(74) {
+		t.Fatalf("disabled diagnostics advertised writes, wrong input count, or invented a previous frame: %v", tx)
 	}
-	for _, direction := range []string{"rx", "tx"} {
-		page := call(domain.OperationRequest{Action: "communication_points", PortID: "sync", Direction: direction, Limit: 25}, false)
+	for _, tc := range []struct {
+		direction string
+		wantTotal float64
+	}{{"rx", 26}, {"tx", 74}} {
+		page := call(domain.OperationRequest{Action: "communication_points", PortID: "sync", Direction: tc.direction, Limit: 25}, false)
 		points := page["items"].([]any)
-		if len(points) == 0 {
-			t.Fatalf("no %s points", direction)
+		if len(points) == 0 || page["total"] != tc.wantTotal {
+			t.Fatalf("unexpected %s points: len=%d total=%v want=%v", tc.direction, len(points), page["total"], tc.wantTotal)
 		}
 		for _, item := range points {
 			if item.(map[string]any)["writable"] != false {
-				t.Fatalf("disabled %s point reported writable", direction)
+				t.Fatalf("disabled %s point reported writable", tc.direction)
 			}
 		}
 	}

@@ -81,7 +81,7 @@ func TestCommandHistoryRepairResumesAfterBudgetWithoutLosingProof(t *testing.T) 
 }
 
 type prefixedHistoryLower struct {
-	pagedHistoryLower
+	*pagedHistoryLower
 	prefix uint64
 }
 
@@ -116,7 +116,7 @@ func TestCommandHistoryRepairReachesTailBeyondOneBudget(t *testing.T) {
 	ctx := context.Background()
 	// 50,100 completed commands, each with Accepted and terminal evidence, are
 	// within the lower's 100,000-command retention but require over 500 pages.
-	f := &prefixedHistoryLower{pagedHistoryLower: *lower, prefix: 100200}
+	f := &prefixedHistoryLower{pagedHistoryLower: lower, prefix: 100200}
 	for i := range f.events {
 		f.events[i].Revision += f.prefix
 	}

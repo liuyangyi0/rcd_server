@@ -118,8 +118,13 @@ func (s *UpstreamServer) addBusinessVariableLocked(spec domain.CatalogNode) (*bu
 	entry := &businessEntry{spec: spec}
 	entry.writable.Store(spec.Writable)
 	description := ""
-	if strings.HasPrefix(spec.Key.Identifier, "DATA.Buildings.") && strings.HasSuffix(spec.Key.Identifier, ".Fire") && spec.DataType == domain.DataTypeUInt32 {
-		description = SynchronizationFireDescription
+	if strings.HasPrefix(spec.Key.Identifier, "DATA.Buildings.") && spec.DataType == domain.DataTypeUInt32 {
+		switch {
+		case strings.HasSuffix(spec.Key.Identifier, ".Fire"):
+			description = SynchronizationFireDescription
+		case strings.HasSuffix(spec.Key.Identifier, ".Fire_01"):
+			description = SynchronizationFireExtraDescription
+		}
 	}
 	node := awserver.NewVariableNode(
 		s.server, id, awu.NewQualifiedName(s.businessNS, browseName),

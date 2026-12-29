@@ -424,49 +424,62 @@ func validateStationVersionResult(request domain.OperationRequest, object operat
 			if err != nil {
 				return err
 			}
-			configured, err := operationString(device, "configured_module_type", 32, false)
+			versionFields := device
+			if rawConfigured, exists := device["configured_module_type"]; !exists ||
+				strings.TrimSpace(string(rawConfigured)) == "" ||
+				strings.TrimSpace(string(rawConfigured)) == `""` ||
+				strings.TrimSpace(string(rawConfigured)) == "null" {
+				if rawNested, hasNested := device["station_version"]; hasNested && strings.TrimSpace(string(rawNested)) != "null" {
+					nested, nestedErr := operationObject(rawNested)
+					if nestedErr != nil {
+						return invalidOperationField("station_version")
+					}
+					versionFields = nested
+				}
+			}
+			configured, err := operationString(versionFields, "configured_module_type", 32, false)
 			if err != nil || !domain.ValidModuleType(configured) {
 				return invalidOperationField("configured_module_type")
 			}
-			detected, err := operationString(device, "detected_module_type", 32, true)
+			detected, err := operationString(versionFields, "detected_module_type", 32, true)
 			if err != nil || (detected != "" && !domain.ValidModuleType(detected)) {
 				return invalidOperationField("detected_module_type")
 			}
 			for _, field := range []string{"type_mismatch", "stale"} {
 				var value bool
-				if err := operationField(device, field, &value); err != nil {
+				if err := operationField(versionFields, field, &value); err != nil {
 					return err
 				}
 			}
 			for _, field := range []string{"communication_module_version", "plc_version"} {
-				if _, err := operationString(device, field, 64, true); err != nil {
+				if _, err := operationString(versionFields, field, 64, true); err != nil {
 					return err
 				}
 			}
 			for _, field := range []string{"communication_module_version_raw", "plc_version_raw"} {
 				var value uint16
-				if err := operationOptionalField(device, field, &value); err != nil {
+				if err := operationOptionalField(versionFields, field, &value); err != nil {
 					return err
 				}
 			}
-			payload, err := operationString(device, "version_payload", 8, true)
+			payload, err := operationString(versionFields, "version_payload", 8, true)
 			if err != nil || !domain.ValidVersionPayload(payload) {
 				return invalidOperationField("version_payload")
 			}
-			if _, err := operationString(device, "version_state", 64, false); err != nil {
+			if _, err := operationString(versionFields, "version_state", 64, false); err != nil {
 				return err
 			}
-			if err := operationTime(device, "last_version_attempt_at", true); err != nil {
+			if err := operationTime(versionFields, "last_version_attempt_at", true); err != nil {
 				return err
 			}
-			if err := operationTime(device, "last_version_success_at", true); err != nil {
+			if err := operationTime(versionFields, "last_version_success_at", true); err != nil {
 				return err
 			}
-			if value, err := operationString(device, "last_version_error", 16384, true); err != nil || len(value) > 16384 {
+			if value, err := operationString(versionFields, "last_version_error", 16384, true); err != nil || len(value) > 16384 {
 				return invalidOperationField("last_version_error")
 			}
 			var failures uint32
-			if err := operationField(device, "consecutive_failures", &failures); err != nil {
+			if err := operationField(versionFields, "consecutive_failures", &failures); err != nil {
 				return err
 			}
 			if portID == request.PortID && deviceID == request.DeviceID {

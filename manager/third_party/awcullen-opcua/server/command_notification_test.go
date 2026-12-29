@@ -54,3 +54,66 @@ func TestCommandNotificationsPreserveEqualResultsAndSessionIsolation(t *testing.
 		t.Fatal("disabled monitor received command")
 	}
 }
+
+func TestQueueValueAdvancesSampleGenAndNotifiesTriggeredItems(t *testing.T) {
+	srv := newForkUnitServer()
+	id := ua.NewNodeIDString(2, "COM1_Send")
+	trigID := ua.NewNodeIDString(2, "COM1_TriggerTarget")
+	pollEntered := make(chan struct{})
+	pollRelease := make(chan struct{})
+
+	node := NewVariableNode(srv, id, ua.NewQualifiedName(2, "COM1_Send"), ua.NewLocalizedText("COM1_Send", ""), ua.LocalizedText{}, nil, nil,
+		ua.NewDataValue("2", ua.Good, time.Time{}, 0, time.Now(), 0), ua.DataTypeIDString, ua.ValueRankScalar, nil, ua.AccessLevelsCurrentRead, 0, false, nil)
+	node.SetReadValueHandler(func(_ *Session, _ ua.ReadValueID) ua.DataValue {
+		close(pollEntered)
+		<-pollRelease
+		return ua.NewDataValue("2", ua.Good, time.Unix(1, 0), 0, time.Now(), 0)
+	})
+	trigNode := NewVariableNode(srv, trigID, ua.NewQualifiedName(2, "COM1_TriggerTarget"), ua.NewLocalizedText("COM1_TriggerTarget", ""), ua.LocalizedText{}, nil, nil,
+		ua.NewDataValue("0", ua.Good, time.Time{}, 0, time.Now(), 0), ua.DataTypeIDString, ua.ValueRankScalar, nil, ua.AccessLevelsCurrentRead, 0, false, nil)
+	if err := srv.namespaceManager.AddNodes(node, trigNode); err != nil {
+		t.Fatal(err)
+	}
+	sess := newForkSession(srv, "sender")
+	if err := srv.sessionManager.Add(sess); err != nil {
+		t.Fatal(err)
+	}
+
+	mi := addDisabledMonitoredItem(t, srv, sess, node)
+	mi.monitoringMode = ua.MonitoringModeReporting
+	mi.queueSize = 4
+	mi.discardOldest = true
+
+	linked := addDisabledMonitoredItem(t, srv, sess, trigNode)
+	linked.monitoringMode = ua.MonitoringModeSampling
+	if !mi.AddTriggeredItem(linked) {
+		t.Fatal("failed to add triggered item")
+	}
+
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		mi.Poll()
+	}()
+	<-pollEntered
+
+	// Terminal command result arrives while Poll() holds an older read in flight.
+	mi.QueueValue(ua.NewDataValue("3", ua.BadTimeout, time.Unix(2, 0), 0, time.Now(), 0))
+	close(pollRelease)
+	<-pollDone
+
+	if mi.prequeue.Len() != 0 {
+		t.Fatalf("in-flight Poll wrote stale sample into prequeue after QueueValue: len=%d", mi.prequeue.Len())
+	}
+	if !linked.Triggered() {
+		t.Fatal("QueueValue did not notify linked triggered item")
+	}
+	values, more := mi.notifications(4)
+	if more || len(values) != 1 {
+		t.Fatalf("notifications = %d (more=%v), want 1", len(values), more)
+	}
+	got := values[0].(ua.DataValue)
+	if got.Value != "3" || got.StatusCode != ua.BadTimeout {
+		t.Fatalf("notification = %+v, want 3/BadTimeout", got)
+	}
+}

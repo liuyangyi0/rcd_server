@@ -41,6 +41,7 @@ type Handler struct {
 	flowMu            sync.Mutex
 	flowJSON          []byte
 	flowCachedAt      time.Time
+	logIngestSlots    chan struct{}
 }
 
 func New(service Service, options Options) http.Handler {
@@ -58,7 +59,16 @@ func New(service Service, options Options) http.Handler {
 	if options.HeartbeatInterval <= 0 {
 		options.HeartbeatInterval = 15 * time.Second
 	}
-	h := &Handler{heartbeatInterval: options.HeartbeatInterval, service: service, logger: logger, now: now, mux: http.NewServeMux(), auth: options.Auth, logKeys: options.LogKeys}
+	h := &Handler{
+		heartbeatInterval: options.HeartbeatInterval,
+		service:           service,
+		logger:            logger,
+		now:               now,
+		mux:               http.NewServeMux(),
+		auth:              options.Auth,
+		logKeys:           options.LogKeys,
+		logIngestSlots:    make(chan struct{}, maxLowerLogConcurrentIngests),
+	}
 	h.routes()
 	return h.middleware(h.mux)
 }
@@ -858,9 +868,11 @@ func requireRevision(w http.ResponseWriter, r *http.Request) (uint64, bool) {
 		return 0, false
 	}
 	raw = strings.TrimPrefix(raw, "W/")
-	raw = strings.Trim(raw, `"`)
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		raw = raw[1 : len(raw)-1]
+	}
 	revision, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil || revision == 0 {
+	if err != nil || revision == 0 || raw != strconv.FormatUint(revision, 10) {
 		writeError(w, http.StatusBadRequest, "invalid_revision", "If-Match must contain a positive numeric revision", nil)
 		return 0, false
 	}
@@ -929,17 +941,31 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
+		writeJSONDecodeError(w, err)
 		return err
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		if err == nil {
 			err = errors.New("request body must contain one JSON value")
 		}
-		writeError(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
+		writeJSONDecodeError(w, err)
 		return err
 	}
 	return nil
+}
+
+func writeJSONDecodeError(w http.ResponseWriter, err error) {
+	var limitErr *http.MaxBytesError
+	if errors.As(err, &limitErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large", nil)
+		return
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		writeError(w, http.StatusRequestTimeout, "request_timeout", "request body read timed out", nil)
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
 }
 
 func (h *Handler) writeJSON(w http.ResponseWriter, status int, value any) {

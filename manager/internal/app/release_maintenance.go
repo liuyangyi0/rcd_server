@@ -78,6 +78,11 @@ func (r *Runtime) releaseSnapshot() managerReleaseSnapshot {
 	return r.releaseSnapshotLocked()
 }
 
+type releaseStateCommitError struct{ err error }
+
+func (e *releaseStateCommitError) Error() string { return e.err.Error() }
+func (e *releaseStateCommitError) Unwrap() error { return e.err }
+
 func (r *Runtime) changeRelease(req managerReleaseRequest) (managerReleaseSnapshot, error) {
 	r.configMu.Lock()
 	defer r.configMu.Unlock()
@@ -111,11 +116,18 @@ func (r *Runtime) changeRelease(req managerReleaseRequest) (managerReleaseSnapsh
 		return r.releaseSnapshotLocked(), errors.New("release revision exhausted")
 	}
 	next.UpdatedAt = time.Now().UTC()
-	// Fail closed even when rename succeeded but directory sync failed.
-	if next.Active {
-		r.release.Active = true
+	save := r.saveReleaseState
+	if r.releaseStateSaver != nil {
+		save = r.releaseStateSaver
 	}
-	if err := r.saveReleaseState(next); err != nil {
+	if err := save(next); err != nil {
+		// If os.Rename already replaced the durable state file and only dir.Sync
+		// failed, commit the full next state in memory so admission stays failed
+		// closed while the same deployment can still complete or retry cleanly.
+		var committed *releaseStateCommitError
+		if errors.As(err, &committed) {
+			r.release = next
+		}
 		return r.releaseSnapshotLocked(), err
 	}
 	r.release = next
@@ -149,8 +161,11 @@ func (r *Runtime) saveReleaseState(v managerReleaseState) error {
 	}
 	dir, err := os.Open(r.options.DataDir)
 	if err != nil {
-		return err
+		return &releaseStateCommitError{err: err}
 	}
 	defer dir.Close()
-	return dir.Sync()
+	if err = dir.Sync(); err != nil {
+		return &releaseStateCommitError{err: err}
+	}
+	return nil
 }

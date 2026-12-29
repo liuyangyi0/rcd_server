@@ -1889,7 +1889,7 @@ func (srv *Server) handleTranslateBrowsePathsToNodeIds(ch *serverSecureChannel, 
 					return
 				}
 			}
-			targets, err1 := srv.follow(d.StartingNode, d.RelativePath.Elements)
+			targets, err1 := srv.follow(session.UserIdentity(), d.StartingNode, d.RelativePath.Elements)
 			if err1 != nil {
 				status := ua.BadNoMatch
 				var code ua.StatusCode
@@ -2188,11 +2188,11 @@ func (srv *Server) handleUnregisterNodes(ch *serverSecureChannel, requestid uint
 	return nil
 }
 
-func (srv *Server) follow(nodeID ua.NodeID, elements []ua.RelativePathElement) ([]ua.BrowsePathTarget, error) {
-	return srv.followDepth(nodeID, elements, 0)
+func (srv *Server) follow(userIdentity any, nodeID ua.NodeID, elements []ua.RelativePathElement) ([]ua.BrowsePathTarget, error) {
+	return srv.followDepth(userIdentity, nodeID, elements, 0)
 }
 
-func (srv *Server) followDepth(nodeID ua.NodeID, elements []ua.RelativePathElement, depth int) ([]ua.BrowsePathTarget, error) {
+func (srv *Server) followDepth(userIdentity any, nodeID ua.NodeID, elements []ua.RelativePathElement, depth int) ([]ua.BrowsePathTarget, error) {
 	if len(elements) == 0 {
 		return nil, ua.BadNothingToDo
 	}
@@ -2200,7 +2200,7 @@ func (srv *Server) followDepth(nodeID ua.NodeID, elements []ua.RelativePathEleme
 		return nil, ua.BadTooManyOperations
 	}
 	if len(elements) == 1 {
-		ns, err2 := srv.target(nodeID, elements[0])
+		ns, err2 := srv.target(userIdentity, nodeID, elements[0])
 		if err2 != nil {
 			return nil, err2
 		}
@@ -2211,7 +2211,7 @@ func (srv *Server) followDepth(nodeID ua.NodeID, elements []ua.RelativePathEleme
 		return targets, nil
 	}
 	e := elements[0]
-	ns2, err3 := srv.target(nodeID, e)
+	ns2, err3 := srv.target(userIdentity, nodeID, e)
 	if err3 != nil {
 		return nil, err3
 	}
@@ -2222,7 +2222,7 @@ func (srv *Server) followDepth(nodeID ua.NodeID, elements []ua.RelativePathEleme
 	nextElements := elements[1:]
 	nextNode, ok := srv.NamespaceManager().FindNode(ua.ToNodeID(nextID, srv.NamespaceUris()))
 	if ok {
-		return srv.followDepth(nextNode.NodeID(), nextElements, depth+1)
+		return srv.followDepth(userIdentity, nextNode.NodeID(), nextElements, depth+1)
 	}
 	if len(nextElements) == 0 {
 		return []ua.BrowsePathTarget{
@@ -2235,7 +2235,7 @@ func (srv *Server) followDepth(nodeID ua.NodeID, elements []ua.RelativePathEleme
 }
 
 // target returns a slice of target nodeid's that match the given RelativePathElement
-func (srv *Server) target(nodeID ua.NodeID, element ua.RelativePathElement) ([]ua.ExpandedNodeID, error) {
+func (srv *Server) target(userIdentity any, nodeID ua.NodeID, element ua.RelativePathElement) ([]ua.ExpandedNodeID, error) {
 	referenceTypeID := element.ReferenceTypeID
 	includeSubtypes := element.IncludeSubtypes
 	isInverse := element.IsInverse
@@ -2243,6 +2243,9 @@ func (srv *Server) target(nodeID ua.NodeID, element ua.RelativePathElement) ([]u
 	m := srv.NamespaceManager()
 	node, ok := m.FindNode(nodeID)
 	if !ok {
+		return nil, ua.BadNodeIDUnknown
+	}
+	if !IsUserPermitted(node.UserRolePermissions(userIdentity), ua.PermissionTypeBrowse) {
 		return nil, ua.BadNodeIDUnknown
 	}
 	refs := node.References()
@@ -2256,6 +2259,9 @@ func (srv *Server) target(nodeID ua.NodeID, element ua.RelativePathElement) ([]u
 		}
 		t, ok := m.FindNode(ua.ToNodeID(r.TargetID, srv.NamespaceUris()))
 		if !ok {
+			continue
+		}
+		if !IsUserPermitted(t.UserRolePermissions(userIdentity), ua.PermissionTypeBrowse) {
 			continue
 		}
 		if !(targetName == t.BrowseName()) {
@@ -3266,13 +3272,80 @@ func writeRange(source ua.DataValue, value ua.DataValue, indexRange string) (ua.
 	case []float64:
 		return writeSliceRange(src, value, ranges, 1)
 	case []string:
-		return writeSliceRange(src, value, ranges, 2)
+		if len(ranges) > 2 {
+			return ua.NilDataValue, ua.BadIndexRangeNoData
+		}
+		if len(ranges) == 1 {
+			return writeSliceRange(src, value, ranges, 1)
+		}
+		i, j, status := parseBounds(ranges[0], len(src))
+		if status.IsBad() {
+			return ua.NilDataValue, status
+		}
+		v2, ok := value.Value.([]string)
+		if !ok {
+			return ua.NilDataValue, ua.BadTypeMismatch
+		}
+		if j-i != len(v2) {
+			return ua.NilDataValue, ua.BadIndexRangeNoData
+		}
+		dst := make([]string, len(src))
+		copy(dst, src)
+		for k := range v2 {
+			r1 := []rune(dst[i+k])
+			i2, j2, subStatus := parseBounds(ranges[1], len(r1))
+			if subStatus.IsBad() {
+				return ua.NilDataValue, subStatus
+			}
+			r2 := []rune(v2[k])
+			if j2-i2 != len(r2) {
+				return ua.NilDataValue, ua.BadIndexRangeNoData
+			}
+			updated := make([]rune, len(r1))
+			copy(updated, r1)
+			copy(updated[i2:j2], r2)
+			dst[i+k] = string(updated)
+		}
+		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
 	case []time.Time:
 		return writeSliceRange(src, value, ranges, 1)
 	case []uuid.UUID:
 		return writeSliceRange(src, value, ranges, 1)
 	case []ua.ByteString:
-		return writeSliceRange(src, value, ranges, 2)
+		if len(ranges) > 2 {
+			return ua.NilDataValue, ua.BadIndexRangeNoData
+		}
+		if len(ranges) == 1 {
+			return writeSliceRange(src, value, ranges, 1)
+		}
+		i, j, status := parseBounds(ranges[0], len(src))
+		if status.IsBad() {
+			return ua.NilDataValue, status
+		}
+		v2, ok := value.Value.([]ua.ByteString)
+		if !ok {
+			return ua.NilDataValue, ua.BadTypeMismatch
+		}
+		if j-i != len(v2) {
+			return ua.NilDataValue, ua.BadIndexRangeNoData
+		}
+		dst := make([]ua.ByteString, len(src))
+		copy(dst, src)
+		for k := range v2 {
+			b1 := dst[i+k]
+			i2, j2, subStatus := parseBounds(ranges[1], len(b1))
+			if subStatus.IsBad() {
+				return ua.NilDataValue, subStatus
+			}
+			if j2-i2 != len(v2[k]) {
+				return ua.NilDataValue, ua.BadIndexRangeNoData
+			}
+			updated := make([]byte, len(b1))
+			copy(updated, b1)
+			copy(updated[i2:j2], v2[k])
+			dst[i+k] = ua.ByteString(updated)
+		}
+		return ua.NewDataValue(dst, value.StatusCode, time.Now(), 0, time.Now(), 0), ua.Good
 	case []ua.XMLElement:
 		return writeSliceRange(src, value, ranges, 1)
 	case []ua.NodeID:
@@ -3557,7 +3630,10 @@ func (srv *Server) handleCall(ch *serverSecureChannel, requestid uint32, req *ua
 				results[i] = ua.CallMethodResult{StatusCode: ua.BadMethodInvalid}
 				return
 			}
-			// TODO: check if method is hasComponent of object or objectType
+			if !srv.methodBelongsToObject(m, n1, n2) {
+				results[i] = ua.CallMethodResult{StatusCode: ua.BadMethodInvalid}
+				return
+			}
 			switch n3 := n2.(type) {
 			case *MethodNode:
 				if !n3.UserExecutable(session.UserIdentity()) {
@@ -3591,6 +3667,72 @@ func (srv *Server) handleCall(ch *serverSecureChannel, requestid uint32, req *ua
 		return err
 	}
 	return nil
+}
+
+func (srv *Server) methodBelongsToObject(m *NamespaceManager, obj Node, method Node) bool {
+	if m == nil || obj == nil || method == nil {
+		return false
+	}
+	nsURIs := srv.NamespaceUris()
+	isHasComponent := func(refTypeID ua.NodeID) bool {
+		return refTypeID == ua.ReferenceTypeIDHasComponent || m.IsSubtype(refTypeID, ua.ReferenceTypeIDHasComponent)
+	}
+	hasComponentTo := func(owner Node, targetID ua.NodeID) bool {
+		for _, r := range owner.References() {
+			if !r.IsInverse && isHasComponent(r.ReferenceTypeID) && ua.ToNodeID(r.TargetID, nsURIs) == targetID {
+				return true
+			}
+		}
+		return false
+	}
+	methodID := method.NodeID()
+	objID := obj.NodeID()
+	hasComponent := func(owner Node, ownerID ua.NodeID) bool {
+		if owner != nil && hasComponentTo(owner, methodID) {
+			return true
+		}
+		for _, r := range method.References() {
+			if r.IsInverse && isHasComponent(r.ReferenceTypeID) && ua.ToNodeID(r.TargetID, nsURIs) == ownerID {
+				return true
+			}
+		}
+		return false
+	}
+	if hasComponent(obj, objID) {
+		return true
+	}
+	var typeID ua.NodeID
+	switch obj.(type) {
+	case *ObjectNode:
+		for _, r := range obj.References() {
+			if !r.IsInverse && r.ReferenceTypeID == ua.ReferenceTypeIDHasTypeDefinition {
+				typeID = ua.ToNodeID(r.TargetID, nsURIs)
+				break
+			}
+		}
+	case *ObjectTypeNode:
+		typeID = m.FindSuperType(objID)
+	}
+	visited := make(map[ua.NodeID]struct{}, 8)
+	for depth := 0; typeID != nil && depth < maxHierarchyTraversalDepth; depth++ {
+		if _, seen := visited[typeID]; seen {
+			break
+		}
+		visited[typeID] = struct{}{}
+		typeNode, ok := m.FindNode(typeID)
+		if !ok {
+			break
+		}
+		if hasComponent(typeNode, typeID) {
+			return true
+		}
+		typeID = m.FindSuperType(typeID)
+	}
+	return false
+}
+
+func isValidMonitoringMode(mode ua.MonitoringMode) bool {
+	return mode >= ua.MonitoringModeDisabled && mode <= ua.MonitoringModeReporting
 }
 
 // CreateMonitoredItems creates and adds one or more MonitoredItems to a Subscription.
@@ -3753,6 +3895,14 @@ func (srv *Server) handleCreateMonitoredItems(ch *serverSecureChannel, requestid
 
 	minSupportedSampleRate := srv.ServerCapabilities().MinSupportedSampleRate
 	for i, item := range req.ItemsToCreate {
+		if !isValidMonitoringMode(item.MonitoringMode) {
+			results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadMonitoringModeInvalid}
+			continue
+		}
+		if sc := sub.checkItemCapacity(); sc != ua.Good {
+			results[i] = ua.MonitoredItemCreateResult{StatusCode: sc}
+			continue
+		}
 		n, ok := srv.NamespaceManager().FindNode(item.ItemToMonitor.NodeID)
 		if !ok {
 			results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadNodeIDUnknown}
@@ -3808,9 +3958,9 @@ func (srv *Server) handleCreateMonitoredItems(ch *serverSecureChannel, requestid
 				results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadSubscriptionIDInvalid}
 				continue
 			}
-			if !sub.AppendItem(mi) {
+			if sc := sub.appendItemWithStatus(mi); sc != ua.Good {
 				mi.Delete()
-				results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadSubscriptionIDInvalid}
+				results[i] = ua.MonitoredItemCreateResult{StatusCode: sc}
 				continue
 			}
 			results[i] = ua.MonitoredItemCreateResult{
@@ -3849,9 +3999,9 @@ func (srv *Server) handleCreateMonitoredItems(ch *serverSecureChannel, requestid
 				results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadSubscriptionIDInvalid}
 				continue
 			}
-			if !sub.AppendItem(mi) {
+			if sc := sub.appendItemWithStatus(mi); sc != ua.Good {
 				mi.Delete()
-				results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadSubscriptionIDInvalid}
+				results[i] = ua.MonitoredItemCreateResult{StatusCode: sc}
 				continue
 			}
 			results[i] = ua.MonitoredItemCreateResult{
@@ -3875,9 +4025,9 @@ func (srv *Server) handleCreateMonitoredItems(ch *serverSecureChannel, requestid
 				results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadSubscriptionIDInvalid}
 				continue
 			}
-			if !sub.AppendItem(mi) {
+			if sc := sub.appendItemWithStatus(mi); sc != ua.Good {
 				mi.Delete()
-				results[i] = ua.MonitoredItemCreateResult{StatusCode: ua.BadSubscriptionIDInvalid}
+				results[i] = ua.MonitoredItemCreateResult{StatusCode: sc}
 				continue
 			}
 			results[i] = ua.MonitoredItemCreateResult{
@@ -4229,6 +4379,26 @@ func (srv *Server) handleSetMonitoringMode(ch *serverSecureChannel, requestid ui
 		return nil
 	}
 	sub.resetLifetime()
+
+	if !isValidMonitoringMode(req.MonitoringMode) {
+		atomic.AddUint32(&session.setMonitoringModeErrorCount, 1)
+		atomic.AddUint32(&session.errorCount, 1)
+		atomic.AddUint32(&srv.serverDiagnosticsSummary.RejectedRequestsCount, 1)
+		err := ch.Write(
+			&ua.ServiceFault{
+				ResponseHeader: ua.ResponseHeader{
+					Timestamp:     time.Now(),
+					RequestHandle: req.RequestHandle,
+					ServiceResult: ua.BadMonitoringModeInvalid,
+				},
+			},
+			requestid,
+		)
+		if err != nil {
+			return err
+		}
+		return nil
+	}
 
 	l := len(req.MonitoredItemIDs)
 	if l == 0 {

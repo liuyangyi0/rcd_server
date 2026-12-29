@@ -78,6 +78,22 @@ func WithMaxSubscriptionCount(value uint32) Option {
 	}
 }
 
+// WithMaxMonitoredItemsPerSubscription sets the maximum number of monitored items per subscription. (0 = unlimited)
+func WithMaxMonitoredItemsPerSubscription(value uint32) Option {
+	return func(srv *Server) error {
+		srv.maxMonitoredItemsPerSubscription = value
+		return nil
+	}
+}
+
+// WithMaxMonitoredItems sets the maximum total number of monitored items across all subscriptions. (0 = unlimited)
+func WithMaxMonitoredItems(value uint32) Option {
+	return func(srv *Server) error {
+		srv.maxMonitoredItems = value
+		return nil
+	}
+}
+
 // WithServerCapabilities sets the ServerCapabilities.
 func WithServerCapabilities(value *ua.ServerCapabilities) Option {
 	return func(srv *Server) error {

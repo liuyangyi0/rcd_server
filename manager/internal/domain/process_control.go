@@ -307,5 +307,10 @@ func (t *RouteTable) SourcePendingCount(sourceID string) int {
 			count++
 		}
 	}
+	for _, command := range t.queuedByID {
+		if command.SourceID == sourceID {
+			count++
+		}
+	}
 	return count
 }

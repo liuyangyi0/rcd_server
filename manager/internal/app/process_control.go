@@ -463,7 +463,7 @@ func processDefinitiveRejection(err error) bool {
 	var operationError *domain.OperationError
 	if errors.As(err, &operationError) {
 		switch operationError.Code {
-		case "conflict", "busy", "invalid_request", "unsupported", "too_large":
+		case "conflict", "busy", "invalid_request", "unsupported", "too_large", "forbidden":
 			return true
 		}
 	}

@@ -88,10 +88,41 @@ func TestServiceArgumentsUseAbsoluteDataDirectory(t *testing.T) {
 	}
 }
 
+func TestServiceArgumentsProgrammaticConfigPreservesLocalAndFleetFields(t *testing.T) {
+	dir := t.TempDir()
+	bindingsPath := filepath.Join(dir, "local-bindings.json")
+	fleetPath := filepath.Join(dir, "fleet-sync.json")
+	cfg := Defaults()
+	cfg.DataDir = dir
+	cfg.LocalHostIP = "192.168.10.46"
+	cfg.LocalBindingsFile = bindingsPath
+	cfg.FleetConfigFile = fleetPath
+	// ExplicitFlags is nil for programmatic / env-constructed Config structs.
+	args, err := cfg.ServiceArguments()
+	if err != nil {
+		t.Fatalf("ServiceArguments() error = %v", err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--local-host-ip 192.168.10.46",
+		"--local-bindings " + bindingsPath,
+		"--fleet-config " + fleetPath,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("programmatic ServiceArguments() = %q, missing %q", joined, want)
+		}
+	}
+}
+
 func TestServiceArgumentsOnlyPersistDataDirAndExplicitFlags(t *testing.T) {
 	dir := t.TempDir()
+	bindingsPath := filepath.Join(dir, "local-bindings.json")
+	fleetPath := filepath.Join(dir, "fleet-sync.json")
 	t.Setenv("RCD_MANAGER_OPC_ADVERTISE_HOST", "env-host.local")
 	t.Setenv("RCD_MANAGER_HTTP_ALLOWED_HOSTS", "192.168.1.10,manager.local")
+	t.Setenv("RCD_MANAGER_LOCAL_HOST_IP", "192.168.10.46")
+	t.Setenv("RCD_MANAGER_LOCAL_BINDINGS", bindingsPath)
+	t.Setenv("RCD_MANAGER_FLEET_CONFIG", fleetPath)
 
 	// Without explicit flags, ServiceArguments only writes --data-dir so machine
 	// env vars like RCD_MANAGER_OPC_ADVERTISE_HOST take effect at service runtime.
@@ -117,6 +148,9 @@ func TestServiceArgumentsOnlyPersistDataDirAndExplicitFlags(t *testing.T) {
 		"--data-dir", dir,
 		"--opc-advertise-host", "explicit.local",
 		"--http-allowed-hosts", "10.0.0.5, app.local:8080",
+		"--local-host-ip", "192.168.10.46",
+		"--local-bindings", bindingsPath,
+		"--fleet-config", fleetPath,
 	})
 	if err != nil {
 		t.Fatalf("Load(explicit) error = %v", err)
@@ -129,6 +163,9 @@ func TestServiceArgumentsOnlyPersistDataDirAndExplicitFlags(t *testing.T) {
 		"--data-dir", absDir,
 		"--opc-advertise-host", "explicit.local",
 		"--http-allowed-hosts", "10.0.0.5,app.local:8080",
+		"--local-host-ip", "192.168.10.46",
+		"--local-bindings", bindingsPath,
+		"--fleet-config", fleetPath,
 	}
 	if !reflect.DeepEqual(argsExplicit, wantExplicit) {
 		t.Fatalf("ServiceArguments(explicit) = %#v, want %#v", argsExplicit, wantExplicit)

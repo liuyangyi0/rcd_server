@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -275,14 +276,15 @@ func requireOperationRevision(w http.ResponseWriter, r *http.Request) (string, b
 }
 
 func decodeOperationConfig(w http.ResponseWriter, r *http.Request, target any) error {
-	if strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]) != "application/json" {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
 		writeError(w, http.StatusUnsupportedMediaType, "json_required", "Content-Type must be application/json", nil)
 		return errors.New("JSON content type required")
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxOperationJSONBytes)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	err := decoder.Decode(target)
+	err = decoder.Decode(target)
 	if err == nil {
 		if extraErr := decoder.Decode(&struct{}{}); !errors.Is(extraErr, io.EOF) {
 			err = extraErr

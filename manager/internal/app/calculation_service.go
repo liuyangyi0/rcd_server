@@ -22,6 +22,7 @@ type calculationService struct {
 	runner                                *calculation.Runner
 	results, retired                      map[string]calculation.Result
 	retiredPoints                         map[string]indexedPoint
+	publishedTypes                        map[string]domain.DataType
 	dirty                                 map[string]struct{}
 	stateSeen                             map[string]string
 	stateEventPending, full, eventPending bool
@@ -37,10 +38,11 @@ type calculationSnapshot struct {
 	version          calculation.Version
 	results, retired map[string]calculation.Result
 	retiredPoints    map[string]indexedPoint
+	publishedTypes   map[string]domain.DataType
 }
 
 func newCalculationService(plan *calculation.Plan, version, pending calculation.Version) *calculationService {
-	s := &calculationService{wake: make(chan struct{}, 1)}
+	s := &calculationService{wake: make(chan struct{}, 1), publishedTypes: make(map[string]domain.DataType)}
 	s.install(plan, version, nil, nil)
 	s.pending = pending
 	s.stateEventPending = false
@@ -62,7 +64,11 @@ func (s *calculationService) catalogDefinition() (*calculation.Plan, map[string]
 func (s *calculationService) snapshot() calculationSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return calculationSnapshot{s.plan, s.version, cloneCalculationResults(s.results), cloneCalculationResults(s.retired), cloneIndexedPoints(s.retiredPoints)}
+	published := make(map[string]domain.DataType, len(s.publishedTypes))
+	for id, dt := range s.publishedTypes {
+		published[id] = dt
+	}
+	return calculationSnapshot{s.plan, s.version, cloneCalculationResults(s.results), cloneCalculationResults(s.retired), cloneIndexedPoints(s.retiredPoints), published}
 }
 
 func (s *calculationService) setPending(version calculation.Version) {
@@ -75,6 +81,24 @@ func (s *calculationService) install(plan *calculation.Plan, version calculation
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.generation++
+	if s.publishedTypes == nil {
+		s.publishedTypes = make(map[string]domain.DataType)
+	}
+	// Retain previously published calculation output types across hot edits and
+	// deactivation because upstream ns=2 nodes keep their DataType until restart.
+	if s.plan != nil {
+		for _, node := range s.plan.CatalogNodes() {
+			s.publishedTypes[node.Key.Identifier] = node.DataType
+		}
+	}
+	for id, point := range points {
+		s.publishedTypes[id] = point.Node.DataType
+	}
+	if plan != nil {
+		for _, node := range plan.CatalogNodes() {
+			s.publishedTypes[node.Key.Identifier] = node.DataType
+		}
+	}
 	s.plan, s.version, s.pending = plan, version, calculation.Version{}
 	s.runner = nil
 	if plan != nil {

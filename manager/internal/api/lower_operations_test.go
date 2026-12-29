@@ -175,3 +175,14 @@ func TestLowerOperationsHTTPLegacyCapabilitiesAreNotAnError(t *testing.T) {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestLowerOperationsHTTPAcceptsCaseInsensitiveContentType(t *testing.T) {
+	f := &operationServiceStub{}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/sources/a/operations/config/validate", strings.NewReader(`{"source_revision":7,"name":"config.toml","content":"enabled = true"}`))
+	r.Header.Set("Content-Type", "Application/JSON; charset=utf-8")
+	w := httptest.NewRecorder()
+	New(f, Options{}).ServeHTTP(w, r)
+	if w.Code != http.StatusOK || f.calls != 1 {
+		t.Fatalf("case-insensitive JSON content-type status=%d calls=%d body=%s", w.Code, f.calls, w.Body.String())
+	}
+}

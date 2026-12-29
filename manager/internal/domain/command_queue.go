@@ -10,6 +10,10 @@ const CommandQueueCapacity = 64
 // commands and must never become a queue head or have commands appended to them.
 const CommandKindPassiveReset = "PassiveReset"
 
+// Synchronization inputs reserve their group and maintenance fence during the
+// bounded write RPC without creating a hardware ACK transaction or audit row.
+const CommandKindSynchronizationInput = "SynchronizationInput"
+
 // HasPortCommands covers both accepted queue entries and the executing
 // transaction. Maintenance must not enter the gap before a queue head is
 // claimed, or between two entries from the same physical port.

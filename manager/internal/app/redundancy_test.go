@@ -401,3 +401,25 @@ func TestOPCRedundancyDiagnosticsDoNotWaitForConfigurationWrites(t *testing.T) {
 		t.Fatalf("missing group err=%v", err)
 	}
 }
+
+func TestRedundancyTickEvaluatesWithoutHoldingConfigWriteLock(t *testing.T) {
+	r := redundancyRuntime(t)
+	saveRedundancyTest(t, r, false, true)
+	ctx := context.Background()
+	at := time.Now().UTC()
+	// Hold configMu.RLock across a full steady-state health + comparison tick.
+	// If redundancyTick took configMu.Lock unconditionally, this would deadlock.
+	r.configMu.RLock()
+	done := make(chan struct{})
+	go func() {
+		r.redundancyTick(ctx, at)
+		close(done)
+	}()
+	select {
+	case <-done:
+		r.configMu.RUnlock()
+	case <-time.After(2 * time.Second):
+		r.configMu.RUnlock()
+		t.Fatal("steady-state redundancyTick blocked waiting for configMu write lock")
+	}
+}

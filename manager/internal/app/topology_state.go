@@ -188,6 +188,9 @@ func (r *Runtime) syncCatalogStatuses() []string {
 		r.persistLowerStatusTransition(change.old, change.current, change.existed)
 		r.broker.Publish(api.Event{Type: "source.status", SourceID: change.current.SourceID, Data: change.current})
 		sourceIDs = append(sourceIDs, change.current.SourceID)
+		if change.old.Catalog == domain.CatalogConflict && change.current.Catalog.Selectable() {
+			r.triggerSourceSampleRefreshLocked(change.current.SourceID)
+		}
 	}
 	return r.groupsForSources(sourceIDs...)
 }

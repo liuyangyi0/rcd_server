@@ -421,15 +421,19 @@ func (mi *DataChangeMonitoredItem) ForceSample() {
 // queued results. Normal client queue limits and publishing cadence still apply.
 func (mi *DataChangeMonitoredItem) QueueValue(value ua.DataValue) {
 	mi.Lock()
-	defer mi.Unlock()
 	if mi.deleted || mi.monitoringMode == ua.MonitoringModeDisabled {
+		mi.Unlock()
 		return
 	}
-	// Poll takes the same lock. Discard older samples so they cannot regress the
-	// explicit terminal result on the next publish pass.
+	// Advance sampleGen so any in-flight Poll/sampleInitial read that captured
+	// an older value before taking this lock is discarded instead of regressing
+	// the explicit terminal result on the next publish pass.
+	mi.sampleGen++
 	mi.prequeue.Clear()
-	mi.enqueue(withTimestamps(value, mi.timestampsToReturn))
+	triggered := mi.enqueue(withTimestamps(value, mi.timestampsToReturn))
 	mi.previousQueuedValue = value
+	mi.Unlock()
+	notifyTriggeredItems(triggered)
 }
 
 // AddTriggeredItem adds a item to be triggered by this item.

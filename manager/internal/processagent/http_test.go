@@ -23,6 +23,7 @@ func agentHTTP(t *testing.T, s *Supervisor, method, path, instance string, body 
 		}
 	}
 	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set(domain.ProcessInstanceHeader, instance)
 	recorder := httptest.NewRecorder()
 	s.Handler().ServeHTTP(recorder, req)
@@ -100,11 +101,85 @@ func TestAgentHTTPAcceptedNotReportedAsCompletedAndOriginChecked(t *testing.T) {
 	awaitOperation(t, s, req)
 	raw, _ := json.Marshal(req)
 	request := httptest.NewRequest("POST", "/api/v1/process/actions", bytes.NewReader(raw))
+	request.RemoteAddr = "127.0.0.1:12345"
 	request.Header.Set(domain.ProcessInstanceHeader, cfg.InstanceID)
 	request.Header.Set("Origin", "http://unrelated.invalid")
 	out := httptest.NewRecorder()
 	s.Handler().ServeHTTP(out, request)
 	if out.Code != 403 {
 		t.Fatal("cross-origin action accepted", out.Code)
+	}
+}
+
+func TestAgentHTTPRemoteWriteRestrictionsAndForbiddenEnvelope(t *testing.T) {
+	// Without RemoteManagers configured, remote writes remain backwards-compatible
+	// for existing remote agent hosts that have not set RCD_AGENT_REMOTE_MANAGERS.
+	s := newTestSupervisor(t, supervisorConfig(t, "graceful"))
+	startReq := domain.ProcessActionRequest{RequestID: "remote-start-compat", InstanceID: s.cfg.InstanceID, Action: "start", ExpectedRevision: s.Snapshot().Revision}
+	rawStart, err := json.Marshal(startReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/process/actions", bytes.NewReader(rawStart))
+	req.RemoteAddr = "192.168.10.99:54321"
+	req.Header.Set(domain.ProcessInstanceHeader, s.cfg.InstanceID)
+	res := httptest.NewRecorder()
+	s.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusAccepted {
+		t.Fatalf("remote process action without RemoteManagers: code=%d body=%s", res.Code, res.Body.String())
+	}
+	awaitOperation(t, s, startReq)
+
+	for _, path := range []string{"/api/v1/maintenance/actions", "/api/v1/lifecycle/actions"} {
+		compatReq := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(`{}`)))
+		compatReq.RemoteAddr = "192.168.10.99:54321"
+		compatReq.Header.Set(domain.ProcessInstanceHeader, s.cfg.InstanceID)
+		compatRes := httptest.NewRecorder()
+		s.Handler().ServeHTTP(compatRes, compatReq)
+		if compatRes.Code == http.StatusForbidden || compatRes.Code == http.StatusNotImplemented {
+			t.Fatalf("remote write without RemoteManagers unexpectedly blocked: path=%s code=%d body=%s", path, compatRes.Code, compatRes.Body.String())
+		}
+	}
+
+	// When RemoteManagers IS configured, enforce IP allowlist (403) and lifecycle-only remote writes (501).
+	sAllowed, _ := lifecycleFixture(t, "graceful")
+	for _, path := range []string{"/api/v1/lifecycle/actions", "/api/v1/process/actions"} {
+		denied := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(`{}`)))
+		denied.RemoteAddr = "192.168.10.99:54321"
+		denied.Header.Set(domain.ProcessInstanceHeader, sAllowed.cfg.InstanceID)
+		deniedRes := httptest.NewRecorder()
+		sAllowed.Handler().ServeHTTP(deniedRes, denied)
+		var deniedEnv struct {
+			Error *domain.OperationError `json:"error"`
+		}
+		if deniedRes.Code != http.StatusForbidden || json.Unmarshal(deniedRes.Body.Bytes(), &deniedEnv) != nil || deniedEnv.Error == nil || deniedEnv.Error.Code != "forbidden" {
+			t.Fatalf("disallowed remote manager envelope: path=%s code=%d body=%s", path, deniedRes.Code, deniedRes.Body.String())
+		}
+	}
+	for _, path := range []string{"/api/v1/maintenance/actions", "/api/v1/process/actions", "/api/v1/process/operations/req-1/resolve"} {
+		allowedRemote := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(`{}`)))
+		allowedRemote.RemoteAddr = "192.168.10.30:54321"
+		allowedRemote.Header.Set(domain.ProcessInstanceHeader, sAllowed.cfg.InstanceID)
+		allowedRes := httptest.NewRecorder()
+		sAllowed.Handler().ServeHTTP(allowedRes, allowedRemote)
+		var env struct {
+			Error *domain.OperationError `json:"error"`
+		}
+		if allowedRes.Code != http.StatusNotImplemented || json.Unmarshal(allowedRes.Body.Bytes(), &env) != nil || env.Error == nil || env.Error.Code != "unsupported" {
+			t.Fatalf("allowed remote non-lifecycle write: path=%s code=%d body=%s", path, allowedRes.Code, allowedRes.Body.String())
+		}
+	}
+}
+
+func TestIsLoopbackAddress(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:8090", "[::1]:8090", "localhost:8090"} {
+		if !isLoopbackAddress(addr) {
+			t.Fatalf("isLoopbackAddress(%q) = false, want true", addr)
+		}
+	}
+	for _, addr := range []string{"0.0.0.0:8090", "[::]:8090", ":8090", "192.168.10.46:8090", "invalid"} {
+		if isLoopbackAddress(addr) {
+			t.Fatalf("isLoopbackAddress(%q) = true, want false", addr)
+		}
 	}
 }

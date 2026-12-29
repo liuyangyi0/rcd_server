@@ -16,8 +16,18 @@ import (
 	"github.com/pkg/errors"
 )
 
+const maxRejectedCertificateFiles = 100
+
 // ValidateCertificate validates the leaf certificate.
 func ValidateCertificate(certificates []*x509.Certificate, keyUsages []x509.ExtKeyUsage, hostname, trustedPath, trustedCRLPath, issuersPath, issuersCRLPath, rejectedCertsPath string,
+	suppressCertificateHostNameInvalid, suppressCertificateTimeInvalid, suppressCertificateChainIncomplete, suppressCertificateRevocationUnknown bool) error {
+	return ValidateCertificateWithApplicationURI(certificates, keyUsages, hostname, "", trustedPath, trustedCRLPath, issuersPath, issuersCRLPath, rejectedCertsPath,
+		suppressCertificateHostNameInvalid, suppressCertificateTimeInvalid, suppressCertificateChainIncomplete, suppressCertificateRevocationUnknown)
+}
+
+// ValidateCertificateWithApplicationURI validates the leaf certificate and,
+// when chain verification is active, enforces the OPC UA ApplicationURI SAN.
+func ValidateCertificateWithApplicationURI(certificates []*x509.Certificate, keyUsages []x509.ExtKeyUsage, hostname, applicationURI, trustedPath, trustedCRLPath, issuersPath, issuersCRLPath, rejectedCertsPath string,
 	suppressCertificateHostNameInvalid, suppressCertificateTimeInvalid, suppressCertificateChainIncomplete, suppressCertificateRevocationUnknown bool) error {
 	if len(certificates) == 0 {
 		return BadCertificateInvalid
@@ -157,19 +167,27 @@ func ValidateCertificate(certificates []*x509.Certificate, keyUsages []x509.ExtK
 
 				// check hostname
 
-				// check URI
-				// if endpoint != nil {
-				// 	uriValid := false
-				// 	for _, uri := range c.URIs {
-				// 		if uri.String() == endpoint.Server.ApplicationUri {
-				// 			uriValid = true
-				// 		}
-				// 	}
-				// 	if !uriValid {
-				// 		err = BadCertificateUriInvalid
-				// 		break
-				// 	}
-				// }
+				// check URI when certificate verification is enforced (not InsecureSkipVerify)
+				if j == 0 && !suppressCertificateChainIncomplete {
+					uriValid := false
+					for _, uri := range c.URIs {
+						if uri == nil {
+							continue
+						}
+						u := strings.TrimSpace(uri.String())
+						if u == "" {
+							continue
+						}
+						if applicationURI == "" || u == applicationURI {
+							uriValid = true
+							break
+						}
+					}
+					if !uriValid {
+						err = BadCertificateURIInvalid
+						break
+					}
+				}
 
 				// check certificate usage
 				useValid := false
@@ -215,18 +233,42 @@ func ValidateCertificate(certificates []*x509.Certificate, keyUsages []x509.ExtK
 	}
 	if err != nil {
 		// log.Printf("Error verifying remote certificate. %s\n", err)
-		if len(rejectedCertsPath) > 0 {
-			os.MkdirAll(rejectedCertsPath, os.ModeDir|0755)
-			block := &pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw}
-			thumbprint := sha1.Sum(certificate.Raw)
-			if f, err := os.Create(filepath.Join(rejectedCertsPath, fmt.Sprintf("%x.crt", thumbprint))); err == nil {
-				pem.Encode(f, block)
-				defer f.Close()
-			}
-		}
+		writeRejectedCertificate(rejectedCertsPath, certificate.Raw)
 		return err
 	}
 	return nil
+}
+
+func writeRejectedCertificate(rejectedCertsPath string, rawCert []byte) {
+	if len(rejectedCertsPath) == 0 || len(rawCert) == 0 {
+		return
+	}
+	if err := os.MkdirAll(rejectedCertsPath, os.ModeDir|0o755); err != nil {
+		return
+	}
+	thumbprint := sha1.Sum(rawCert)
+	target := filepath.Join(rejectedCertsPath, fmt.Sprintf("%x.crt", thumbprint))
+	if _, err := os.Stat(target); err == nil {
+		return
+	}
+	entries, err := os.ReadDir(rejectedCertsPath)
+	if err != nil {
+		return
+	}
+	fileCount := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			fileCount++
+			if fileCount >= maxRejectedCertificateFiles {
+				return
+			}
+		}
+	}
+	block := &pem.Block{Type: "CERTIFICATE", Bytes: rawCert}
+	if f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); err == nil {
+		_ = pem.Encode(f, block)
+		_ = f.Close()
+	}
 }
 
 // readCertificates reads certificates from path.
@@ -373,9 +415,21 @@ func checkRevocation(chain []*x509.Certificate, index int, crls []*x509.Revocati
 	cert := chain[index]
 	issuer := chain[index+1]
 	isLeaf := index == 0
+	if (issuer.KeyUsage & x509.KeyUsageCRLSign) == 0 {
+		if !suppressCertificateRevocationUnknown {
+			if isLeaf {
+				return BadCertificateRevocationUnknown
+			}
+			return BadCertificateIssuerRevocationUnknown
+		}
+		return nil
+	}
 	now := time.Now()
 	for _, crl := range crls {
 		if crl == nil {
+			continue
+		}
+		if !crl.ThisUpdate.IsZero() && now.Before(crl.ThisUpdate) {
 			continue
 		}
 		if !crl.NextUpdate.IsZero() && !now.Before(crl.NextUpdate) {

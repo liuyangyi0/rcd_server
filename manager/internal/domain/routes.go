@@ -844,9 +844,9 @@ func (t *RouteTable) ExpiredPending(now time.Time, maxAge time.Duration) []Pendi
 	cutoff := now.Add(-maxAge)
 	result := make([]PendingCommand, 0)
 	for _, command := range t.pendingByKey {
-		// A passive reset's bounded RPC owns its short reservation until it
-		// returns. It has no hardware result to time out or persist as a command.
-		if command.Kind == CommandKindPassiveReset {
+		// Passive resets and synchronization inputs own short RPC reservations
+		// until they return. Neither has a hardware ACK to time out or audit.
+		if command.Kind == CommandKindPassiveReset || command.Kind == CommandKindSynchronizationInput {
 			continue
 		}
 		if !command.StartedAt.After(cutoff) {
@@ -892,7 +892,7 @@ func (t *RouteTable) SweepExpired(now time.Time, maxAge time.Duration) []Pending
 	cutoff := now.Add(-maxAge)
 	keys := make([]string, 0)
 	for key, command := range t.pendingByKey {
-		if command.Kind == CommandKindPassiveReset {
+		if command.Kind == CommandKindPassiveReset || command.Kind == CommandKindSynchronizationInput {
 			continue
 		}
 		if !command.StartedAt.After(cutoff) {

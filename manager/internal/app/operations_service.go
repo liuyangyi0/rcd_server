@@ -292,8 +292,9 @@ func (r *Runtime) ProbeSourceDraft(ctx context.Context, req api.SourceProbeDraft
 		return api.SourceProbeResult{}, err
 	}
 	policy, mode := normalizedSecurity(req.SecurityPolicy, req.SecurityMode)
-	if !((policy == "None" && mode == "None") || (policy == "Basic256Sha256" && mode == "SignAndEncrypt")) {
-		return api.SourceProbeResult{}, &domain.FieldError{Field: "security", Message: "supported combinations are None/None and Basic256Sha256/SignAndEncrypt"}
+	reqHasPassword := req.Password != nil && *req.Password != ""
+	if err := validateSourceSecurityAndCredentials(policy, mode, req.Username, reqHasPassword); err != nil {
+		return api.SourceProbeResult{}, err
 	}
 	sourceID := strings.TrimSpace(req.SourceID)
 	endpoint := strings.TrimSpace(req.Endpoint)
@@ -324,6 +325,7 @@ func (r *Runtime) ProbeSourceDraft(ctx context.Context, req api.SourceProbeDraft
 		r.configMu.RUnlock()
 		return api.SourceProbeResult{}, domain.ErrShuttingDown
 	}
+	localEndpoint := ""
 	if sourceID != "" {
 		current, err := r.source(sourceID)
 		if err != nil {
@@ -333,7 +335,11 @@ func (r *Runtime) ProbeSourceDraft(ctx context.Context, req api.SourceProbeDraft
 		probeSource.ID = current.ID
 		probeSource.GroupID = current.GroupID
 		auditRevision = current.Revision
+		if !endpointTargetChanged(current.Endpoint, endpoint) {
+			localEndpoint = r.options.LocalBindings.Sources[sourceID]
+		}
 		if req.Password == nil && current.HasPassword &&
+			username != "" &&
 			current.Username == username &&
 			!endpointTargetChanged(current.Endpoint, endpoint) &&
 			!securityDowngraded(current.SecurityPolicy, current.SecurityMode, policy, mode) {
@@ -349,13 +355,15 @@ func (r *Runtime) ProbeSourceDraft(ctx context.Context, req api.SourceProbeDraft
 	}
 
 	r.configMu.RUnlock()
-	return r.executeProbeDraft(ctx, probeSource, password, sourceID, auditRevision)
+	return r.executeProbeDraft(ctx, probeSource, password, sourceID, localEndpoint, auditRevision)
 }
-func (r *Runtime) executeProbeDraft(auditCtx context.Context, probeSource domain.Source, password, reportedSourceID string, auditRevision uint64) (api.SourceProbeResult, error) {
+func (r *Runtime) executeProbeDraft(auditCtx context.Context, probeSource domain.Source, password, reportedSourceID, localEndpoint string, auditRevision uint64) (api.SourceProbeResult, error) {
 	probeCtx, cancel := context.WithTimeout(auditCtx, 45*time.Second)
 	defer cancel()
 	result, err := opc.ProbeLower(probeCtx, opc.LowerConfig{
 		Source: probeSource, Password: password,
+		LocalHostIP:     r.options.LocalHostIP,
+		LocalEndpoint:   localEndpoint,
 		CertificateFile: r.options.CertificateFile, PrivateKeyFile: r.options.PrivateKeyFile,
 		OperationTimeout: r.options.CommandTimeout, ConnectTimeout: 10 * time.Second,
 	})

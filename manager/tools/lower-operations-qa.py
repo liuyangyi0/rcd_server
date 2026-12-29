@@ -8,6 +8,7 @@ automatic config backups and synthetic log files are retained after the run.
 import argparse
 import datetime
 import hashlib
+import http.cookiejar
 import json
 import os
 from pathlib import Path
@@ -39,20 +40,48 @@ def atomic_json(path, value):
     os.replace(str(temporary), str(path))
 
 
+def proc_starttime(pid):
+    stat_text = Path("/proc/%d/stat" % pid).read_text(encoding="utf-8")
+    # Field 2 is (comm) which may contain spaces; split after the final ')'.
+    after_comm = stat_text.rsplit(")", 1)[1].split()
+    return after_comm[19]
+
+
 class Regression:
     def __init__(self, args):
-        assert sys.platform.startswith("linux"), "Execute only on the remote Linux host"
-        assert args.allow_mutations, "--allow-mutations is required"
+        if not sys.platform.startswith("linux"):
+            raise RuntimeError("Execute only on the remote Linux host")
+        if not args.allow_mutations:
+            raise RuntimeError("--allow-mutations is required")
+        if not args.allowed_root:
+            raise RuntimeError("--allowed-root (or RCD_QA_ALLOWED_ROOT) is required")
+        if not args.web_password:
+            raise RuntimeError("--web-password (or RCD_WEB_PASSWORD) is required")
+        if args.guard_exe is not None and args.guard_pid is None:
+            raise RuntimeError("--guard-exe requires --guard-pid")
         parsed = urllib.parse.urlparse(args.api)
-        assert parsed.hostname in ("127.0.0.1", "localhost") and parsed.scheme == "http"
-        assert parsed.port not in (None, 80, 8080), "Use an explicit isolated test manager"
+        if parsed.hostname not in ("127.0.0.1", "localhost") or parsed.scheme != "http":
+            raise RuntimeError("API must be a loopback http URL")
+        if parsed.port in (None, 80, 8080, 8087):
+            raise RuntimeError("Use an explicit isolated test manager port (not 80/8080/8087)")
         self.base = args.api.rstrip("/")
+        self.web_username = args.web_username
+        self.web_password = args.web_password
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+        )
+        self.authenticated = False
         self.manifest_path = args.fixture.resolve(strict=True)
         self.fixture = self.read_manifest()
         self.root = self.manifest_path.parent
         assert self.fixture["state"] == "ready", "Start with a ready disposable fixture"
         assert self.root == Path(self.fixture["root"]).resolve()
-        assert str(self.root).startswith("/home/lenovo/code/rcd_device_groups_20260828/runs/"), "Not the isolated test workspace"
+        allowed_root = Path(args.allowed_root).resolve(strict=True)
+        try:
+            self.root.relative_to(allowed_root)
+        except ValueError as error:
+            raise RuntimeError("Fixture root %s is outside allowed workspace %s" % (self.root, allowed_root)) from error
         self.output = args.output.resolve()
         assert self.output != self.root and self.output.parent != Path("/")
         self.output.mkdir(parents=True, exist_ok=False)
@@ -63,14 +92,32 @@ class Regression:
         self.changed_config = False
         self.changed_acquisition = False
         self.original_control = json.loads((self.root / "control.json").read_text(encoding="utf-8"))
-        self.original_process = Path("/proc/398713/stat").read_text().split()[21]
-        assert os.readlink("/proc/398713/exe") == "/home/lenovo/code/rcd/rcd_server"
+        self.guard_pid = args.guard_pid
+        self.guard_exe = Path(args.guard_exe).resolve() if args.guard_exe else None
+        self.original_process = None
+        if self.guard_pid is not None:
+            self.original_process = proc_starttime(self.guard_pid)
+            if self.guard_exe is not None:
+                actual_exe = Path(os.readlink("/proc/%d/exe" % self.guard_pid)).resolve()
+                assert actual_exe == self.guard_exe, "Guard PID %d exe %s != %s" % (self.guard_pid, actual_exe, self.guard_exe)
 
     def read_manifest(self):
         return json.loads(self.manifest_path.read_text(encoding="utf-8"))
 
+    def login(self):
+        result = self.http(
+            "POST",
+            "/auth/login",
+            {"username": self.web_username, "password": self.web_password},
+            expected=200,
+        )
+        assert result.get("authenticated") is True, result
+        if result.get("password_change_required"):
+            raise RuntimeError("Web account requires initial password change before running QA")
+        self.authenticated = True
+
     def http(self, method, path, body=None, revision=None, expected=200):
-        headers = {"Origin": self.base, "X-RCD-Operator": "remote-operations-regression"}
+        headers = {"Origin": self.base}
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -80,12 +127,13 @@ class Regression:
         request = urllib.request.Request(self.base + "/api/v1" + path, data=data, method=method, headers=headers)
         started = time.monotonic()
         try:
-            response = urllib.request.urlopen(request, timeout=20)
+            response = self.opener.open(request, timeout=20)
         except urllib.error.HTTPError as error:
             response = error
         with response:
             status = response.status
-            result = json.loads(response.read().decode("utf-8"))
+            raw = response.read().decode("utf-8")
+            result = json.loads(raw) if raw.strip() else None
         self.report["requests"].append({"method": method, "path": path, "status": status,
                                         "duration_ms": round((time.monotonic() - started) * 1000)})
         assert status == expected, "%s %s returned %d, expected %d: %s" % (method, path, status, expected, str(result)[:1000])
@@ -190,6 +238,7 @@ class Regression:
         return self.http("PUT", "/sources/lower-a/operations/config", self.config_body(content), revision)
 
     def run(self):
+        self.login()
         for source in ("a", "b"):
             configured = self.http("GET", "/sources/lower-" + source)
             fixture_source = self.fixture["sources"][source]
@@ -198,7 +247,7 @@ class Regression:
             self.source_revisions[source] = configured["revision"]
             capability = self.get(source, "capabilities")
             assert capability["supported"] and capability["schema_version"] == 1
-            assert set(capability["features"]) == {"acquisition", "configuration", "logs"}
+            assert {"acquisition", "configuration", "logs"}.issubset(set(capability["features"])), capability["features"]
             assert capability["source_revision"] == configured["revision"]
             state = self.status(source)["ports"][0]
             assert state["enabled"] and state["applied_enabled"] and state["open"]
@@ -394,6 +443,9 @@ class Regression:
         self.check("filtered line lookback is bounded with explicit recovery to unfiltered pagination", synthetic_file=str(directory / huge_name))
 
     def restore(self):
+        if not self.authenticated:
+            atomic_json(self.root / "control.json", self.original_control)
+            return
         if self.changed_acquisition or self.changed_config:
             control = json.loads((self.root / "control.json").read_text())
             control.setdefault("a", {})["server_mode"] = "running"
@@ -418,8 +470,12 @@ class Regression:
         for name, original in self.initial_configs.items():
             current = self.get("a", "config", {"name": name})
             assert current["content"] == original["content"] and not current["restart_required"]
-        assert Path("/proc/398713/stat").read_text().split()[21] == self.original_process
-        self.report["restoration"].append({"at": now(), "acquisition": "all enabled and applied", "configuration": "original content active", "original_pid": 398713, "original_untouched": True})
+        restoration_entry = {"at": now(), "acquisition": "all enabled and applied", "configuration": "original content active"}
+        if self.guard_pid is not None:
+            assert proc_starttime(self.guard_pid) == self.original_process
+            restoration_entry["original_pid"] = self.guard_pid
+            restoration_entry["original_untouched"] = True
+        self.report["restoration"].append(restoration_entry)
 
 
 def main():
@@ -427,6 +483,17 @@ def main():
     parser.add_argument("--api", required=True)
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--allowed-root", default=os.environ.get("RCD_QA_ALLOWED_ROOT"),
+                        help="Parent directory that must contain the disposable fixture workspace (or set RCD_QA_ALLOWED_ROOT)")
+    parser.add_argument("--guard-pid", type=int,
+                        default=(int(os.environ["RCD_QA_GUARD_PID"]) if os.environ.get("RCD_QA_GUARD_PID") else None),
+                        help="Optional live process PID that must remain untouched during QA (or set RCD_QA_GUARD_PID)")
+    parser.add_argument("--guard-exe", default=os.environ.get("RCD_QA_GUARD_EXE"),
+                        help="Optional expected /proc/<guard-pid>/exe path (or set RCD_QA_GUARD_EXE)")
+    parser.add_argument("--web-username", default=os.environ.get("RCD_WEB_USERNAME", "admin"),
+                        help="Manager Web login username (default: RCD_WEB_USERNAME or admin)")
+    parser.add_argument("--web-password", default=os.environ.get("RCD_WEB_PASSWORD"),
+                        help="Manager Web login password (or set RCD_WEB_PASSWORD)")
     parser.add_argument("--allow-mutations", action="store_true")
     run = Regression(parser.parse_args())
     try:

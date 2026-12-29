@@ -8,7 +8,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -181,6 +183,89 @@ func TestCheckRevocationChecksAllValidCRLsAndHandlesZeroNextUpdate(t *testing.T)
 			t.Fatalf("checkRevocation(expired CRL) = %v, want %s", err, BadCertificateRevocationUnknown)
 		}
 	})
+
+	t.Run("future ThisUpdate CRL is ignored", func(t *testing.T) {
+		futureCRL, _ := createSignedCRL(t, caCert, caKey, 6, now.Add(time.Hour), now.Add(2*time.Hour), 42)
+		if err := checkRevocation(chain, 0, []*x509.RevocationList{futureCRL}, false); err != BadCertificateRevocationUnknown {
+			t.Fatalf("checkRevocation(future ThisUpdate) = %v, want %s", err, BadCertificateRevocationUnknown)
+		}
+	})
+
+	t.Run("issuer without KeyUsageCRLSign cannot validate CRL", func(t *testing.T) {
+		noCRLCA := *caCert
+		noCRLCA.KeyUsage = x509.KeyUsageCertSign
+		validCRL, _ := createSignedCRL(t, caCert, caKey, 7, now.Add(-time.Minute), now.Add(time.Hour))
+		if err := checkRevocation([]*x509.Certificate{leafCert, &noCRLCA}, 0, []*x509.RevocationList{validCRL}, false); err != BadCertificateRevocationUnknown {
+			t.Fatalf("checkRevocation(missing KeyUsageCRLSign) = %v, want %s", err, BadCertificateRevocationUnknown)
+		}
+	})
+}
+
+func TestValidateCertificateRejectedCapAndApplicationURISAN(t *testing.T) {
+	rejectedDir := t.TempDir()
+	for i := 0; i < maxRejectedCertificateFiles+15; i++ {
+		writeRejectedCertificate(rejectedDir, []byte(fmt.Sprintf("fake-cert-%d", i)))
+	}
+	entries, err := os.ReadDir(rejectedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != maxRejectedCertificateFiles {
+		t.Fatalf("rejected cert files = %d, want cap %d", len(entries), maxRejectedCertificateFiles)
+	}
+
+	// Build a self-signed trusted leaf with and without ApplicationURI SAN.
+	makeSelfSigned := func(t *testing.T, appURI string) (*x509.Certificate, string) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "localhost"},
+			DNSNames:              []string{"localhost"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		if appURI != "" {
+			u, parseErr := url.Parse(appURI)
+			if parseErr != nil {
+				t.Fatal(parseErr)
+			}
+			tmpl.URIs = []*url.URL{u}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trustDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(trustDir, "trusted.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return cert, trustDir
+	}
+
+	noURICert, noURITrust := makeSelfSigned(t, "")
+	if err := ValidateCertificate([]*x509.Certificate{noURICert}, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, "", noURITrust, "", "", "", "", true, false, false, true); err != BadCertificateURIInvalid {
+		t.Fatalf("missing ApplicationURI SAN err = %v, want %s", err, BadCertificateURIInvalid)
+	}
+
+	uriCert, uriTrust := makeSelfSigned(t, "urn:rcd:server")
+	if err := ValidateCertificateWithApplicationURI([]*x509.Certificate{uriCert}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, "localhost", "urn:rcd:other", uriTrust, "", "", "", "", false, false, false, true); err != BadCertificateURIInvalid {
+		t.Fatalf("mismatched ApplicationURI SAN err = %v, want %s", err, BadCertificateURIInvalid)
+	}
+	if err := ValidateCertificateWithApplicationURI([]*x509.Certificate{uriCert}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, "localhost", "urn:rcd:server", uriTrust, "", "", "", "", false, false, false, true); err != nil {
+		t.Fatalf("matching ApplicationURI SAN err = %v, want nil", err)
+	}
 }
 
 func TestWriteExpandedNodeIDPreservesFlagsForNilNodeID(t *testing.T) {

@@ -3,6 +3,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -39,6 +41,10 @@ func (c *failingWriteConn) Close() error {
 	return nil
 }
 
+func (c *failingWriteConn) SetDeadline(time.Time) error      { return nil }
+func (c *failingWriteConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *failingWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
 type chunkedReaderConn struct {
 	net.Conn
 	r      io.Reader
@@ -53,6 +59,10 @@ func (c *chunkedReaderConn) Close() error {
 	c.closed.Store(true)
 	return nil
 }
+
+func (c *chunkedReaderConn) SetDeadline(time.Time) error      { return nil }
+func (c *chunkedReaderConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *chunkedReaderConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestNewClientSecureChannelNonRSACertDoesNotPanic(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -100,7 +110,7 @@ func TestClientSecureChannelCloseAlwaysClosesConnOnError(t *testing.T) {
 	)
 	ch.conn = conn
 	ch.securityPolicy = new(ua.SecurityPolicyNone)
-	ch.pendingResponseCh = make(chan *ua.ServiceOperation, 4)
+	ch.pendingResponses = make(map[uint32]*ua.ServiceOperation)
 	ch.closed = make(chan struct{})
 
 	err := ch.Close(context.Background())
@@ -196,4 +206,159 @@ func TestClientSecureChannelTokenAndClosingConcurrency(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestClientSecureChannelPendingCleanupClosedAndNamespaceLockOrder(t *testing.T) {
+	// 1. Closed channel returns immediately without deadlocking even across >32 calls.
+	closedCh := newClientSecureChannel(
+		ua.ApplicationDescription{}, nil, nil,
+		"opc.tcp://127.0.0.1:4840",
+		ua.SecurityPolicyURINone,
+		ua.MessageSecurityModeNone,
+		nil,
+		1000, "", "", "", "", "",
+		true, true, true, true,
+		1000, 0, 60000, 65536, 65536, 16, false,
+	)
+	closedCh.securityPolicy = new(ua.SecurityPolicyNone)
+	closedCh.pendingResponses = make(map[uint32]*ua.ServiceOperation)
+	closedCh.closed = make(chan struct{})
+	close(closedCh.closed)
+	for i := 0; i < 64; i++ {
+		if _, err := closedCh.Request(context.Background(), &ua.ReadRequest{}); err != ua.BadSecureChannelClosed {
+			t.Fatalf("Request on closed channel err = %v, want %s", err, ua.BadSecureChannelClosed)
+		}
+	}
+
+	// 2. Timeout cleans up pendingResponses map entry without leaking.
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, err := serverConn.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	ch := newClientSecureChannel(
+		ua.ApplicationDescription{}, nil, nil,
+		"opc.tcp://127.0.0.1:4840",
+		ua.SecurityPolicyURINone,
+		ua.MessageSecurityModeNone,
+		nil,
+		1000, "", "", "", "", "",
+		true, true, true, true,
+		50, 0, 60000, 65536, 65536, 16, false,
+	)
+	ch.conn = clientConn
+	ch.securityPolicy = new(ua.SecurityPolicyNone)
+	ch.pendingResponses = make(map[uint32]*ua.ServiceOperation)
+	ch.closed = make(chan struct{})
+	ch.tokenID = 1
+	ch.channelID = 1
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := ch.Request(ctx, &ua.ReadRequest{}); err != ua.BadRequestTimeout {
+		t.Fatalf("timed-out Request err = %v, want %s", err, ua.BadRequestTimeout)
+	}
+	ch.pendingMu.Lock()
+	leaked := len(ch.pendingResponses)
+	ch.pendingMu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("pendingResponses leaked %d entries after timeout", leaked)
+	}
+
+	// 3. NamespaceURIs/ServerURIs do not invert lock with ch.Lock() (Close).
+	ch.Lock()
+	done := make(chan struct{})
+	go func() {
+		_ = ch.NamespaceURIs()
+		_ = ch.ServerURIs()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		ch.Unlock()
+		t.Fatal("NamespaceURIs blocked while channel Lock was held")
+	}
+	ch.Unlock()
+
+	// 4. expectResponse safely returns BadUnknownResponse on mismatched type without panicking.
+	if _, err := expectResponse[*ua.ReadResponse](&ua.WriteResponse{}, nil); err != ua.BadUnknownResponse {
+		t.Fatalf("expectResponse mismatch err = %v, want %s", err, ua.BadUnknownResponse)
+	}
+}
+
+func TestClientSecureChannelReadResponseCommitsKeysOnlyAfterHMAC(t *testing.T) {
+	policy := new(ua.SecurityPolicyBasic256Sha256)
+	ch := newClientSecureChannel(
+		ua.ApplicationDescription{}, nil, nil,
+		"opc.tcp://127.0.0.1:4840",
+		ua.SecurityPolicyURIBasic256Sha256,
+		ua.MessageSecurityModeSignAndEncrypt,
+		nil,
+		1000, "", "", "", "", "",
+		true, true, true, true,
+		1000, 0, 60000, 65536, 65536, 16, false,
+	)
+	ch.securityPolicy = policy
+	ch.channelID = 7
+	ch.tokenID = 2
+	ch.receivingTokenID = 1
+	ch.localNonce = bytes.Repeat([]byte{0x11}, 32)
+	ch.remoteNonce = bytes.Repeat([]byte{0x22}, 32)
+
+	// Build an encrypted response frame for tokenID=2 with a corrupted HMAC.
+	sigKeySize := policy.SymSignatureKeySize()
+	encKeySize := policy.SymEncryptionKeySize()
+	ivSize := policy.SymEncryptionBlockSize()
+	km := calculatePSHA(ch.localNonce, ch.remoteNonce, sigKeySize+encKeySize+ivSize, policy.PolicyURI())
+	signKey := km[:sigKeySize]
+	encKey := km[sigKeySize : sigKeySize+encKeySize]
+	iv := km[sigKeySize+encKeySize:]
+	mac := policy.SymHMACFactory(signKey)
+	block, err := aes.NewCipher(encKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	benc := ua.NewBinaryEncoder(&body, ua.NewEncodingContext())
+	_ = benc.WriteNodeID(ua.ObjectIDReadResponseEncodingDefaultBinary)
+	_ = benc.Encode(&ua.ReadResponse{})
+
+	sigSize := policy.SymSignatureSize()
+	unpadded := sequenceHeaderSize + body.Len() + 1 + sigSize
+	padSize := (ivSize - (unpadded % ivSize)) % ivSize
+	chunkSize := 16 + unpadded + padSize
+	var frame bytes.Buffer
+	fenc := ua.NewBinaryEncoder(&frame, ua.NewEncodingContext())
+	_ = fenc.WriteUInt32(ua.MessageTypeFinal)
+	_ = fenc.WriteUInt32(uint32(chunkSize))
+	_ = fenc.WriteUInt32(ch.channelID)
+	_ = fenc.WriteUInt32(2)
+	_ = fenc.WriteUInt32(1)
+	_ = fenc.WriteUInt32(1)
+	_, _ = frame.Write(body.Bytes())
+	for i := 0; i <= padSize; i++ {
+		_ = fenc.WriteByte(byte(padSize))
+	}
+	raw := frame.Bytes()
+	mac.Reset()
+	_, _ = mac.Write(raw)
+	sig := mac.Sum(nil)
+	sig[0] ^= 0xFF
+	raw = append(raw, sig...)
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(raw[16:], raw[16:])
+
+	ch.conn = &chunkedReaderConn{r: bytes.NewReader(raw)}
+	if _, status := ch.readResponse(); status != ua.BadSecurityChecksFailed {
+		t.Fatalf("readResponse(corrupt HMAC) status = %s, want %s", status, ua.BadSecurityChecksFailed)
+	}
+	if ch.receivingTokenID != 1 {
+		t.Fatalf("receivingTokenID mutated to %d before HMAC verification", ch.receivingTokenID)
+	}
 }

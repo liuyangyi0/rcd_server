@@ -13,12 +13,19 @@ import (
 // redundancyService owns policies and qualification/alarm state. Evaluations
 // are detached copies: cache scans, route transactions and persistence never
 // run under mu. Runtime still coordinates their external effects with configMu.
+type persistedDifferenceAlarm struct {
+	known   bool
+	active  bool
+	message string
+}
+
 type redundancyService struct {
-	mu       sync.RWMutex
-	sequence uint64
-	policies map[string]domain.RedundancyPolicy
-	states   map[string]*redundancyState
-	versions map[string]uint64
+	mu              sync.RWMutex
+	sequence        uint64
+	policies        map[string]domain.RedundancyPolicy
+	states          map[string]*redundancyState
+	versions        map[string]uint64
+	persistedAlarms map[string]persistedDifferenceAlarm
 }
 
 // A working copy, not a pointer into the service's mutable state.
@@ -61,7 +68,12 @@ func cloneRedundancyView(v domain.RedundancyView) domain.RedundancyView {
 }
 
 func newRedundancyService(policies []domain.RedundancyPolicy) *redundancyService {
-	s := &redundancyService{policies: map[string]domain.RedundancyPolicy{}, states: map[string]*redundancyState{}, versions: map[string]uint64{}}
+	s := &redundancyService{
+		policies:        map[string]domain.RedundancyPolicy{},
+		states:          map[string]*redundancyState{},
+		versions:        map[string]uint64{},
+		persistedAlarms: map[string]persistedDifferenceAlarm{},
+	}
 	for _, p := range policies {
 		s.policies[p.GroupID] = p.Clone()
 	}
@@ -116,8 +128,54 @@ func (s *redundancyService) restoreAlarm(id, message string) {
 	state.alarmKnown, state.alarmActive, state.alarmMessage = true, true, message
 	state.view.DifferenceAlarmActive, state.view.ComparisonState = true, "Unknown"
 	s.states[id] = state
+	s.persistedAlarms[id] = persistedDifferenceAlarm{known: true, active: true, message: message}
 	s.sequence++
 	s.versions[id] = s.sequence
+}
+
+func (s *redundancyService) currentVersion(id string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.versions[id]
+}
+
+func (s *redundancyService) needsAlarmPersist(id string, active bool, message string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	a := s.persistedAlarms[id]
+	return !(a.known && a.active == active && (!active || a.message == message))
+}
+
+func (s *redundancyService) recordAlarmPersisted(id string, active bool, message string, remove bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if remove {
+		delete(s.policies, id)
+		delete(s.states, id)
+		delete(s.versions, id)
+		delete(s.persistedAlarms, id)
+		return
+	}
+	s.persistedAlarms[id] = persistedDifferenceAlarm{known: true, active: active, message: message}
+	if state := s.states[id]; state != nil {
+		next := state.clone()
+		next.alarmKnown, next.alarmActive, next.alarmMessage = true, active, message
+		next.view.DifferenceAlarmActive = active
+		if strings.HasPrefix(next.view.LastError, "告警保存失败") {
+			next.view.LastError = ""
+		}
+		s.states[id] = next
+	}
+}
+
+func (s *redundancyService) recordAlarmError(id, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state := s.states[id]; state != nil {
+		next := state.clone()
+		next.view.LastError = message
+		s.states[id] = next
+	}
 }
 
 func (s *redundancyService) view(id string) domain.RedundancyView {
@@ -182,7 +240,12 @@ func (s *redundancyService) commit(id string, version uint64, state *redundancyS
 	if version == 0 || s.versions[id] != version {
 		return false
 	}
-	s.states[id] = state.clone()
+	next := state.clone()
+	if alarm := s.persistedAlarms[id]; alarm.known {
+		next.alarmKnown, next.alarmActive, next.alarmMessage = true, alarm.active, alarm.message
+		next.view.DifferenceAlarmActive = alarm.active
+	}
+	s.states[id] = next
 	s.sequence++
 	s.versions[id] = s.sequence
 	return true
@@ -194,6 +257,7 @@ func (s *redundancyService) remove(id string) {
 	delete(s.policies, id)
 	delete(s.states, id)
 	delete(s.versions, id)
+	delete(s.persistedAlarms, id)
 }
 
 func (s *redundancyState) observe(id, identity string, healthy bool, reason string, now time.Time) {

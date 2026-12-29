@@ -10,12 +10,37 @@ import (
 	"time"
 )
 
-func verifyGateway(ctx context.Context, client *gopcua.Client, expected string) error {
+type gatewayIdentityClient interface {
+	Namespaces() []string
+	Read(context.Context, *gu.ReadRequest) (*gu.ReadResponse, error)
+	Call(context.Context, *gu.CallMethodRequest) (*gu.CallMethodResult, error)
+}
+
+func verifyGateway(ctx context.Context, client gatewayIdentityClient, expected string) error {
 	ns, ok := namespaceIndex(client.Namespaces())[domain.OperationsNamespaceURI]
 	if !ok {
 		return fmt.Errorf("来源未提供稳定身份接口")
 	}
-	response, err := client.Call(ctx, &gu.CallMethodRequest{ObjectID: gu.NewStringNodeID(ns, "Operations"), MethodID: gu.NewStringNodeID(ns, "Operations/Execute"), InputArguments: []*gu.Variant{gu.MustVariant(`{"action":"command_tracking_status"}`)}})
+	payload := `{"action":"command_tracking_status"}`
+	if capResp, capErr := client.Read(ctx, &gu.ReadRequest{
+		NodesToRead: []*gu.ReadValueID{{NodeID: gu.NewStringNodeID(ns, "Operations/Capabilities"), AttributeID: gu.AttributeIDValue}},
+	}); capErr == nil && capResp != nil && len(capResp.Results) == 1 && capResp.Results[0] != nil && capResp.Results[0].Status == gu.StatusOK && capResp.Results[0].Value != nil {
+		if rawCap, ok := capResp.Results[0].Value.Value().(string); ok && len(rawCap) <= 16384 {
+			var capabilities struct {
+				SchemaVersion int      `json:"schema_version"`
+				Features      []string `json:"features"`
+			}
+			if json.Unmarshal([]byte(rawCap), &capabilities) == nil && capabilities.SchemaVersion == 1 {
+				for _, feature := range capabilities.Features {
+					if feature == "maintenance_identity_v1" {
+						payload = `{"action":"maintenance_identity","schema_version":1}`
+						break
+					}
+				}
+			}
+		}
+	}
+	response, err := client.Call(ctx, &gu.CallMethodRequest{ObjectID: gu.NewStringNodeID(ns, "Operations"), MethodID: gu.NewStringNodeID(ns, "Operations/Execute"), InputArguments: []*gu.Variant{gu.MustVariant(payload)}})
 	if err != nil {
 		return err
 	}

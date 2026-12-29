@@ -7,8 +7,47 @@ import (
 	"rcd_manager/internal/domain"
 	"rcd_manager/internal/opc"
 	"strings"
+	"sync"
 	"time"
 )
+
+type redundancyAlarmRequest struct {
+	policy      domain.RedundancyPolicy
+	active      bool
+	message     string
+	removeGroup bool
+}
+
+type redundancyAlarmQueue struct {
+	mu      sync.Mutex
+	pending map[string]redundancyAlarmRequest
+	wake    chan struct{}
+}
+
+func newRedundancyAlarmQueue() *redundancyAlarmQueue {
+	return &redundancyAlarmQueue{pending: map[string]redundancyAlarmRequest{}, wake: make(chan struct{}, 1)}
+}
+
+func (q *redundancyAlarmQueue) enqueue(groupID string, req redundancyAlarmRequest) {
+	q.mu.Lock()
+	q.pending[groupID] = req
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (q *redundancyAlarmQueue) takeAll() map[string]redundancyAlarmRequest {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.pending) == 0 {
+		return nil
+	}
+	out := q.pending
+	q.pending = map[string]redundancyAlarmRequest{}
+	return out
+}
 
 func validateRedundancyImport(policies []domain.RedundancyPolicy, groups []domain.Group, sources []domain.Source) ([]domain.RedundancyPolicy, error) {
 	out := make([]domain.RedundancyPolicy, 0, len(policies))
@@ -160,23 +199,33 @@ func rawRedundancyPoint(p indexedPoint) bool {
 	return !p.Node.Retired && !p.Node.Writable && p.Node.Class == domain.NodeClassVariable && p.Node.ValueRank == -1 && p.Node.Kind != "command" && p.Node.Kind != "calculation" && p.Node.Kind != "manager_calculation"
 }
 
-// configMu serializes policy changes, manual selection, command dispatch and
-// defaults with the decisions below. Cache/status readers retain their own locks.
+// redundancyTick snapshots topology/policies under a short read lock, performs
+// all point health and comparison scans outside configMu, acquires configMu.Lock
+// only when an actual automatic route switch is needed, and persists difference
+// alarms asynchronously when workers are running.
 func (r *Runtime) redundancyTick(ctx context.Context, now time.Time) {
-	r.configMu.Lock()
-	defer r.configMu.Unlock()
+	r.redundancyTickMu.Lock()
+	defer r.redundancyTickMu.Unlock()
+	r.configMu.RLock()
 	if r.closing.Load() {
+		r.configMu.RUnlock()
 		return
 	}
 	groups := r.routes.Groups()
 	sources := r.routes.Sources()
+	policies := make(map[string]domain.RedundancyPolicy, len(groups))
+	for _, group := range groups {
+		policies[group.ID] = r.redundancyPolicyLocked(group.ID)
+	}
 	r.mu.RLock()
 	index := r.index
 	statuses := cloneStatuses(r.statuses)
 	r.mu.RUnlock()
+	r.configMu.RUnlock()
+
 	active := map[string]bool{}
 	for _, group := range groups {
-		p := r.redundancyPolicyLocked(group.ID)
+		p := policies[group.ID]
 		if !p.Enabled && !p.CompareEnabled && !r.redundancy.hasState(group.ID) && p.Revision == 1 {
 			continue
 		}
@@ -189,8 +238,11 @@ func (r *Runtime) redundancyTick(ctx context.Context, now time.Time) {
 		if !p.Enabled && !p.CompareEnabled {
 			s.health = map[string]domain.SourceHealth{}
 			s.identity = map[string]string{}
-			r.compareGroupLocked(ctx, group.ID, p, s, index, statuses, now)
+			update := r.compareGroup(group.ID, p, s, index, statuses, now)
 			r.redundancy.commit(group.ID, version, s)
+			if update != nil {
+				r.dispatchDifferenceAlarm(ctx, p, update.active, update.message, false)
+			}
 			continue
 		}
 		currentMembers := map[string]bool{}
@@ -204,24 +256,45 @@ func (r *Runtime) redundancyTick(ctx context.Context, now time.Time) {
 			s.observe(source.ID, identity, healthy, reason, now)
 		}
 		s.retainMembers(currentMembers)
-		if p.Enabled {
-			r.automaticRoutesLocked(ctx, group, p, s, now)
+		if p.Enabled && r.automaticSwitchNeeded(group, p, s, now) {
+			r.configMu.Lock()
+			if !r.closing.Load() && r.redundancy.currentVersion(group.ID) == version {
+				if currentGroup, exists := groupByID(r.routes.Groups(), group.ID); exists {
+					currentPolicy := r.redundancyPolicyLocked(group.ID)
+					if currentPolicy.Enabled {
+						r.automaticRoutesLocked(ctx, currentGroup, currentPolicy, s, now)
+					}
+				}
+			}
+			r.configMu.Unlock()
 		}
-		r.compareGroupLocked(ctx, group.ID, p, s, index, statuses, now)
+		update := r.compareGroup(group.ID, p, s, index, statuses, now)
 		r.redundancy.commit(group.ID, version, s)
+		if update != nil {
+			r.dispatchDifferenceAlarm(ctx, p, update.active, update.message, false)
+		}
 	}
 	for _, id := range r.redundancy.stateIDs() {
 		if !active[id] {
-			s, version := r.redundancy.begin(id)
-			s.view.LastError = ""
-			r.persistDifferenceAlarm(ctx, domain.DefaultRedundancyPolicy(id), s, false, "分组已删除")
-			if s.view.LastError == "" {
-				r.redundancy.remove(id)
-			} else {
-				r.redundancy.commit(id, version, s)
-			}
+			r.dispatchDifferenceAlarm(ctx, domain.DefaultRedundancyPolicy(id), false, "分组已删除", true)
 		}
 	}
+}
+
+func (r *Runtime) automaticSwitchNeeded(group domain.Group, p domain.RedundancyPolicy, s *redundancyState, now time.Time) bool {
+	selection := s.automaticSelection(p, r.routes.PendingCount(group.ID) > 0, now)
+	if selection.target == "" {
+		return false
+	}
+	if p.DefaultAutomatic && selection.shouldSwitch(group.DefaultSourceID) {
+		return true
+	}
+	for _, session := range r.routes.Sessions() {
+		if route, ok := session.Routes[group.ID]; ok && route.Automatic && selection.shouldSwitch(route.SourceID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runtime) redundancyHealth(source domain.Source, group string, index *catalogIndex, status opc.LowerStatus) (bool, string) {
@@ -325,9 +398,9 @@ func (r *Runtime) automaticRoutesLocked(ctx context.Context, group domain.Group,
 	}
 }
 
-func (r *Runtime) compareGroupLocked(ctx context.Context, group string, p domain.RedundancyPolicy, s *redundancyState, index *catalogIndex, statuses map[string]opc.LowerStatus, now time.Time) {
+func (r *Runtime) compareGroup(group string, p domain.RedundancyPolicy, s *redundancyState, index *catalogIndex, statuses map[string]opc.LowerStatus, now time.Time) *differenceAlarmUpdate {
 	identity := fmt.Sprintf("%d/%p/%d/%d", p.Revision, index, statuses[p.LeftSourceID].Epoch, statuses[p.RightSourceID].Epoch)
-	update := s.compare(p, index != nil, identity, now, func(yield func(string, domain.Sample, domain.Sample, bool)) {
+	return s.compare(p, index != nil, identity, now, func(yield func(string, domain.Sample, domain.Sample, bool)) {
 		for _, point := range index.groupPoints[group] {
 			if !rawRedundancyPoint(point) {
 				continue
@@ -338,24 +411,62 @@ func (r *Runtime) compareGroupLocked(ctx context.Context, group string, p domain
 			yield(point.Node.Key.Identifier, a, b, current)
 		}
 	})
-	if update != nil {
-		r.persistDifferenceAlarm(ctx, p, s, update.active, update.message)
+}
+
+func (r *Runtime) dispatchDifferenceAlarm(ctx context.Context, p domain.RedundancyPolicy, active bool, message string, removeGroup bool) {
+	if !removeGroup && !r.redundancy.needsAlarmPersist(p.GroupID, active, message) {
+		return
+	}
+	req := redundancyAlarmRequest{policy: p, active: active, message: message, removeGroup: removeGroup}
+	if r.running.Load() && r.redundancyAlarms != nil {
+		r.redundancyAlarms.enqueue(p.GroupID, req)
+		return
+	}
+	r.flushDifferenceAlarm(ctx, req)
+}
+
+func (r *Runtime) flushDifferenceAlarm(ctx context.Context, req redundancyAlarmRequest) {
+	if !req.removeGroup && !r.redundancy.needsAlarmPersist(req.policy.GroupID, req.active, req.message) {
+		return
+	}
+	_, changed, err := r.repo.ReconcileAlarm(ctx, "", req.policy.DifferenceKind(), domain.AlarmSeverityWarning, req.message, req.active)
+	if err != nil {
+		// Leave persistedAlarms unchanged so the next 1s redundancy tick retries
+		// without spinning the alarm worker in a tight loop.
+		r.redundancy.recordAlarmError(req.policy.GroupID, "告警保存失败，将重试："+err.Error())
+		return
+	}
+	r.redundancy.recordAlarmPersisted(req.policy.GroupID, req.active, req.message, req.removeGroup)
+	if changed {
+		r.broker.Publish(api.Event{Type: "alarm.changed", Data: map[string]string{"group_id": req.policy.GroupID}})
 	}
 }
-func (r *Runtime) persistDifferenceAlarm(ctx context.Context, p domain.RedundancyPolicy, s *redundancyState, active bool, message string) {
-	if s.alarmKnown && s.alarmActive == active && (!active || s.alarmMessage == message) {
+
+func (r *Runtime) redundancyAlarmWorker() {
+	defer r.wg.Done()
+	r.mu.RLock()
+	ctx := r.runContext
+	r.mu.RUnlock()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.redundancyAlarms.wake:
+		}
+		r.drainRedundancyAlarms(ctx)
+	}
+}
+
+func (r *Runtime) drainRedundancyAlarms(ctx context.Context) {
+	if r.redundancyAlarms == nil {
 		return
 	}
-	_, changed, err := r.repo.ReconcileAlarm(ctx, "", p.DifferenceKind(), domain.AlarmSeverityWarning, message, active)
-	if err != nil {
-		s.view.LastError = "告警保存失败，将重试：" + err.Error()
-		return
-	}
-	s.alarmKnown = true
-	s.alarmActive = active
-	s.alarmMessage = message
-	s.view.DifferenceAlarmActive = active
-	if changed {
-		r.broker.Publish(api.Event{Type: "alarm.changed", Data: map[string]string{"group_id": p.GroupID}})
+	for _, req := range r.redundancyAlarms.takeAll() {
+		if ctx.Err() != nil {
+			return
+		}
+		flushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		r.flushDifferenceAlarm(flushCtx, req)
+		cancel()
 	}
 }

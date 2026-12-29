@@ -469,6 +469,10 @@ func (s *Supervisor) resolveRecorded(req domain.ProcessActionRequest) (domain.Pr
 	snap := s.snapshotLocked()
 	item.Operation.Snapshot = &snap
 	if err := s.persistLocked(); err != nil {
+		item.Operation.State, item.Operation.ErrorCode = "unknown", "persistence_failed"
+		item.Operation.Error = "未确认作业封存失败"
+		snap = s.snapshotLocked()
+		item.Operation.Snapshot = &snap
 		return domain.ProcessOperation{}, &domain.OperationError{Code: "persistence_failed", Message: "未确认作业封存失败"}
 	}
 	return cloneOperation(item.Operation), nil

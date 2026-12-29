@@ -2028,7 +2028,9 @@ func TestBrowseNextShortContinuationPointAndWorkerPoolPanicRecovery(t *testing.T
 		objID := ua.NewNodeIDString(2, "panic-obj")
 		methodID := ua.NewNodeIDString(2, "panic-method")
 		objNode := NewObjectNode(srv, objID, ua.NewQualifiedName(2, "panic-obj"), ua.NewLocalizedText("obj", ""), ua.LocalizedText{}, nil, nil, 0)
-		methodNode := NewMethodNode(srv, methodID, ua.NewQualifiedName(2, "panic-method"), ua.NewLocalizedText("m", ""), ua.LocalizedText{}, nil, nil, true)
+		methodNode := NewMethodNode(srv, methodID, ua.NewQualifiedName(2, "panic-method"), ua.NewLocalizedText("m", ""), ua.LocalizedText{}, nil, []ua.Reference{
+			ua.NewReference(ua.ReferenceTypeIDHasComponent, true, ua.NewExpandedNodeID(objID)),
+		}, true)
 		methodNode.SetCallMethodHandler(func(*Session, ua.CallMethodRequest) ua.CallMethodResult {
 			panic("simulated method panic")
 		})

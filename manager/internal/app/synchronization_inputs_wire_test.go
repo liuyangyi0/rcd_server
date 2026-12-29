@@ -141,7 +141,7 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 		logs, _ := os.ReadFile(filepath.Join(root, "rust.log"))
 		t.Fatalf("timeout: %s; input=%+v; lower=%+v; catalog=%+v; rust=%s", label, sample, state, r.CatalogUnion().Conflicts, logs)
 	}
-	wait("lower discovery", func() bool { return len(r.CatalogUnion().Groups["sync"]) == 58 })
+	wait("lower discovery", func() bool { return len(r.CatalogUnion().Groups["sync"]) == 104 })
 	wait("lower subscription ready", func() bool {
 		s, ok := r.LowerStatus("rust")
 		return ok && s.Connection == adapter.ConnectionConnected && s.Session == adapter.SessionActive && s.Subscription == adapter.SubscriptionActive
@@ -195,7 +195,14 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 		}
 		names = append(names, name)
 		if node.DataType == domain.DataTypeUInt32 {
-			values[name] = uint32(7)
+			switch {
+			case strings.HasSuffix(name, ".Fire_01"):
+				values[name] = uint32(0x85000600)
+			case strings.HasSuffix(name, ".Fire"):
+				values[name] = uint32(10)
+			default:
+				values[name] = uint32(7)
+			}
 		} else {
 			length := 8
 			if strings.HasSuffix(name, ".HW") {
@@ -205,13 +212,13 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	if len(names) != 39 {
+	if len(names) != 74 {
 		t.Fatalf("input count=%d", len(names))
 	}
 	for _, name := range names[:len(names)-1] {
 		write(name, values[name])
 	}
-	wait("incomplete", func() bool { return state()["received_inputs"] == float64(38) })
+	wait("incomplete", func() bool { return state()["received_inputs"] == float64(73) })
 	if state()["snapshot_fresh"] != false {
 		t.Fatal("incomplete producer input was reported fresh")
 	}
@@ -227,43 +234,72 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 		t.Fatalf("transmit policy defaults not forwarded: %+v", status)
 	}
 	name := "DATA.Header.detectorTemp3"
-	// A client supplies one enum, not five raw bytes. Readback proves the
-	// selected lower accepted its typed value through the manager.
+	// A client supplies Fire byte 0 and Fire_01 big-endian bytes 1..5 separately.
+	// Readback proves the selected lower accepted both typed UInt32 values through the manager.
 	fireName := "DATA.Buildings.11UBE.Fire"
-	write(fireName, uint32(2))
-	wait("fire enum forwarded", func() bool { v := read(fireName); return v.Value != nil && v.Value.Value() == uint32(2) })
+	fireExtraName := "DATA.Buildings.11UBE.Fire_01"
+	write(fireName, uint32(1))
+	wait("fire byte 0 forwarded", func() bool { v := read(fireName); return v.Value != nil && v.Value.Value() == uint32(1) })
+	write(fireExtraName, uint32(0xC8000700))
+	wait("fire_01 big-endian forwarded", func() bool {
+		v := read(fireExtraName)
+		return v.Value != nil && v.Value.Value() == uint32(0xC8000700)
+	})
 	notifications := make(chan *opcua.PublishNotificationData, 16)
 	subscription, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 50 * time.Millisecond}, notifications)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer subscription.Cancel(context.Background())
-	item := opcua.NewMonitoredItemCreateRequestWithDefaults(ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireName})), ua.AttributeIDValue, 1)
-	monitored, err := subscription.Monitor(ctx, ua.TimestampsToReturnBoth, item)
-	if err != nil || len(monitored.Results) != 1 || monitored.Results[0].StatusCode != ua.StatusOK {
+	items := []*ua.MonitoredItemCreateRequest{
+		opcua.NewMonitoredItemCreateRequestWithDefaults(ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireName})), ua.AttributeIDValue, 1),
+		opcua.NewMonitoredItemCreateRequestWithDefaults(ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireExtraName})), ua.AttributeIDValue, 2),
+	}
+	monitored, err := subscription.Monitor(ctx, ua.TimestampsToReturnBoth, items...)
+	if err != nil || len(monitored.Results) != 2 || monitored.Results[0].StatusCode != ua.StatusOK || monitored.Results[1].StatusCode != ua.StatusOK {
 		t.Fatal("underscore subscription rejected", monitored, err)
 	}
-	select {
-	case notice := <-notifications:
-		if notice.Error != nil {
-			t.Fatal(notice.Error)
+	seen := map[uint32]any{}
+	subTimer := time.NewTimer(5 * time.Second)
+	defer subTimer.Stop()
+	for len(seen) < 2 {
+		select {
+		case notice := <-notifications:
+			if notice.Error != nil {
+				t.Fatal(notice.Error)
+			}
+			change, ok := notice.Value.(*ua.DataChangeNotification)
+			if !ok {
+				t.Fatalf("wrong underscore subscription sample: %+v", notice)
+			}
+			for _, item := range change.MonitoredItems {
+				if item != nil && item.Value != nil && item.Value.Value != nil {
+					seen[item.ClientHandle] = item.Value.Value.Value()
+				}
+			}
+		case <-subTimer.C:
+			t.Fatalf("underscore subscription timed out: seen=%+v", seen)
 		}
-		change, ok := notice.Value.(*ua.DataChangeNotification)
-		if !ok || len(change.MonitoredItems) != 1 || change.MonitoredItems[0].Value.Value.Value() != uint32(2) {
-			t.Fatalf("wrong underscore subscription sample: %+v", notice)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("underscore subscription timed out")
 	}
-	for _, invalid := range []any{uint32(0), uint32(9), "2"} {
+	if seen[1] != uint32(1) || seen[2] != uint32(0xC8000700) {
+		t.Fatalf("wrong underscore subscription sample: %+v", seen)
+	}
+	for _, invalid := range []any{uint32(256), "10"} {
 		out, err := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireName})), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(invalid)}}}})
 		if err != nil || out == nil || len(out.Results) != 1 || out.Results[0] == ua.StatusOK {
 			t.Fatalf("invalid Fire accepted: %+v %v", out, err)
 		}
 	}
-	description, err := client.Read(ctx, &ua.ReadRequest{NodesToRead: []*ua.ReadValueID{{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireName})), AttributeID: ua.AttributeIDDescription}}})
-	if err != nil || len(description.Results) != 1 || description.Results[0].Value == nil || !strings.Contains(fmt.Sprint(description.Results[0].Value.Value()), "2=红色报警") {
-		t.Fatal("manager lost enum description", description, err)
+	out, err := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireExtraName})), AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant("85000600")}}}})
+	if err != nil || out == nil || len(out.Results) != 1 || out.Results[0] == ua.StatusOK {
+		t.Fatalf("invalid Fire_01 accepted: %+v %v", out, err)
+	}
+	description, err := client.Read(ctx, &ua.ReadRequest{NodesToRead: []*ua.ReadValueID{
+		{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireName})), AttributeID: ua.AttributeIDDescription},
+		{NodeID: ua.NewStringNodeID(2, domain.PublishedIdentifier(domain.NodeKey{NamespaceURI: adapter.BusinessNamespaceURI, Identifier: fireExtraName})), AttributeID: ua.AttributeIDDescription},
+	}})
+	if err != nil || len(description.Results) != 2 || description.Results[0].Value == nil || !strings.Contains(fmt.Sprint(description.Results[0].Value.Value()), "10(0x0A)=正常") || description.Results[1].Value == nil || !strings.Contains(fmt.Sprint(description.Results[1].Value.Value()), "0x85000600") {
+		t.Fatal("manager lost Fire/Fire_01 description", description, err)
 	}
 	write(name, uint32(42))
 	wait("changed input", func() bool {
@@ -272,18 +308,21 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 		// coalesce. Preserve that bit; it does not make the newest value Bad.
 		return uint32(v.Status)&0xC0000000 == 0 && v.Value != nil && v.Value.Value() == uint32(42)
 	})
-	wait("changed input accepted", func() bool { return state()["revision"] == float64(41) })
+	wait("changed input accepted", func() bool { return state()["revision"] == float64(77) })
 	time.Sleep(5 * time.Second)
 	write(name, uint32(42))
 	// Status/Value subscriptions need not notify timestamp-only changes. The lower's revision proves acceptance.
-	wait("equal write refresh", func() bool { return state()["revision"] == float64(42) })
+	wait("equal write refresh", func() bool { return state()["revision"] == float64(78) })
 	// Let the previous 15-second deadline pass without updating the other fields.
 	time.Sleep(11 * time.Second)
-	if status := state(); status["revision"] != float64(42) || status["snapshot_fresh"] != true || status["stale_inputs"] != float64(0) || status["filled_inputs"] != float64(0) || status["send_ready"] != true {
+	if status := state(); status["revision"] != float64(78) || status["snapshot_fresh"] != true || status["stale_inputs"] != float64(0) || status["filled_inputs"] != float64(0) || status["send_ready"] != true {
 		t.Fatalf("accepted fields must remain ready without recurring writes: %+v", status)
 	}
-	if v := read(fireName); uint32(v.Status)&0xC0000000 != 0 || v.Value == nil || v.Value.Value() != uint32(2) {
+	if v := read(fireName); uint32(v.Status)&0xC0000000 != 0 || v.Value == nil || v.Value.Value() != uint32(1) {
 		t.Fatalf("retained Fire input changed without a write: %+v", v)
+	}
+	if v := read(fireExtraName); uint32(v.Status)&0xC0000000 != 0 || v.Value == nil || v.Value.Value() != uint32(0xC8000700) {
+		t.Fatalf("retained Fire_01 input changed without a write: %+v", v)
 	}
 	var batch []*ua.WriteValue
 	for _, name := range names {
@@ -298,7 +337,7 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 			t.Fatalf("parallel batch rejected: %v", status)
 		}
 	}
-	wait("fresh recovery", func() bool { return state()["snapshot_fresh"] == true && state()["revision"] == float64(81) })
+	wait("fresh recovery", func() bool { return state()["snapshot_fresh"] == true && state()["revision"] == float64(152) })
 	// One OPC Write commits every field atomically; invalid/conflicting retries
 	// must preserve the accepted snapshot. This uses no serial worker.
 	request, e := json.Marshal(map[string]any{"revision": state()["revision"], "fields": values})
@@ -327,5 +366,5 @@ func TestSynchronizationInputsThroughManagerToRust(t *testing.T) {
 	if r.routes.TotalPending() != 0 {
 		t.Fatal("data writes leaked command reservations")
 	}
-	t.Log("client -> manager -> Rust: 39 original-name inputs, Fire enum, input retention beyond the old deadline and default fill policy, equal-value refresh, atomic recovery; no serial worker or hardware")
+	t.Log("client -> manager -> Rust: 74 original-name inputs, Fire/Fire_01 5-byte split, input retention beyond the old deadline and default fill policy, equal-value refresh, atomic recovery; no serial worker or hardware")
 }

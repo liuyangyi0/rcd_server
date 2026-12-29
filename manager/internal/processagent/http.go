@@ -185,17 +185,18 @@ func (s *Supervisor) Handler() http.Handler {
 		if s.cfg.RemoteManagers != "" {
 			host, _, err := net.SplitHostPort(r.RemoteAddr)
 			ip := net.ParseIP(host)
-			allowed := err == nil && ip != nil && ip.IsLoopback()
+			loopback := err == nil && ip != nil && ip.IsLoopback()
+			allowed := loopback
 			for _, value := range strings.Split(s.cfg.RemoteManagers, ",") {
 				if ip != nil && ip.Equal(net.ParseIP(strings.TrimSpace(value))) {
 					allowed = true
 				}
 			}
 			if !allowed {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "manager address is not allowed"})
+				writeError(w, &domain.OperationError{Code: "forbidden", Message: "manager address is not allowed"})
 				return
 			}
-			if ip != nil && !ip.IsLoopback() && r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.HasPrefix(r.URL.Path, "/api/v1/lifecycle/") {
+			if !loopback && r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.HasPrefix(r.URL.Path, "/api/v1/lifecycle/") {
 				writeError(w, maintenanceError("unsupported", "远程写入只允许安全生命周期接口；发布接口仅供本机使用"))
 				return
 			}
@@ -257,6 +258,8 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 	code := http.StatusInternalServerError
 	switch value.Code {
+	case "forbidden":
+		code = http.StatusForbidden
 	case "conflict", "busy":
 		code = http.StatusConflict
 	case "not_found":
@@ -298,6 +301,10 @@ func Run(ctx context.Context, cfg Config) error {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	s.logger.Info("process agent listening", "instance_id", cfg.InstanceID, "listen", listener.Addr().String(), "restart_policy", cfg.RestartPolicy)
+	if cfg.RemoteManagers == "" && !isLoopbackAddress(listener.Addr().String()) {
+		s.logger.Warn("process agent listening on non-loopback address without remote-managers allowlist; remote writes are not IP-restricted",
+			"instance_id", cfg.InstanceID, "listen", listener.Addr().String())
+	}
 	select {
 	case err := <-done:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -309,4 +316,20 @@ func Run(ctx context.Context, cfg Config) error {
 		defer cancel()
 		return server.Shutdown(shutdownCtx)
 	}
+}
+
+func isLoopbackAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

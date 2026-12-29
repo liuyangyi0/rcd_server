@@ -38,14 +38,28 @@ func (r *Runtime) startReleaseControl() (func(), error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	listener, err := net.Listen("unix", path)
+	tmpDir, err := os.MkdirTemp(r.options.DataDir, ".rc-*")
 	if err != nil {
 		return nil, err
 	}
-	if err = os.Chmod(path, 0600); err != nil {
+	defer os.RemoveAll(tmpDir)
+	tmpPath := filepath.Join(tmpDir, "s")
+	listener, err := net.Listen("unix", tmpPath)
+	if err != nil {
+		return nil, err
+	}
+	if ul, ok := listener.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	if err = os.Chmod(tmpPath, 0o600); err != nil {
 		listener.Close()
 		return nil, err
 	}
+	if err = os.Rename(tmpPath, path); err != nil {
+		listener.Close()
+		return nil, err
+	}
+	_ = os.Remove(tmpDir)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /release", func(w http.ResponseWriter, req *http.Request) {
 		v := r.releaseSnapshot()
@@ -82,5 +96,8 @@ func (r *Runtime) startReleaseControl() (func(), error) {
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
 	go server.Serve(listener)
-	return func() { server.Close() }, nil
+	return func() {
+		server.Close()
+		_ = os.Remove(path)
+	}, nil
 }

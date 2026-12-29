@@ -1,5 +1,9 @@
 [Unit]
 Description=RCD lower process agent (%i)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120s
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -11,6 +15,10 @@ ExecStart=%h/.local/bin/RcdManager agent run \
     --data-dir=${RCD_AGENT_DATA_DIR} \
     --http-listen=${RCD_AGENT_HTTP_LISTEN} \
     --ready-address=${RCD_LOWER_READY_ADDRESS} \
+    --maintenance-endpoint=${RCD_AGENT_MAINTENANCE_ENDPOINT} \
+    --gateway-instance-id=${RCD_AGENT_GATEWAY_INSTANCE_ID} \
+    --host-release-dir=${RCD_AGENT_HOST_RELEASE_DIR} \
+    --remote-managers=${RCD_AGENT_REMOTE_MANAGERS} \
     --auto-start=${RCD_AGENT_AUTO_START} \
     --restart-policy=${RCD_AGENT_RESTART_POLICY} \
     --stop-timeout=${RCD_AGENT_STOP_TIMEOUT} \

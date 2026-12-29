@@ -565,7 +565,7 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 	updatedInput.Revision = current.Revision
 	updatedInput.CreatedAt = current.CreatedAt
 	updatedInput.UpdatedAt = current.UpdatedAt
-	updatedInput.HasPassword = current.HasPassword
+	updatedInput.HasPassword = effectiveSourceHasPassword(current.HasPassword, mutation.Password)
 	if current.HasPassword && mutation.Password == nil && (current.Username != updatedInput.Username || endpointTargetChanged(current.Endpoint, updatedInput.Endpoint) || securityDowngraded(current.SecurityPolicy, current.SecurityMode, updatedInput.SecurityPolicy, updatedInput.SecurityMode)) {
 		return api.SourceView{}, &domain.FieldError{Field: "password", Message: "更换连接目标、账号或降低安全等级时请重新输入密码或明确清空"}
 	}
@@ -648,7 +648,7 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 		return api.SourceView{}, err
 	}
 	var updated domain.Source
-	if _, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
 		var persistErr error
 		if resetCatalog {
 			updated, persistErr = r.repo.UpdateSourceAndResetCatalog(ctx, updatedInput, mutation.Password, revision)
@@ -659,7 +659,8 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 			replaceSourceInPlace(candidate, updated)
 		}
 		return persistErr
-	}); err != nil {
+	})
+	if err != nil {
 		return api.SourceView{}, err
 	}
 	// RouteTable preserves the validated in-memory CatalogState when SQLite is
@@ -678,6 +679,11 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 	}
 	if resetCatalog || bindingsChanged {
 		r.mu.Lock()
+		for sourceID, catalog := range candidateCatalogs {
+			if sourceID != id && r.catalogs[sourceID].State != catalog.State {
+				r.catalogPersistence.queue(catalog)
+			}
+		}
 		r.catalogs = candidateCatalogs
 		r.index = candidateIndex
 		r.conflictCount = candidateConflictCount
@@ -703,8 +709,11 @@ func (r *Runtime) UpdateSource(ctx context.Context, id string, revision uint64, 
 			r.recordLowerStartFailure(updated, err)
 		}
 	}
+	r.emitSessionRouteChanges(routeChanges)
 	if resetCatalog || bindingsChanged {
 		refreshGroups = append(updated.GroupIDs(), r.syncCatalogStatuses()...)
+	} else if current.Enabled != updated.Enabled {
+		refreshGroups = append(refreshGroups, updated.GroupIDs()...)
 	}
 	r.reconcileAfterConfiguration()
 	r.audit(ctx, "source.update", id, updated.Revision, map[string]any{"group_id": updated.GroupID, "group_bindings": append([]domain.GroupBinding(nil), updated.GroupBindings...)})
@@ -756,9 +765,10 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 	}
 	r.stationSync.writerMu.Lock()
 	defer r.stationSync.writerMu.Unlock()
-	if _, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
+	routeChanges, err := r.routes.CommitConfiguration(oldGroups, candidate, func() error {
 		return r.repo.DeleteSource(ctx, id, revision)
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	r.stopLower(id)
@@ -776,6 +786,7 @@ func (r *Runtime) DeleteSource(ctx context.Context, id string, revision uint64) 
 	r.mu.Unlock()
 	deleted := opc.LowerStatus{SourceID: id}
 	r.persistLowerStatusTransition(deleted, deleted, true)
+	r.emitSessionRouteChanges(routeChanges)
 	refreshGroups = append(current.GroupIDs(), r.syncCatalogStatuses()...)
 	r.reconcileAfterConfiguration()
 	r.audit(ctx, "source.delete", id, revision, nil)
@@ -1127,9 +1138,28 @@ func validateSourceMutation(mutation api.SourceMutation) error {
 	if len(mutation.Username) > maxOPCUsernameLength || (mutation.Password != nil && len(*mutation.Password) > maxOPCPasswordLength) {
 		return &domain.FieldError{Field: "credentials", Message: "OPC credentials too long"}
 	}
-	policy, mode := normalizedSecurity(mutation.SecurityPolicy, mutation.SecurityMode)
+	hasPassword := mutation.Password != nil && *mutation.Password != ""
+	if err := validateSourceSecurityAndCredentials(mutation.SecurityPolicy, mutation.SecurityMode, mutation.Username, hasPassword); err != nil {
+		return err
+	}
+	return nil
+}
+
+func effectiveSourceHasPassword(currentHasPassword bool, password *string) bool {
+	if password != nil {
+		return *password != ""
+	}
+	return currentHasPassword
+}
+
+func validateSourceSecurityAndCredentials(policy, mode, username string, hasPassword bool) error {
+	policy, mode = normalizedSecurity(policy, mode)
 	if !((policy == "None" && mode == "None") || (policy == "Basic256Sha256" && mode == "SignAndEncrypt")) {
 		return &domain.FieldError{Field: "security", Message: "supported combinations are None/None and Basic256Sha256/SignAndEncrypt"}
+	}
+	username = strings.TrimSpace(username)
+	if hasPassword && username == "" {
+		return &domain.FieldError{Field: "password", Message: "password requires a non-empty username"}
 	}
 	return nil
 }
@@ -1346,6 +1376,10 @@ func (r *Runtime) SwitchGroup(ctx context.Context, groupID string, expectedRevis
 	if !ok {
 		r.configMu.Unlock()
 		return api.GroupSwitchResult{}, domain.ErrNotFound
+	}
+	if req.UpdateDefault && expectedRevision == 0 {
+		r.configMu.Unlock()
+		return api.GroupSwitchResult{}, &domain.FieldError{Field: "expected_revision", Message: "expected_revision is required when update_default is true"}
 	}
 	if expectedRevision != 0 && group.Revision != expectedRevision {
 		r.configMu.Unlock()
