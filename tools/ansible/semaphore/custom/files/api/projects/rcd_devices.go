@@ -191,7 +191,7 @@ func (c *rcdDevicesController) add(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	d, err := c.repo.AddDevice(r.Context(), rcdProject(r), b, rcdActor(r))
+	d, err := c.repo.AddStandaloneDevice(r.Context(), rcdProject(r), b, rcdActor(r))
 	if err != nil {
 		deviceError(w, err)
 		return

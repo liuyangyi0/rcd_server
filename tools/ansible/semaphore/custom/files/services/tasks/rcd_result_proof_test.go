@@ -194,6 +194,17 @@ func TestRCDRecoveryProofPreservesStoppedStateAndUsesComponentReadiness(t *testi
 	if !confirmedRCDRecovery(op, op.Targets[0], r) {
 		t.Fatal("Agent HTTP proof refused")
 	}
+	op.Package.Component = "plant-monitor"
+	delete(r.Acceptance, "agent_http_ready")
+	r.Acceptance["opc_tcp_reachable"] = true
+	if confirmedRCDRecovery(op, op.Targets[0], r) {
+		t.Fatal("custom application recovered with only OPC readiness")
+	}
+	delete(r.Acceptance, "opc_tcp_reachable")
+	r.Acceptance["normal_process_ready"] = true
+	if !confirmedRCDRecovery(op, op.Targets[0], r) {
+		t.Fatal("custom application normal_process_ready proof refused")
+	}
 	_ = s
 }
 

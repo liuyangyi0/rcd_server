@@ -14,6 +14,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import time
 import urllib.request
@@ -125,6 +126,21 @@ def within(path, parent):
         return False
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError('HTTP redirect refused')
+
+
+def http_get_json(url, headers=None, timeout=30, limit=1 << 20, data=None):
+    request = urllib.request.Request(url, data=data, headers=headers or {})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    with opener.open(request, timeout=timeout) as response:
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise RuntimeError('HTTP response exceeds limit')
+        return json.loads(raw)
+
+
 def sqlite_backup(source, destination):
     with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(destination)) as dst:
         with dst:
@@ -132,6 +148,81 @@ def sqlite_backup(source, destination):
             if dst.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise RuntimeError('SQLite backup integrity failure')
             return dst.execute('PRAGMA user_version').fetchone()[0]
+
+
+def _open_directory_nofollow(directory):
+    directory = Path(directory)
+    if not directory.is_absolute() or '..' in directory.parts:
+        raise ValueError('fixed absolute directory required: ' + str(directory))
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in directory.parts[1:]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def atomic_sqlite_restore(source, destination):
+    destination = Path(destination)
+    if not destination.is_absolute() or '..' in destination.parts or not destination.name:
+        raise ValueError('fixed absolute database target required: ' + str(destination))
+    parent_fd = _open_directory_nofollow(destination.parent)
+    temp_name = destination.name + '.restore-' + uuid.uuid4().hex
+    temp_path = destination.parent / temp_name
+    try:
+        orig_stat = None
+        try:
+            orig_stat = os.lstat(destination.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            orig_stat = None
+        if orig_stat is not None and (stat.S_ISLNK(orig_stat.st_mode) or not stat.S_ISREG(orig_stat.st_mode)):
+            raise RuntimeError('refusing to restore SQLite over symlink or non-regular file: ' + str(destination))
+        # Reserve an exclusive regular non-symlink temp file with 0600 mode first.
+        reserve_fd = os.open(temp_name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        os.close(reserve_fd)
+        version = sqlite_backup(source, temp_path)
+        for suffix in ('-wal', '-shm'):
+            try:
+                os.unlink(temp_name + suffix, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+        fd = os.open(temp_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError('restored SQLite staging file is invalid')
+            if orig_stat is not None:
+                os.fchmod(fd, stat.S_IMODE(orig_stat.st_mode))
+                if os.geteuid() == 0:
+                    os.fchown(fd, orig_stat.st_uid, orig_stat.st_gid)
+            else:
+                os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        for suffix in ('-wal', '-shm'):
+            sidecar = destination.name + suffix
+            try:
+                s_info = os.lstat(sidecar, dir_fd=parent_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(s_info.st_mode) or not stat.S_ISREG(s_info.st_mode):
+                raise RuntimeError('refusing to unlink unsafe SQLite sidecar: ' + sidecar)
+            os.unlink(sidecar, dir_fd=parent_fd)
+        os.replace(temp_name, destination.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        return version
+    finally:
+        for name in (temp_name, temp_name + '-wal', temp_name + '-shm'):
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+        os.close(parent_fd)
 
 
 def atomic_copy(source, destination, executable=False):
@@ -237,16 +328,8 @@ class Release:
         if payload is not None:
             headers.update({'Content-Type': 'application/json', 'If-Match': '"' + payload['expected_revision'] + '"'})
             data = json.dumps(payload).encode()
-        request = urllib.request.Request(self.local_url(c['url']).rstrip('/') + suffix, data=data, headers=headers)
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                raise RuntimeError('process agent redirect refused')
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        with opener.open(request, timeout=30) as response:
-            data = response.read((1 << 20) + 1)
-            if len(data) > 1 << 20:
-                raise RuntimeError('process agent response exceeds limit')
-            return json.loads(data)
+        return http_get_json(self.local_url(c['url']).rstrip('/') + suffix,
+                             headers=headers, timeout=30, limit=1 << 20, data=data)
 
     def systemctl(self, *arguments):
         c = self.p['control']
@@ -387,7 +470,7 @@ class Release:
         for base in (self.runtime, self.runtime / 'state'):
             for name in ('command-journal.sqlite', 'maintenance.sqlite'):
                 file = base / name
-                if file.exists() and (not file.is_file() or file.is_symlink() or file not in self.databases):
+                if (file.exists() or file.is_symlink()) and (not file.is_file() or file.is_symlink() or file not in self.databases):
                     raise RuntimeError('required state database missing from backup inventory: ' + str(file))
         if self.p['component'] == 'agent':
             state = self.runtime / 'process-state.json'
@@ -505,9 +588,8 @@ class Release:
                             return {'pid': pid, 'binary_sha256': expected, 'normal_process_ready': True}
                         continue
                     if self.p.get('health_url'):
-                        with urllib.request.urlopen(self.local_url(self.p['health_url']), timeout=3) as response:
-                            if not json.load(response).get('ok'):
-                                raise RuntimeError('not ready')
+                        if not http_get_json(self.local_url(self.p['health_url']), timeout=3, limit=1 << 20).get('ok'):
+                            raise RuntimeError('not ready')
                     if self.p['component'] == 'agent':
                         # Agent health is independent of whether its child was
                         # intentionally stopped. The transaction validates the
@@ -534,8 +616,7 @@ class Release:
         # Print recovery location before replacing anything; failures do not
         # silently resume a possibly migrated binary with an old database.
         print(json.dumps({'recovery_backup': str(backup)}), flush=True)
-        atomic_copy(directory / 'binary', self.entry)
-        self.entry.chmod(0o755)
+        atomic_copy(directory / 'binary', self.entry, executable=True)
         self.control('start')
         result = self.accept(manifest['binary_sha256'])
         (backup / 'acceptance.json').write_text(json.dumps(result, indent=2))
@@ -581,10 +662,10 @@ class Release:
         else:
             for f in record['files']:
                 if f['database']:
-                    sqlite_backup(backup / f['file'], Path(f['target']))
+                    atomic_sqlite_restore(backup / f['file'], Path(f['target']))
                 else:
                     atomic_copy(backup / f['file'], Path(f['target']))
-        atomic_copy(backup / 'binary', self.entry)
+        atomic_copy(backup / 'binary', self.entry, executable=True)
         if record.get('link'):
             target = (self.entry.parent / record['link']).resolve()
             if target.is_file() and sha(target) == record['binary_sha256']:

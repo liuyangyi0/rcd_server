@@ -1,4 +1,6 @@
 """Offline unit tests for fuzz_device.py protocol validation, inputs, parity, and lifecycle."""
+from __future__ import annotations
+
 import queue
 import unittest
 from unittest.mock import patch
@@ -146,6 +148,46 @@ class FuzzDeviceTests(unittest.TestCase):
         while not q2.empty():
             items2.append(q2.get_nowait())
         self.assertEqual(items2[-1], ("DONE", False))
+
+    def test_rapid_fire_records_full_blast_data_and_checks_send_ok(self):
+        q_ok: queue.Queue = queue.Queue()
+        runner_ok = fuzz.FuzzRunner("/dev/pts/9", 28800, 11, 29, 0, 1, q_ok)
+        runner_ok.port = FakeSerial()
+        runner_ok.summaries["rapid_fire"] = fuzz.CategorySummary("rapid_fire", "极速连发")
+        frame = runner_ok.valid_frame()
+        with (
+            patch.object(fuzz.time, "sleep"),
+            patch.object(runner_ok, "check_alive", return_value=True),
+        ):
+            runner_ok.test_rapid_fire()
+        self.assertEqual(len(runner_ok.results), 1)
+        self.assertEqual(runner_ok.results[0].sent, frame * 100)
+        self.assertTrue(runner_ok.results[0].device_alive)
+        self.assertEqual(runner_ok.summaries["rapid_fire"].total, 100)
+        self.assertTrue(runner_ok.summaries["rapid_fire"].alive_after)
+
+        q_err: queue.Queue = queue.Queue()
+        runner_err = fuzz.FuzzRunner("/dev/pts/9", 28800, 11, 29, 0, 1, q_err)
+        runner_err.port = FakeSerial()
+        runner_err.summaries["rapid_fire"] = fuzz.CategorySummary("rapid_fire", "极速连发")
+        calls = {"count": 0}
+
+        def fail_on_fourth(*_args, **_kwargs):
+            calls["count"] += 1
+            if calls["count"] == 4:
+                raise serial.SerialException("write timeout")
+
+        with (
+            patch.object(fuzz.time, "sleep"),
+            patch.object(fuzz, "write_serial_frame", side_effect=fail_on_fourth),
+            patch.object(runner_err, "check_alive", return_value=True),
+        ):
+            runner_err.test_rapid_fire()
+        self.assertEqual(len(runner_err.results), 1)
+        self.assertEqual(runner_err.results[0].sent, frame * 3)
+        self.assertFalse(runner_err.results[0].device_alive)
+        self.assertEqual(runner_err.summaries["rapid_fire"].total, 3)
+        self.assertFalse(runner_err.summaries["rapid_fire"].alive_after)
 
 
 if __name__ == "__main__":

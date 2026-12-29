@@ -5,6 +5,7 @@ Preserve serial settings, source identities and durable maintenance fences.
 An incomplete receipt blocks replay. No database or process state is rewritten.
 """
 import argparse
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,12 @@ import pwd
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import time
 import types
 import urllib.request
+import uuid
 
 from deployment import durable_json, require_no_unfinished_release, target_lock
 from release import atomic_copy, sha
@@ -68,21 +71,106 @@ def lifecycle(action):
     raise RuntimeError('lifecycle result unknown; inspect original operation, do not replay')
 
 
-def replace_text(path, text, owner=None):
-    stage = path.with_name(path.name + '.offline-new')
-    if stage.exists():
-        raise RuntimeError('unresolved staging file: ' + str(stage))
-    if path.exists():
-        shutil.copy2(path, stage)
-        stat = path.stat()
-        os.chown(stage, stat.st_uid, stat.st_gid)
-    else:
-        stage.touch(mode=0o600)
-        if owner:
-            os.chown(stage, owner.pw_uid, owner.pw_gid)
-    with stage.open('w') as stream:
-        stream.write(text); stream.flush(); os.fsync(stream.fileno())
-    os.replace(stage, path)
+def open_directory_nofollow(path):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('fixed absolute directory required: ' + str(path))
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def ensure_owned_directory(path, mode, owner=None):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('fixed absolute directory required: ' + str(path))
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            created = False
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, mode, dir_fd=fd)
+                os.fsync(fd)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                created = True
+            os.close(fd)
+            fd = next_fd
+            if created:
+                os.fchmod(fd, mode)
+                if owner is not None:
+                    os.fchown(fd, owner.pw_uid, owner.pw_gid)
+        if owner is not None:
+            info = os.fstat(fd)
+            if not stat.S_ISDIR(info.st_mode):
+                raise RuntimeError('target must be a real directory: ' + str(path))
+            if (info.st_mode & 0o002) != 0:
+                raise RuntimeError('refusing world-writable directory: ' + str(path))
+            if info.st_uid == 0 and owner.pw_uid != 0:
+                os.fchown(fd, owner.pw_uid, owner.pw_gid)
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            elif info.st_uid != owner.pw_uid:
+                raise RuntimeError('existing directory owner mismatch: ' + str(path))
+    finally:
+        os.close(fd)
+
+
+def replace_text(path, text, owner=None, mode=None):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts or not path.name:
+        raise ValueError('fixed absolute target path required: ' + str(path))
+    dir_fd = open_directory_nofollow(path.parent)
+    stage_name = '.' + path.name + '.offline-new.' + uuid.uuid4().hex
+    stage_created = False
+    try:
+        legacy_stage = path.name + '.offline-new'
+        try:
+            os.lstat(legacy_stage, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            raise RuntimeError('unresolved staging file: ' + str(path.with_name(legacy_stage)))
+        orig_stat = None
+        try:
+            orig_stat = os.lstat(path.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            orig_stat = None
+        if orig_stat is not None and (stat.S_ISLNK(orig_stat.st_mode) or not stat.S_ISREG(orig_stat.st_mode)):
+            raise RuntimeError('refusing to replace symlink or non-regular file: ' + str(path))
+        fd = os.open(stage_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        stage_created = True
+        try:
+            target_mode = mode if mode is not None else (stat.S_IMODE(orig_stat.st_mode) if orig_stat is not None else 0o600)
+            os.fchmod(fd, target_mode)
+            if orig_stat is not None and owner is None:
+                os.fchown(fd, orig_stat.st_uid, orig_stat.st_gid)
+            elif owner is not None:
+                os.fchown(fd, owner.pw_uid, owner.pw_gid)
+            with os.fdopen(fd, 'wb', closefd=False) as stream:
+                stream.write(text.encode('utf-8'))
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(stage_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        stage_created = False
+        os.fsync(dir_fd)
+    finally:
+        if stage_created:
+            try:
+                os.unlink(stage_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+        os.close(dir_fd)
 
 
 def install(binary, expected, paused, host):
@@ -110,7 +198,7 @@ def install(binary, expected, paused, host):
         raise RuntimeError('unexpected platform listener')
     platform_settings['interface'] = '0.0.0.0'
     receipt = ROOT / (OPERATION + '.json')
-    if receipt.exists():
+    if receipt.exists() or receipt.is_symlink():
         raise RuntimeError('existing operation receipt; inspect, do not replay')
     initial = rpc('process')
     if initial.get('state') not in ('running', 'stopped') or initial.get('pending_request_id'):
@@ -135,10 +223,10 @@ def install(binary, expected, paused, host):
         atomic_copy(binary, AGENT, executable=True)
         replace_text(config, new)
         for unit, key in [(UNIT, 'RCD_AGENT_LOCAL_HOST_IP'), ('rcd-manager.service', 'RCD_MANAGER_LOCAL_HOST_IP')]:
-            directory = units / (unit + '.d'); directory.mkdir(mode=0o750, exist_ok=True)
-            os.chown(directory, account.pw_uid, account.pw_gid)
+            directory = units / (unit + '.d')
+            ensure_owned_directory(directory, 0o750, account)
             drop = directory / '96-local-network.conf'
-            if drop.exists():
+            if drop.exists() or drop.is_symlink():
                 raise RuntimeError('existing local-network override; inspect before replacement')
             replace_text(drop, '[Service]\nEnvironment=' + key + '=' + host + '\n', account)
         replace_text(platform, json.dumps(platform_settings, indent=2) + '\n')
@@ -176,8 +264,8 @@ def finish_platform():
         raise RuntimeError('offline listener not installed')
     end = time.monotonic() + 120
     while True:
-        with sqlite3.connect('file:/var/lib/semaphore/semaphore.sqlite?mode=ro', uri=True) as db:
-            busy = db.execute("SELECT COUNT(*) FROM task WHERE status IN ('waiting','starting','running')").fetchone()[0]
+        with closing(sqlite3.connect('file:/var/lib/semaphore/semaphore.sqlite?mode=ro', uri=True)) as db:
+            busy = db.execute("SELECT COUNT(*) FROM task WHERE status IN ('waiting','starting','running','stopping')").fetchone()[0]
         if not busy:
             break
         if time.monotonic() > end:

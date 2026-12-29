@@ -21,6 +21,7 @@ def apply(source):
         raise ValueError('refusing an unpinned Semaphore checkout')
     edits = {
         'db/Migration.go': [('\t\t{Version: "2.19.14"},', '\t\t{Version: "2.19.14"},\n\t\t{Version: "2.19.16.rcd1"},\n\t\t{Version: "2.19.16.rcd2"},\n\t\t{Version: "2.19.16.rcd3"},\n\t\t{Version: "2.19.16.rcd4"},')],
+        'db/sql/migration.go': [('return dialect == util.DbDriverSQLite && version == "2.19.14"', 'return dialect == util.DbDriverSQLite && (version == "2.19.14" || version == "2.19.16.rcd7")')],
         'api/router.go': [('\tprojectUserAPI := authenticatedAPI.PathPrefix("/project/{project_id}").Subrouter()', '\tprojects.RegisterRCDRoutes(authenticatedAPI, store)\n\n\tprojectUserAPI := authenticatedAPI.PathPrefix("/project/{project_id}").Subrouter()')],
         'api/system_info.go': [('\t"net/http"', '\t"net/http"\n\t"os"'), ('type SystemInfo struct {', 'type SystemInfo struct {\n\tRCDPackages bool `json:"rcd_packages"`'), ('\tbody := SystemInfo{', '\tbody := SystemInfo{\n\t\tRCDPackages: os.Getenv("SEMAPHORE_RCD_PACKAGES_PATH") != "",')],
         'web/src/router/index.js': [('const routes = [', "const routes = [\n  {\n    path: '/project/:projectId/rcd/devices',\n    component: () => import('@/views/rcd/Devices.vue'),\n  },\n  {\n    path: '/project/:projectId/rcd/packages',\n    component: () => import('@/views/rcd/Packages.vue'),\n  },")],
@@ -61,7 +62,7 @@ def apply(source):
         ("      // Workflows is a Pro feature; hide the nav item unless it is licensed.", "      if ((this.systemInfo || {}).rcd_packages) {\n        items.push({\n          key: 'rcd-operations', icon: 'mdi-progress-clock', title: '操作任务', to: `${base}/rcd/operations`,\n        });\n        items.push({\n          key: 'native-history', icon: 'mdi-history', title: '全部原生任务', to: `${base}/history`,\n        });\n      }\n      // Workflows is a Pro feature; hide the nav item unless it is licensed."),
     ])
     edits['web/src/views/project/Templates.vue'] = [
-        ('    createTask(itemId) {\n      this.itemId = itemId;', "    async createTask(itemId) {\n      const { data: info } = await axios.get('/api/info');\n      if (info.rcd_packages) {\n        const { data: template } = await axios.get(`/api/project/${this.projectId}/templates/${itemId}`);\n        if (template.playbook === 'tools/ansible/control-platform.yml') {\n          await this.$router.push(`/project/${this.projectId}/rcd/devices`);\n          return;\n        }\n        if (['tools/ansible/release-platform.yml', 'tools/ansible/semaphore-release.yml'].includes(template.playbook)) {\n          await this.$router.push(`/project/${this.projectId}/rcd/devices?upgrade=1`);\n          return;\n        }\n      }\n      this.itemId = itemId;"),
+        ('    createTask(itemId) {\n      this.itemId = itemId;', "    async createTask(itemId) {\n      const { data: info } = await axios.get('/api/info');\n      if (info.rcd_packages) {\n        const { data: template } = await axios.get(`/api/project/${this.projectId}/templates/${itemId}`);\n        const parts = [];\n        String(template.playbook || '').trim().replace(/\\\\/g, '/').split('/').forEach((part) => {\n          if (!part || part === '.') return;\n          if (part === '..' && parts.length && parts[parts.length - 1] !== '..') parts.pop();\n          else parts.push(part);\n        });\n        const playbook = parts.join('/');\n        if (playbook === 'tools/ansible/control-platform.yml') {\n          await this.$router.push(`/project/${this.projectId}/rcd/devices`);\n          return;\n        }\n        if ([\n          'tools/ansible/release-platform.yml',\n          'tools/ansible/semaphore-release.yml',\n          'tools/ansible/host-setup-platform.yml',\n        ].includes(playbook)) {\n          await this.$router.push(`/project/${this.projectId}/rcd/devices?upgrade=1`);\n          return;\n        }\n      }\n      this.itemId = itemId;"),
     ]
     # Host enrollment uses the existing task admission/executor/finalizer, not
     # an HTTP SSH worker or a second queue. All anchors remain upstream-owned.
@@ -69,7 +70,7 @@ def apply(source):
         updated = []
         for old, new in pairs:
             if name == 'db/Migration.go':
-                new = new.replace('{Version: "2.19.16.rcd4"},', '{Version: "2.19.16.rcd4"},\n\t\t{Version: "2.19.16.rcd5"},\n\t\t{Version: "2.19.16.rcd6"},')
+                new = new.replace('{Version: "2.19.16.rcd4"},', '{Version: "2.19.16.rcd4"},\n\t\t{Version: "2.19.16.rcd5"},\n\t\t{Version: "2.19.16.rcd6"},\n\t\t{Version: "2.19.16.rcd7"},')
             if name == 'services/tasks/TaskPool.go':
                 new = new.replace('\n\treleaseUnlock, releaseErr :=', '\n\thostUnlock, hostErr := p.prepareRCDHostSetup(&taskObj, projectID, userID)\n\tif hostUnlock != nil { defer hostUnlock() }\n\tif hostErr != nil { return newTask, &RCDTaskAdmissionError{Err: hostErr} }\n\treleaseUnlock, releaseErr :=')
                 new = new.replace('\tif err = p.attachRCDRelease(newTask);', '\tif err = p.attachRCDHostSetup(newTask); err != nil { return }\n\tif err = p.attachRCDRelease(newTask);')

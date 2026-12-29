@@ -118,11 +118,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_running_agent_acceptance_does_not_require_stopped_child_opc_port(self):
         from unittest.mock import patch
-        import io
         profile = dict(self.profile, component='agent', health_url='http://127.0.0.1:8090/healthz')
         release = Release(profile, profile['host'], 'agent')
         with patch.object(release, 'pid', return_value=42), patch('release.sha', return_value='hash'), \
-             patch('release.urllib.request.urlopen', return_value=io.BytesIO(b'{"ok":true}')), \
+             patch('release.http_get_json', return_value={'ok': True}), \
              patch('release.socket.create_connection') as opc:
             result = release.accept('hash')
         self.assertTrue(result['agent_http_ready'])
@@ -228,8 +227,12 @@ class ReleaseTests(unittest.TestCase):
             db.execute('PRAGMA user_version=99')
             db.execute("UPDATE data SET value='new'")
         backup = next(self.build.glob('backup-*'))
+        (self.runtime / 'manager.db-wal').write_bytes(b'stale wal')
+        (self.runtime / 'manager.db-shm').write_bytes(b'stale shm')
         self.runner.rollback(backup, restore_data=True)
         self.assertEqual(self.binary.read_bytes(), b'previous-not-executable')
+        self.assertFalse((self.runtime / 'manager.db-wal').exists())
+        self.assertFalse((self.runtime / 'manager.db-shm').exists())
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 1)
             self.assertEqual(db.execute('SELECT value FROM data').fetchone()[0], 'original')
@@ -295,6 +298,12 @@ class ReleaseTests(unittest.TestCase):
         runner = IsolatedRelease(dict(self.profile, component='agent', databases=[]), self.profile['host'], 'agent')
         with self.assertRaisesRegex(RuntimeError, 'process-state.json'):
             runner.validate_state_inventory()
+
+    def test_state_inventory_rejects_dangling_symlink(self):
+        dangling = self.runtime / 'maintenance.sqlite'
+        dangling.symlink_to(self.runtime / 'missing-target.sqlite')
+        with self.assertRaisesRegex(RuntimeError, 'required state database'):
+            self.runner.validate_state_inventory()
 
     def test_source_digest_records_dirty_contents(self):
         (self.source / 'src').mkdir()

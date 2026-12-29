@@ -37,11 +37,15 @@ def install(source_id, agent_id, commands_paused, binary=None, expected=None, re
     if is46 and (not binary or not expected or binary.is_symlink() or sha(binary) != expected):
         raise RuntimeError('communication Agent candidate differs')
     receipt = Path('/var/lib/rcd/manager/main') / (OPERATION + '.json')
-    if receipt.exists():
+    if receipt.exists() or receipt.is_symlink():
+        if receipt.is_symlink():
+            raise RuntimeError('receipt must not be a symlink')
         saved = json.loads(receipt.read_text())
         if not (resume_preparation and not is46 and saved.get('phase') == 'prepare'
                 and not (receipt.parent / (OPERATION + '-backup')).exists()
-                and not Path('/etc/rcd/local-bindings.json').exists()):
+                and not (receipt.parent / (OPERATION + '-backup')).is_symlink()
+                and not Path('/etc/rcd/local-bindings.json').exists()
+                and not Path('/etc/rcd/local-bindings.json').is_symlink()):
             raise RuntimeError('original operation exists; reconcile it rather than replay')
     bindings = {'schema_version': 1, 'sources': {source_id: 'opc.tcp://127.0.0.1:4841'},
                 'agents': {agent_id: 'http://127.0.0.1:8090'}}
@@ -81,12 +85,11 @@ def install(source_id, agent_id, commands_paused, binary=None, expected=None, re
             if legacy.ctl('show', legacy.UNIT, '-p', 'MainPID', '--value').strip() != '0':
                 raise RuntimeError('communication Agent has not exited')
             atomic_copy(binary, legacy.AGENT, executable=True)
+            legacy.ensure_owned_directory(agent_drop.parent, 0o750, account)
             legacy.replace_text(agent_drop, '[Service]\nEnvironment=RCD_AGENT_LOCAL_HOST_IP=\nEnvironment=RCD_AGENT_MAINTENANCE_LOOPBACK=true\n', account)
-        legacy.replace_text(config, json.dumps(bindings, indent=2) + '\n', account)
-        os.chown(config, account.pw_uid, account.pw_gid)
-        config.chmod(0o640)
-        manager_drop.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-        os.chown(manager_drop.parent, account.pw_uid, account.pw_gid)
+        legacy.ensure_owned_directory(config.parent, 0o755)
+        legacy.replace_text(config, json.dumps(bindings, indent=2) + '\n', account, mode=0o640)
+        legacy.ensure_owned_directory(manager_drop.parent, 0o750, account)
         legacy.replace_text(manager_drop, '[Service]\nEnvironment=RCD_MANAGER_LOCAL_HOST_IP=\nEnvironment=RCD_MANAGER_LOCAL_BINDINGS=/etc/rcd/local-bindings.json\n', account)
         legacy.ctl('daemon-reload')
         if is46: legacy.ctl('start', legacy.UNIT)

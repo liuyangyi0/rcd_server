@@ -25,6 +25,13 @@ pub fn export_markdown(
     writeln!(f, "## 总览")?;
     writeln!(f)?;
     writeln!(f, "- 规则总数：{}", summary.total_rules)?;
+    if summary.state_inputs_count > 0 {
+        writeln!(
+            f,
+            "- 中央计算状态输入（[[state_inputs]]）：{}",
+            summary.state_inputs_count
+        )?;
+    }
     writeln!(f, "- 编译失败：{}", summary.compile_failed)?;
     writeln!(f, "- 循环依赖：{}", summary.in_cycle)?;
     writeln!(f, "- 依赖循环被跳过：{}", summary.blocked_by_cycle)?;
@@ -38,11 +45,16 @@ pub fn export_markdown(
     writeln!(f, "- kks_calc 重复：{}", summary.duplicate_kks)?;
     if summary.csv_loaded {
         writeln!(f, "- CSV 真实点位数：{}", summary.csv_real_kks)?;
-        writeln!(f, "- CSV 可匹配变量名数：{}", summary.csv_match_names)?;
+        writeln!(f, "- CSV 运行期可匹配变量名数：{}", summary.csv_match_names)?;
         writeln!(f, "- 与真实 CSV 点位重名：{}", summary.csv_collisions)?;
         writeln!(
             f,
-            "- 变量缺失 / 疑似写错（不是有效计算输出，且未匹配到 CSV 点位）：{}",
+            "- 非运行期别名引用（COM_DeviceID_PreKKS）：{}",
+            summary.non_runtime_alias_vars
+        )?;
+        writeln!(
+            f,
+            "- 变量缺失 / 疑似写错（不是有效计算输出/状态输入，且未匹配到 CSV 真实点位）：{}",
             summary.base_vars_missing
         )?;
     } else {
@@ -115,10 +127,17 @@ fn write_section<W: Write>(
         if r.collides_with_csv {
             writeln!(f, "- ⚠ 与 CSV 数据点重名")?;
         }
+        if !r.non_runtime_aliases.is_empty() {
+            writeln!(
+                f,
+                "- ⚠ 非运行期派生别名（Rust/Go 运行期不识别，应改用真实 KKS）：{}",
+                r.non_runtime_aliases.join(", ")
+            )?;
+        }
         if !r.missing_in_csv.is_empty() {
             writeln!(
                 f,
-                "- ⚠ 变量缺失 / 疑似写错（不是有效计算输出，且未匹配到 CSV 点位）：{}",
+                "- ⚠ 变量缺失 / 疑似写错（不是有效计算输出/状态输入，且未匹配到 CSV 真实点位）：{}",
                 r.missing_in_csv.join(", ")
             )?;
         }
@@ -175,6 +194,7 @@ struct JsonRule<'a> {
     duplicate_kks: bool,
     collides_with_csv: bool,
     missing_in_csv: &'a [String],
+    non_runtime_aliases: &'a [String],
 }
 
 pub fn export_json(
@@ -208,6 +228,7 @@ pub fn export_json(
             duplicate_kks: r.duplicate_kks,
             collides_with_csv: r.collides_with_csv,
             missing_in_csv: &r.missing_in_csv,
+            non_runtime_aliases: &r.non_runtime_aliases,
         })
         .collect();
     let payload = JsonReport {

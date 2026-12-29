@@ -2,6 +2,8 @@
 Description=Semaphore UI for RCD automation
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=120s
+StartLimitBurst=5
 
 [Service]
 User=semaphore

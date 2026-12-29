@@ -123,30 +123,31 @@ func (r *Repository) BindReleaseTemplate(ctx context.Context, project int, id st
 		return d, ErrConflict
 	}
 	d.ReleaseTemplateID = template
-	raw, _ := json.Marshal(d.DeviceBinding)
-	res, err := r.DB.ExecContext(ctx, r.Bind("update rcd_device set binding=?,revision=revision+1 where project_id=? and id=? and revision=? and not exists (select 1 from rcd_operation_lock where project_id=? and device_id=?)"), string(raw), project, id, revision, project, id)
-	if err != nil {
-		return d, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return d, err
-	}
-	if n != 1 {
-		return d, ErrConflict
-	}
-	return r.Device(ctx, project, id)
+	return r.updateDeviceBinding(ctx, project, d, revision)
 }
 func (r *Repository) DeviceForTemplate(ctx context.Context, project, template int) (Device, error) {
 	return scanDevice(r.DB.QueryRowContext(ctx, r.Bind("select "+deviceColumns+" from rcd_device where project_id=? and template_id=?"), project, template))
 }
 
 func (r *Repository) updateDeviceBinding(ctx context.Context, project int, d Device, revision int) (Device, error) {
+	return r.updateDeviceBindingAllowingSetup(ctx, project, d, revision, "")
+}
+
+func (r *Repository) updateDeviceBindingAllowingSetup(ctx context.Context, project int, d Device, revision int, allowedSetupID string) (Device, error) {
 	raw, err := json.Marshal(d.DeviceBinding)
 	if err != nil {
 		return d, err
 	}
-	res, err := r.DB.ExecContext(ctx, r.Bind("update rcd_device set binding=?,revision=revision+1 where project_id=? and id=? and revision=? and not exists (select 1 from rcd_operation_lock where project_id=? and device_id=?)"), string(raw), project, d.ID, revision, project, d.ID)
+	addr := d.Address
+	if ip := net.ParseIP(addr); ip != nil {
+		addr = ip.String()
+	}
+	var res sql.Result
+	if allowedSetupID != "" {
+		res, err = r.DB.ExecContext(ctx, r.Bind("update rcd_device set binding=?,revision=revision+1 where project_id=? and id=? and revision=? and not exists (select 1 from rcd_operation_lock where project_id=? and device_id=?) and not exists (select 1 from rcd_host_setup_active where project_id=? and address=? and setup_id<>?)"), string(raw), project, d.ID, revision, project, d.ID, project, addr, allowedSetupID)
+	} else {
+		res, err = r.DB.ExecContext(ctx, r.Bind("update rcd_device set binding=?,revision=revision+1 where project_id=? and id=? and revision=? and not exists (select 1 from rcd_operation_lock where project_id=? and device_id=?) and not exists (select 1 from rcd_host_setup_active where project_id=? and address=?)"), string(raw), project, d.ID, revision, project, d.ID, project, addr)
+	}
 	if err != nil {
 		return d, err
 	}
@@ -176,6 +177,16 @@ func (r *Repository) Devices(ctx context.Context, project int) ([]Device, error)
 	return result, rows.Err()
 }
 func (r *Repository) AddDevice(ctx context.Context, project int, b DeviceBinding, actor string) (Device, error) {
+	return r.addDevice(ctx, project, b, actor, false)
+}
+
+// AddStandaloneDevice enforces mutual exclusion with active host setups and
+// duplicate device IPs under the shared project admission lock.
+func (r *Repository) AddStandaloneDevice(ctx context.Context, project int, b DeviceBinding, actor string) (Device, error) {
+	return r.addDevice(ctx, project, b, actor, true)
+}
+
+func (r *Repository) addDevice(ctx context.Context, project int, b DeviceBinding, actor string, rejectActiveSetup bool) (Device, error) {
 	// Physical identity and control templates have separate verified bind APIs.
 	if b.ControlTemplateID != 0 || b.AgentURL != "" || b.OPCEndpoint != "" || b.AgentInstanceID != "" || b.GatewayInstanceID != "" || b.ManagerInstanceID != "" {
 		return Device{}, ErrInvalid
@@ -185,14 +196,60 @@ func (r *Repository) AddDevice(ctx context.Context, project int, b DeviceBinding
 	}
 	raw, _ := json.Marshal(b)
 	d := Device{ID: randomID(), DeviceBinding: b, Revision: 1, CreatedBy: actor, Components: []ComponentObservation{}}
-	_, err := r.DB.ExecContext(ctx, r.Bind("insert into rcd_device(project_id,id,template_id,inventory_id,host_alias,binding,revision,created_by,last_task_id,last_attempt_at,last_success_at,last_error,components) values(?,?,?,?,?,?,1,?,0,'','','','[]')"), project, d.ID, b.TemplateID, b.InventoryID, b.HostAlias, string(raw), actor)
+	tx, err := r.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Device{}, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, r.Bind("update project set name=name where id=?"), project); err != nil {
+		return Device{}, err
+	}
+	if rejectActiveSetup {
+		if _, activeErr := r.ActiveHostSetupTx(ctx, tx, project, b.Address); activeErr == nil {
+			return Device{}, ErrConflict
+		} else if !errors.Is(activeErr, ErrNotFound) {
+			return Device{}, activeErr
+		}
+		rows, qErr := tx.QueryContext(ctx, r.Bind("select binding from rcd_device where project_id=?"), project)
+		if qErr != nil {
+			return Device{}, qErr
+		}
+		target := net.ParseIP(b.Address)
+		duplicate := false
+		for rows.Next() {
+			var existingRaw string
+			if qErr = rows.Scan(&existingRaw); qErr != nil {
+				rows.Close()
+				return Device{}, qErr
+			}
+			var existing DeviceBinding
+			if json.Unmarshal([]byte(existingRaw), &existing) == nil {
+				if ip := net.ParseIP(existing.Address); ip != nil && target.Equal(ip) {
+					duplicate = true
+					break
+				}
+			}
+		}
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return Device{}, rowsErr
+		}
+		if duplicate {
+			return Device{}, ErrConflict
+		}
+	}
+	_, err = tx.ExecContext(ctx, r.Bind("insert into rcd_device(project_id,id,template_id,inventory_id,host_alias,binding,revision,created_by,last_task_id,last_attempt_at,last_success_at,last_error,components) values(?,?,?,?,?,?,1,?,0,'','','','[]')"), project, d.ID, b.TemplateID, b.InventoryID, b.HostAlias, string(raw), actor)
 	if err != nil {
 		var count int
-		check := r.DB.QueryRowContext(ctx, r.Bind("select count(*) from rcd_device where project_id=? and (template_id=? or (inventory_id=? and host_alias=?))"), project, b.TemplateID, b.InventoryID, b.HostAlias).Scan(&count)
+		check := tx.QueryRowContext(ctx, r.Bind("select count(*) from rcd_device where project_id=? and (template_id=? or (inventory_id=? and host_alias=?))"), project, b.TemplateID, b.InventoryID, b.HostAlias).Scan(&count)
 		if check == nil && count > 0 {
 			return d, ErrConflict
 		}
 		return d, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Device{}, err
 	}
 	return r.Device(ctx, project, d.ID)
 }

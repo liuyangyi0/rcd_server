@@ -114,5 +114,40 @@ class PlaybookTests(unittest.TestCase):
         self.assertFalse((self.root / 'first/bin/rcd').exists())
 
 
+class InspectPlaybookGuardTests(unittest.TestCase):
+    def test_inspect_limit_assert_trims_guards_group_and_allows_rcd_nodes(self):
+        inspect_path = Path(__file__).resolve().parent / 'inspect.yml'
+        content = inspect_path.read_text(encoding='utf-8')
+        self.assertIn("'rcd_nodes' in groups", content)
+        self.assertIn("map('trim')", content)
+        self.assertIn("groups.get('rcd_nodes', [])", content)
+        try:
+            import yaml
+            import jinja2
+        except ImportError:
+            return
+        doc = yaml.safe_load(content)
+        conditions = doc[0]['tasks'][0]['ansible.builtin.assert']['that']
+        env = jinja2.Environment()
+        env.filters['difference'] = lambda a, b: [item for item in a if item not in b]
+
+        def evaluate(limit, groups):
+            ctx = {'ansible_limit': limit, 'groups': groups, 'rcd_services': [{'component': 'lower'}]}
+            for expr in conditions:
+                if not env.compile_expression(expr)(**ctx):
+                    return False
+            return True
+
+        groups = {'all': ['rcd30', 'rcd46'], 'rcd_nodes': ['rcd30', 'rcd46'], 'ungrouped': []}
+        self.assertTrue(evaluate('rcd46', groups))
+        self.assertTrue(evaluate('rcd30, rcd46', groups))
+        self.assertTrue(evaluate(' rcd30 , rcd46 ', groups))
+        self.assertTrue(evaluate('rcd_nodes', groups))
+        for rejected in ('', '   ', 'all', 'ungrouped', '*', 'rcd*', 'rcd30,', 'unknown_host'):
+            with self.subTest(limit=rejected):
+                self.assertFalse(evaluate(rejected, groups))
+        self.assertFalse(evaluate('rcd46', {'all': ['rcd46']}))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -39,9 +39,9 @@
 
 ## communicate 的发布边界
 
-它不是采集下级的另一种名称，也不由原采集Agent守护。安装profile必须明确绑定独立的`rcd_communicate`可执行文件及`rcd-communicate.service`，不能复用`lower` profile、管理端维护socket或Agent进程控制接口；共享同一宿主发布锁，因此不会和其他组件同时替换。
+它不是采集下级的另一种名称，也不由原采集Agent守护。安装profile必须明确绑定独立的`rcd_communicate`可执行文件及`rcd-communicate.service`，不能复用`lower` profile、管理端维护socket或原采集Agent进程控制接口；共享同一宿主发布锁，因此不会和其他组件同时替换。
 
-当前通信程序没有可验证的活动发送排空接口。首版仅接受**服务已确认停止**的安装/历史版本恢复，完成后保持停止；运行中、自动重启中、服务缺失、状态未知均拒绝且不自动停止。磁盘配置写了`enabled=false`不能证明进程内没有在途发送，不可据此绕过。30/58尚未安装通信程序时显示“未安装”，不借升级任务暗中创建服务。将来支持活动通信安全升级须另增并验收维护准入能力。
+需区分**日常配置后的安全重启**与**软件包升级/历史版本恢复**两类边界：`rcd_communicate`已实现`maintenance_gate_v1` / `maintenance_config_guard_v1`维护接口，且可接入独立的通信Agent（`RcdCommunicateAgent`）支持在管理网页保存配置后执行受控安全重启；但**软件包发布链（`component_deployment.py`）当前有意继续保持“先人工确认停机”边界**，仅接受**服务已确认停止**的安装/历史版本恢复，完成后保持停止；运行中、自动重启中、服务缺失、状态未知均拒绝且不自动停止。磁盘配置写了`enabled=false`不能证明进程内没有在途发送，不可据此绕过。30/58尚未安装通信程序时显示“未安装”，不借升级任务暗中创建服务。将来若要在包升级路径支持活动通信在线安全升级，仍须单独接入并验收发布链的活动发送排空与维护准入能力。
 
 标准包仍只含`manifest.json`和`binary`。例如通信包的清单声明为`component="communicate"`、`target="linux/x86_64"`，兼容段为：
 

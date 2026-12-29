@@ -18,6 +18,7 @@ import subprocess
 import time
 
 from deployment import durable_json, require_no_unfinished_release, target_lock
+from host_setup import ensure_directory, new_file
 from release import Release, atomic_copy, sha
 
 # Values pin SSH accounts and physical Agent identities, not renamed OPC sources.
@@ -72,11 +73,13 @@ def run(host, artifacts, confirmed):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+',gateway):raise RuntimeError('invalid stable lower identity')
         newdir=Path('/etc/rcd/release-platform')
         identitydir=Path('/opt/rcd/releases')/manifests['lower']['build_info']['release_id']
-        if agent.p['control']['kind']=='systemd-user':
-            unitdir=Path(pwd.getpwnam(login).pw_dir)/'.config/systemd/user'/ (agent.p['control']['unit']+'.d')
+        user_scope = agent.p['control']['kind'] == 'systemd-user'
+        account = pwd.getpwnam(login) if user_scope else None
+        if user_scope:
+            unitdir=Path(account.pw_dir)/'.config/systemd/user'/ (agent.p['control']['unit']+'.d')
         else:unitdir=Path('/etc/systemd/system')/(agent.p['control']['unit']+'.d')
         drop=unitdir/'95-rcd-maintenance.conf'
-        if newdir.exists() or identitydir.exists() or drop.exists():
+        if any(p.exists() or p.is_symlink() for p in (newdir, identitydir, drop)):
             raise RuntimeError('bootstrap already has state; inspect original operation, do not rerun')
         argv += ['--maintenance-endpoint=opc.tcp://127.0.0.1:4841','--gateway-instance-id='+gateway]
         if any(any(x in v for x in ('\n','\r','%','$','"','\\')) for v in argv):raise RuntimeError('review unsafe service argument escaping')
@@ -102,8 +105,9 @@ def run(host, artifacts, confirmed):
             if c=='agent':p['lower_profile']=str(newdir/'lower.json')
             Path(p['release_dir']).mkdir(parents=True,mode=0o700)
             durable_json(newdir/(c+'.json'),p)
-        unitdir.mkdir(parents=True,exist_ok=True)
-        drop.write_text('[Service]\nExecStart=\nExecStart='+' '.join('"'+v+'"' for v in argv)+'\n')
+        ensure_directory(unitdir, 0o750 if user_scope else 0o755, account)
+        new_file(drop, ('[Service]\nExecStart=\nExecStart=' + ' '.join('"' + v + '"' for v in argv) + '\n').encode('utf-8'),
+                 0o600 if user_scope else 0o644, account)
         stage('reload_service_binding',lambda:agent.systemctl('daemon-reload'))
         identitydir.mkdir(mode=0o755)
         identities={}

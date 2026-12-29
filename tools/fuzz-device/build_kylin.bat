@@ -1,5 +1,6 @@
 @echo off
-cd /d "%~dp0"
+setlocal
+pushd "%~dp0"
 if errorlevel 1 exit /b 1
 echo ============================================
 echo  Build fuzz_device for Kylin Linux x86_64

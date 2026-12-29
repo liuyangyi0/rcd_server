@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/semaphoreui/semaphore/api/helpers"
@@ -20,9 +21,10 @@ import (
 )
 
 type rcdHostSetupController struct {
-	store db.Store
-	repo  *rcd.Repository
-	queue hostSetupTaskQueue
+	store           db.Store
+	repo            *rcd.Repository
+	queue           hostSetupTaskQueue
+	confirmHostKeys func(rcd.HostSetup) error
 }
 
 type hostSetupTaskQueue interface {
@@ -239,7 +241,7 @@ func (c *rcdHostSetupController) reconcile(r *http.Request, s rcd.HostSetup) (rc
 			return s, err
 		}
 	}
-	if (s.State == "ready_for_install" || s.State == "installed_stopped") && !s.ExistingDevice {
+	if (s.State == "ready_for_install" || s.State == "installed_stopped") && !s.ExistingDevice && !s.Provisioned {
 		setupProvision.Lock()
 		defer setupProvision.Unlock()
 		current, e := c.repo.HostSetup(r.Context(), rcdProject(r), s.ID)
@@ -247,6 +249,20 @@ func (c *rcdHostSetupController) reconcile(r *http.Request, s rcd.HostSetup) (rc
 			return s, e
 		}
 		s = current
+		if s.Provisioned || (s.State != "ready_for_install" && s.State != "installed_stopped") {
+			return s, nil
+		}
+		// Historical completed setups that already registered a device and bound
+		// its control template must stay readable after later schedule/binding edits.
+		if s.State == "installed_stopped" && s.DeviceID != "" {
+			d, devErr := c.repo.Device(r.Context(), rcdProject(r), s.DeviceID)
+			if errors.Is(devErr, rcd.ErrNotFound) || (devErr == nil && d.ControlTemplateID != 0) {
+				return s, nil
+			}
+			if devErr != nil {
+				return s, devErr
+			}
+		}
 		if s.DeviceID == "" {
 			b := rcd.DeviceBinding{Name: s.Request.Name, Address: s.Request.Address, HostAlias: s.HostAlias(), InventoryID: s.InventoryID, TemplateID: s.InspectionTemplateID, ReleaseTemplateID: s.ReleaseTemplateID}
 			if e = tasks.ValidateRCDInspectionTemplate(c.store, rcdProject(r), b); e != nil {
@@ -276,11 +292,16 @@ func (c *rcdHostSetupController) reconcile(r *http.Request, s rcd.HostSetup) (rc
 			if e = tasks.ValidateRCDControlTemplate(c.store, rcdProject(r), s.ControlTemplateID, s.InventoryID); e != nil {
 				return s, e
 			}
-			if _, e = c.repo.BindControlTemplate(r.Context(), rcdProject(r), d.ID, d.Revision, s.ControlTemplateID); e != nil {
+			if _, e = c.repo.BindControlTemplateForSetup(r.Context(), rcdProject(r), d.ID, d.Revision, s.ControlTemplateID, s.ID); e != nil {
 				return s, e
 			}
 		} else if d.ControlTemplateID != s.ControlTemplateID {
 			return s, rcd.ErrConflict
+		}
+		s.Provisioned = true
+		s, e = c.repo.UpdateHostSetup(r.Context(), rcdProject(r), s, s.Revision)
+		if e != nil {
+			return s, e
 		}
 	}
 	return s, nil
@@ -431,7 +452,8 @@ func (c *rcdHostSetupController) confirmKeys(w http.ResponseWriter, r *http.Requ
 	}
 	setupProvision.Lock()
 	defer setupProvision.Unlock()
-	s, e := c.repo.HostSetup(r.Context(), rcdProject(r), mux.Vars(r)["setup_id"])
+	project := rcdProject(r)
+	s, e := c.repo.HostSetup(r.Context(), project, mux.Vars(r)["setup_id"])
 	if e != nil {
 		setupError(w, e)
 		return
@@ -440,23 +462,36 @@ func (c *rcdHostSetupController) confirmKeys(w http.ResponseWriter, r *http.Requ
 		setupError(w, rcd.ErrConflict)
 		return
 	}
-	// Verify the exact fingerprint set before writing native trust records.
-	candidate, e := c.repo.ConfirmHostSetupKeys(r.Context(), rcdProject(r), s, req.Fingerprints)
-	if e != nil {
+	// Verify the exact fingerprint set in memory before touching known_hosts or DB.
+	if e = s.ValidateKeyConfirmation(req.Fingerprints); e != nil {
 		setupError(w, e)
 		return
 	}
-	s = candidate
-	if e = rcd.ConfirmHostKeys(s); e != nil {
+	confirmFn := c.confirmHostKeys
+	if confirmFn == nil {
+		confirmFn = rcd.ConfirmHostKeys
+	}
+	if e = confirmFn(s); e != nil {
+		s.HostKeysConfirmed = false
 		s.SetResult("host_key_conflict", "SSH 主机指纹信任未通过；原信任不覆盖，请核查目标和已有 known_hosts")
-		s, _ = c.repo.UpdateHostSetup(r.Context(), rcdProject(r), s, s.Revision)
-		c.write(w, s, 409)
+		saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		updated, saveErr := c.repo.UpdateHostSetup(saveCtx, project, s, s.Revision)
+		cancelSave()
+		if saveErr != nil {
+			setupError(w, saveErr)
+			return
+		}
+		c.write(w, updated, 409)
 		return
 	}
 	user := helpers.UserFromContext(r)
+	s.HostKeysConfirmed = true
 	s.UserID = user.ID
 	s.Actor = rcdActor(r)
-	s, e = c.repo.UpdateHostSetup(r.Context(), rcdProject(r), s, s.Revision)
+	s.StartPhase("probe", "ssh_probe_queued")
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	s, e = c.repo.UpdateHostSetup(saveCtx, project, s, s.Revision)
+	cancelSave()
 	if e != nil {
 		setupError(w, e)
 		return

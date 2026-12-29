@@ -6,7 +6,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from deployment import Deployment, marker_path, target_lock
+from deployment import (
+    Deployment,
+    durable_json,
+    marker_path,
+    require_host_ready_for_recovery,
+    require_no_unfinished_release,
+    target_lock,
+)
 from release import Release, sha
 
 
@@ -116,6 +123,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(Path(result['recovery_backup'], 'binary').read_bytes(), b'old')
         self.assertEqual(result['business_acceptance'], 'not_performed')
         self.assertEqual(self.runner.job_value['phase'], 'completed')
+        host_marker = self.runner.entry.parent / '.rcd-host-release-active.json'
+        self.assertEqual(json.loads(host_marker.read_text())['state'], 'succeeded')
 
     def test_lost_replies_never_resubmit_or_fallback(self):
         for action in ('enter', 'stop', 'start', 'complete'):
@@ -213,6 +222,19 @@ class DeploymentTests(unittest.TestCase):
         for value in ('../job', '..', '', 'x' * 97):
             with self.assertRaises(ValueError):
                 Deployment(self.runner, value)
+
+    def test_recovered_component_marker_does_not_block_other_components(self):
+        sibling = self.runner.entry.parent / '.RcdManager.release-active.json'
+        durable_json(sibling, {'deployment_id': 'old-mgr', 'state': 'recovered'})
+        require_no_unfinished_release(self.runner)
+        require_host_ready_for_recovery(self.runner, 'job-001', self.deployment.path)
+        for blocking in ('running', 'unknown', 'failed'):
+            with self.subTest(state=blocking):
+                durable_json(sibling, {'deployment_id': 'old-mgr', 'state': blocking})
+                with self.assertRaisesRegex(RuntimeError, 'unfinished release'):
+                    require_no_unfinished_release(self.runner)
+                with self.assertRaisesRegex(RuntimeError, 'unfinished release on another component'):
+                    require_host_ready_for_recovery(self.runner, 'job-001', self.deployment.path)
 
 
 if __name__ == '__main__':

@@ -46,9 +46,12 @@ pub struct RuleReport {
     pub duplicate_kks: bool,
     /// kks_calc 与 CSV 中的某条数据点 KKS 重名（OPC 节点会冲突）。
     pub collides_with_csv: bool,
-    /// `base_deps` 中既不是有效计算输出，也未匹配到 CSV 点位的变量。
+    /// `base_deps` 中既不是有效计算输出、也不是中央计算 `[[state_inputs]]`，且未匹配到 CSV 真实点位的变量。
     /// 加载 CSV 之前为空。
     pub missing_in_csv: Vec<String>,
+    /// `base_deps` 中命中非运行期 `COM_DeviceID_PreKKS` 派生别名的告警项（格式：`别名 -> 真实KKS`）。
+    /// Rust 下级与 Go 中央计算均不识别该别名，运行期会因 `MissingVariable` 回退默认值。
+    pub non_runtime_aliases: Vec<String>,
     /// 该规则在 calc.toml 中的起始行号（`[[rules]]` 那一行，1-based）。
     /// 0 表示未知。
     pub source_line: usize,
@@ -66,6 +69,7 @@ pub const ISSUE_LABELS: &[(&str, &str)] = &[
     ("max<min", "max<min"),
     ("dup_kks", "KKS 重复"),
     ("csv_collide", "CSV 重名"),
+    ("non_runtime_alias", "非运行期别名"),
     ("base_missing", "变量缺失"),
 ];
 
@@ -100,6 +104,7 @@ impl RuleReport {
             "max<min" => self.limits_inconsistent,
             "dup_kks" => self.duplicate_kks,
             "csv_collide" => self.collides_with_csv,
+            "non_runtime_alias" => !self.non_runtime_aliases.is_empty(),
             "base_missing" => !self.missing_in_csv.is_empty(),
             _ => false,
         }
@@ -110,6 +115,8 @@ impl RuleReport {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GlobalSummary {
     pub total_rules: usize,
+    /// `calc.toml` 中声明的中央计算 `[[state_inputs]]` 数量。
+    pub state_inputs_count: usize,
     pub compile_failed: usize,
     pub in_cycle: usize,
     pub blocked_by_cycle: usize,
@@ -121,9 +128,10 @@ pub struct GlobalSummary {
     pub csv_loaded: bool,
     /// CSV 真实数据点数量，仅包含 `Pre + KKS`。
     pub csv_real_kks: usize,
-    /// CSV 可匹配变量名数量：包含 `Pre + KKS` 和 `COM_DeviceID_PreKKS` 派生别名。
+    /// CSV 运行期可匹配变量名数量，仅包含真实 `Pre + KKS`（不含非运行期派生别名）。
     pub csv_match_names: usize,
     pub csv_collisions: usize,
+    pub non_runtime_alias_vars: usize,
     pub base_vars_missing: usize,
 }
 
@@ -245,8 +253,8 @@ impl Thresholds {
         {
             return Severity::Critical;
         }
-        // 表达式变量既不是有效计算输出，也未匹配到 CSV 点位 → High。
-        if !r.missing_in_csv.is_empty() {
+        // 表达式变量既不是有效计算输出/状态输入，也未匹配到 CSV 真实点位（含非运行期别名） → High。
+        if !r.missing_in_csv.is_empty() || !r.non_runtime_aliases.is_empty() {
             return Severity::High;
         }
 

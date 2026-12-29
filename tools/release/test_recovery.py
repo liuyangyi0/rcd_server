@@ -95,6 +95,19 @@ class RecoveryTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, 'another deployment'):
             self.finish()
 
+    def test_unfinished_lifecycle_or_other_host_marker_blocks_recovery(self):
+        self.interrupted()
+        control_dir = self.runner.entry.parent / '.rcd-host-control'
+        control_dir.mkdir()
+        durable_json(control_dir / 'lifecycle.json', {'request_id': 'op-1', 'state': 'unknown'})
+        with self.assertRaisesRegex(RuntimeError, 'lifecycle'):
+            self.finish()
+        durable_json(control_dir / 'lifecycle.json', {'request_id': 'op-1', 'state': 'succeeded'})
+        host_marker = self.runner.entry.parent / '.rcd-host-release-active.json'
+        durable_json(host_marker, {'deployment_id': 'other-op', 'record': '/tmp/other', 'state': 'running'})
+        with self.assertRaisesRegex(RuntimeError, 'another deployment'):
+            self.finish()
+
     def test_corrupt_backup_or_replaced_binary_prevents_remote_mutation(self):
         self.interrupted()
         count = len(self.mutations())

@@ -115,8 +115,29 @@ class HostSetupTests(unittest.TestCase):
             operation.d = SimpleNamespace(stopped=lambda: None, step=lambda name, action: action())
             operation.application_start()
             self.assertFalse(hold.exists())
-            self.assertEqual(calls, [('enable', 'rcd-app-demo.service'), ('start', '--no-block', 'rcd-app-demo.service')])
+            self.assertEqual(calls, [('start', '--no-block', 'rcd-app-demo.service'), ('enable', 'rcd-app-demo.service')])
             self.assertEqual(operation.acceptance['state'], 'running')
+
+    def test_failed_application_start_restores_hold_and_never_enables(self):
+        from service_control import ServiceControl
+        with tempfile.TemporaryDirectory() as directory:
+            hold = Path(directory) / 'manual-stop.json'
+            setup.new_file(hold, json.dumps(setup.first_install_hold(request())).encode(), 0o600)
+            calls = []
+            operation = object.__new__(ServiceControl)
+            operation.hold = hold
+            operation.expected = 'c' * 64
+            operation.r = SimpleNamespace(
+                require_application_service=lambda: None,
+                p={'control': {'unit': 'rcd-app-demo.service'}},
+                systemctl=lambda *args: calls.append(args),
+                accept=lambda digest: (_ for _ in ()).throw(RuntimeError('accept failed')))
+            operation.d = SimpleNamespace(stopped=lambda: None, step=lambda name, action: action())
+            with self.assertRaisesRegex(RuntimeError, 'accept failed'):
+                operation.application_start()
+            self.assertTrue(hold.is_file())
+            self.assertEqual(json.loads(hold.read_text())['desired_state'], 'stopped')
+            self.assertEqual(calls, [('start', '--no-block', 'rcd-app-demo.service')])
 
     def test_safe_publish_cannot_overwrite_or_follow_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -342,6 +363,21 @@ class HostSetupTests(unittest.TestCase):
             self.assertFalse((root / 'var/lib/rcd-host-setup' / (req['operation_id'] + '.json')).exists())
             self.assertFalse((root / 'opt/rcd/bin/.rcd-host-release-active.json').exists())
 
+    def test_symlink_runtime_directory_rejected_before_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            req, archive = self.build_archive(root)
+            req['application'] = application()
+            target_dir = root / 'empty-target'
+            target_dir.mkdir()
+            runtime_link = root / 'var/lib/rcd/apps/demo'
+            runtime_link.parent.mkdir(parents=True)
+            runtime_link.symlink_to(target_dir, target_is_directory=True)
+            with self.fixture_install(root), self.assertRaises(setup.InstallNotStarted):
+                setup.install(req, archive)
+            self.assertFalse((root / 'var/lib/rcd-host-setup' / (req['operation_id'] + '.json')).exists())
+            self.assertFalse((root / 'opt/rcd/bin/.rcd-host-release-active.json').exists())
+
     def test_failure_after_intent_retains_unknown_and_reconcile_never_reinstalls(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -379,7 +415,7 @@ class HostSetupTests(unittest.TestCase):
 
     def test_unfinished_marker_states_are_not_fresh_install_failures(self):
         for path, state in (('opt/rcd/bin/.rcd-host-release-active.json', 'failed'),
-                            ('opt/rcd/apps/demo/bin/.demo.release-active.json', 'recovered'),
+                            ('opt/rcd/apps/demo/bin/.demo.release-active.json', 'running'),
                             ('opt/rcd/apps/demo/bin/.demo.release-active.json', 'failed')):
             with self.subTest(path=path, state=state), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -392,6 +428,23 @@ class HostSetupTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError) as error:
                         setup.install(req, archive)
                     self.assertNotIsInstance(error.exception, setup.InstallNotStarted)
+
+    def test_recovered_component_marker_does_not_block_first_install(self):
+        for path in ('opt/rcd/bin/.rcd_server.release-active.json',
+                     'opt/rcd/apps/demo/bin/.demo.release-active.json'):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                req, archive = self.build_archive(root)
+                req['application'] = application()
+                marker = root / path
+                marker.parent.mkdir(parents=True)
+                marker.write_text(json.dumps({'state': 'recovered'}))
+                context = {'intent': False}
+                with self.fixture_install(root):
+                    setup.mark_prior_intents(req, context)
+                    self.assertFalse(context['intent'])
+                    report = setup.install(req, archive)
+                self.assertEqual(report['state'], 'installed_stopped')
 
     def test_corrupt_prior_journal_cannot_release_unknown_reservation(self):
         with tempfile.TemporaryDirectory() as directory:

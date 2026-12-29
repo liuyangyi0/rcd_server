@@ -6,6 +6,7 @@ unit and service owner are retained through one removable systemd drop-in. This
 requires a manually established control maintenance window, not a software fence.
 """
 import argparse
+from contextlib import closing
 import fcntl
 import json
 import os
@@ -15,11 +16,62 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import time
-import urllib.request
+import types
 
-from release import absolute, atomic_copy, run, sha, within
+from deployment import require_no_unfinished_release, target_lock
+from release import absolute, atomic_copy, http_get_json, run, sha, within
+
+
+def _ensure_directory_nofollow(path, mode=0o755, owner=None):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('fixed absolute directory required: ' + str(path))
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            created = False
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, mode, dir_fd=fd)
+                os.fsync(fd)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                created = True
+            os.close(fd)
+            fd = next_fd
+            if created:
+                os.fchmod(fd, mode)
+                if owner is not None:
+                    os.fchown(fd, owner.pw_uid, owner.pw_gid)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_exclusive_text(path, content, mode, owner=None, dir_mode=0o755, dir_owner=None):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts or not path.name:
+        raise ValueError('fixed absolute target path required: ' + str(path))
+    parent_fd = _ensure_directory_nofollow(path.parent, mode=dir_mode, owner=dir_owner)
+    try:
+        fd = os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, mode)
+            if owner is not None:
+                os.fchown(fd, owner.pw_uid, owner.pw_gid)
+            with os.fdopen(fd, 'wb', closefd=False) as stream:
+                stream.write(content.encode('utf-8'))
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def service_environment(content, role, instance):
@@ -64,7 +116,7 @@ def check_databases(root):
     result = {}
     for path in root.rglob('*'):
         if path.is_file() and path.suffix in ('.db', '.sqlite'):
-            with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
                 if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise RuntimeError('database integrity failure: ' + str(path))
                 result[str(path.relative_to(root))] = db.execute('PRAGMA user_version').fetchone()[0]
@@ -110,16 +162,17 @@ class Migration:
         if self.p['scope'] != 'user':
             raise ValueError('unsupported service scope')
         return run('runuser', '-u', self.p['account'], '--', 'env',
-                   'XDG_RUNTIME_DIR=/run/user/' + str(self.account.pw_uid), 'systemctl', '--user', *args)
+                   'XDG_RUNTIME_DIR=/run/user/' + str(self.account.pw_uid),
+                   'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' + str(self.account.pw_uid) + '/bus',
+                   'systemctl', '--user', *args)
 
     def pid(self):
         return int(self.systemctl('show', self.p['unit'], '-p', 'MainPID', '--value'))
 
     def process(self):
-        request = urllib.request.Request('http://127.0.0.1:8090/api/v1/process',
-                                         headers={'X-RCD-Instance-ID': self.p['instance']})
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return json.load(response)
+        return http_get_json('http://127.0.0.1:8090/api/v1/process',
+                             headers={'X-RCD-Instance-ID': self.p['instance']},
+                             timeout=5, limit=1 << 20)
 
     def save(self, phase):
         self.record['phase'] = phase
@@ -130,9 +183,9 @@ class Migration:
         print(json.dumps({'phase': phase, 'host': self.p['host'], 'role': self.p['role'], 'backup': str(self.backup)}), flush=True)
 
     def preflight(self):
-        if self.dropin.exists() or self.backup.exists() or self.data.exists() or self.env.exists() or self.logs.exists():
+        if any(p.exists() or p.is_symlink() for p in (self.dropin, self.backup, self.data, self.env, self.logs)):
             raise RuntimeError('migration destination/record already exists; inspect instead of repeating')
-        if self.p['role'] == 'lower-stack' and (self.agent.exists() or self.agent_logs.exists()):
+        if self.p['role'] == 'lower-stack' and any(p.exists() or p.is_symlink() for p in (self.agent, self.agent_logs)):
             raise RuntimeError('agent destination already exists')
         pid = self.pid()
         image = Path('/proc/' + str(pid) + '/exe')
@@ -234,26 +287,28 @@ class Migration:
                 (self.data / 'logs').symlink_to(self.logs, target_is_directory=True)
             own_tree(self.data, self.account.pw_uid, self.account.pw_gid)
             own_tree(self.logs, self.account.pw_uid, self.account.pw_gid)
-            Path('/opt/rcd/bin').mkdir(parents=True, exist_ok=True)
+            os.close(_ensure_directory_nofollow(Path('/opt/rcd/bin'), mode=0o755))
             for name in self.p['artifacts']:
                 dest = Path('/opt/rcd/bin') / name
-                if dest.exists():
+                if dest.exists() or dest.is_symlink():
                     raise RuntimeError('new executable entry already exists: ' + str(dest))
-                atomic_copy(self.release / name, dest)
-                dest.chmod(0o755)
-            self.env.parent.mkdir(parents=True, exist_ok=True)
+                atomic_copy(self.release / name, dest, executable=True)
             content = Path(self.p['old_env']).read_text() if self.p.get('old_env') else ''
-            self.env.write_text(service_environment(content, self.p['role'], self.p['instance']))
-            self.env.chmod(0o600)
-            os.chown(self.env, self.account.pw_uid, self.account.pw_gid)
+            _write_exclusive_text(self.env, service_environment(content, self.p['role'], self.p['instance']),
+                                  mode=0o600, owner=self.account, dir_mode=0o755)
             # These are reviewed deployment args, not HTTP/user business inputs.
             args = self.p['new_argv']
             for arg in args:
                 if not re.fullmatch(r'[A-Za-z0-9_./:=+@,-]+', arg):
                     raise ValueError('unsupported systemd argument; use an explicitly reviewed unit')
-            self.dropin.parent.mkdir(parents=True, exist_ok=True)
-            self.dropin.write_text('[Service]\nEnvironmentFile=\nEnvironmentFile=' + str(self.env) +
-                                   '\nWorkingDirectory=' + str(self.data) + '\nExecStart=\nExecStart=' + ' '.join(args) + '\n')
+            dropin_text = ('[Service]\nEnvironmentFile=\nEnvironmentFile=' + str(self.env) +
+                           '\nWorkingDirectory=' + str(self.data) + '\nExecStart=\nExecStart=' + ' '.join(args) + '\n')
+            user_scope = self.p['scope'] == 'user'
+            _write_exclusive_text(self.dropin, dropin_text,
+                                  mode=0o600 if user_scope else 0o644,
+                                  owner=self.account if user_scope else None,
+                                  dir_mode=0o750 if user_scope else 0o755,
+                                  dir_owner=self.account if user_scope else None)
             self.save('installed')
             self.systemctl('daemon-reload')
             self.systemctl('start', self.p['unit'])
@@ -306,9 +361,24 @@ def main():
         parser.error('requires a current, manually established control maintenance window')
     runner = Migration(json.loads(Path(args.profile).read_text()), args.host, args.role)
     # Host-wide deployment lock; serializes installer invocations, not commands.
-    with open('/run/lock/rcd-path-migration.lock', 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        print(json.dumps(getattr(runner, args.action)()))
+    os.close(_ensure_directory_nofollow(Path('/run/lock'), mode=0o755))
+    os.close(_ensure_directory_nofollow(Path('/opt/rcd/bin'), mode=0o755))
+    lock_fd = os.open('/run/lock/rcd-path-migration.lock',
+                      os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError('migration lock must be a regular non-linked file')
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        host_lock_target = types.SimpleNamespace(
+            entry=Path('/opt/rcd/bin') / ('RcdAgent' if args.role == 'lower-stack' else 'RcdManager'),
+            runtime=runner.data,
+            p={'component': 'agent' if args.role == 'lower-stack' else 'manager'})
+        with target_lock(host_lock_target):
+            require_no_unfinished_release(host_lock_target)
+            print(json.dumps(getattr(runner, args.action)()))
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == '__main__':

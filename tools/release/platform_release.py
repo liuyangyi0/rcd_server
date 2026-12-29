@@ -8,17 +8,22 @@ import tempfile
 import shutil
 
 from component_deployment import ComponentDeployment, compatible
-from deployment import durable_json
+from deployment import durable_json, target_lock
 from orchestration import identifier, stage
 from release import Release, sha
 from release_probe import public_error
 
 
 def stage_public(r, incoming, manifest_sha, operation):
-    if incoming.is_symlink() or not incoming.is_dir() or sha(incoming / 'manifest.json') != manifest_sha:
+    manifest_path = incoming / 'manifest.json'
+    binary_path = incoming / 'binary'
+    if (incoming.is_symlink() or not incoming.is_dir()
+            or manifest_path.is_symlink() or not manifest_path.is_file()
+            or binary_path.is_symlink() or not binary_path.is_file()
+            or sha(manifest_path) != manifest_sha):
         raise RuntimeError('transferred package manifest mismatch')
-    m = json.loads((incoming / 'manifest.json').read_text())
-    if m.get('schema_version') != 1 or m.get('component') != r.p['component'] or m.get('binary_sha256') != sha(incoming / 'binary'):
+    m = json.loads(manifest_path.read_text())
+    if m.get('schema_version') != 1 or m.get('component') != r.p['component'] or m.get('binary_sha256') != sha(binary_path):
         raise RuntimeError('transferred package component or hash mismatch')
     fields = ('component', 'version', 'release_id', 'commit', 'source_sha256', 'dirty', 'built_at', 'target')
     info = dict({k: m[k] for k in fields}, schema_version=1)
@@ -88,22 +93,41 @@ def main():
         print(json.dumps(report, ensure_ascii=False)); return
     if not args.commands_paused or not args.initiator or len(args.initiator) > 128: p.error('current command pause and actor required')
     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if output.exists() or d.path.exists():
-        raise RuntimeError('operation was already attempted; inspect the original evidence, never execute again')
     failed = False
+    persisted = False
     try:
-        result = d.deploy(artifact, args.initiator)
-        report.update(state=result['state'], acceptance=result['acceptance'], binary_sha256=result['acceptance']['binary_sha256'])
-    except Exception as error:
-        failed = True
-        report['state'] = (d.record or {}).get('state', 'failed_before_install')
-        stages = (d.record or {}).get('stages', [])
-        detail = public_error(error, stages[-1]['stage'] if stages else '')
-        report['error'] = detail['message']
-        report['error_code'] = detail['code']
-    finally:
-        report['stages'] = public_stages(d.record or {})
-        durable_json(output, report)
+        with target_lock(r):
+            if output.exists() or output.is_symlink() or d.path.exists() or d.path.is_symlink():
+                raise RuntimeError('operation was already attempted; inspect the original evidence, never execute again')
+            try:
+                result = d.deploy(artifact, args.initiator, _locked=True)
+                report.update(state=result['state'], acceptance=result['acceptance'], binary_sha256=result['acceptance']['binary_sha256'])
+            except BaseException as error:
+                failed = True
+                if d.record is not None:
+                    recorded = d.record.get('state')
+                    if not isinstance(error, Exception):
+                        report['state'] = recorded if recorded in ('unknown', 'needs_maintenance', 'recovery_failed') else 'unknown'
+                    else:
+                        report['state'] = recorded if recorded and recorded != 'running' else 'unknown'
+                else:
+                    report['state'] = 'failed_before_install'
+                stages = (d.record or {}).get('stages', [])
+                if isinstance(error, Exception):
+                    detail = public_error(error, stages[-1]['stage'] if stages else '')
+                    report['error'] = detail['message']
+                    report['error_code'] = detail['code']
+                else:
+                    report['error'] = '执行被中断；请补查原事务，不会自动重复执行'
+                    report['error_code'] = 'interrupted'
+                raise
+            finally:
+                report['stages'] = public_stages(d.record or {})
+                durable_json(output, report)
+                persisted = True
+    except Exception:
+        if not (failed and persisted):
+            raise
     print(json.dumps(dict(report, report_path=str(output)), ensure_ascii=False))
     if failed or report['state'] != 'succeeded': raise SystemExit(1)
 

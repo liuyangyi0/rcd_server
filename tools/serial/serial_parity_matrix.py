@@ -105,14 +105,16 @@ def proc_snapshot():
 def progress(path):
     counts = collections.Counter()
     marks = 0
+    if not path.exists():
+        return dict(counts), marks
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if row.get("type") == "query":
+        if isinstance(row, dict) and row.get("type") == "query" and isinstance(row.get("result"), str):
             counts[row["result"]] += 1
-            marks += bool(row["error_marks"])
+            marks += bool(row.get("error_marks"))
     return dict(counts), marks
 
 
@@ -187,14 +189,13 @@ def main():
                     env.update(overrides)
                     stem = f"{args.prefix}-{name}-{Path(port).name}"
                     log = args.output / (stem + ".jsonl")
-                    with (
-                        log.open("x", encoding="utf-8", errors="replace") as output,
-                        (args.output / (stem + ".err")).open("x", encoding="utf-8", errors="replace") as errors,
-                    ):
-                        process = subprocess.Popen(
-                            ["timeout", "-k", "3s", f"{args.seconds + 12}s", str(args.probe),
-                             port, str(entries[0][2]), str(args.seconds), "0", mode, rx, query],
-                            stdout=output, stderr=errors, env=env, start_new_session=True)
+                    error_log = args.output / (stem + ".err")
+                    with log.open("x", encoding="utf-8", errors="replace") as output:
+                        with error_log.open("x", encoding="utf-8", errors="replace") as errors:
+                            process = subprocess.Popen(
+                                ["timeout", "-k", "3s", f"{args.seconds + 12}s", str(args.probe),
+                                 port, str(entries[0][2]), str(args.seconds), "0", mode, rx, query],
+                                stdout=output, stderr=errors, env=env, start_new_session=True)
                     children.append((process, log))
                 last_progress = started
                 while any(p.poll() is None for p, _ in children) and not stop_requested:

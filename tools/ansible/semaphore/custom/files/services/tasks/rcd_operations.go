@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,9 +18,32 @@ import (
 	"time"
 
 	"github.com/semaphoreui/semaphore/db"
+	"github.com/semaphoreui/semaphore/db_lib"
 	"github.com/semaphoreui/semaphore/services/rcd"
 	"github.com/semaphoreui/semaphore/util"
 )
+
+func normalizePlaybookPath(raw string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = stdpath.Clean(cleaned)
+	return strings.TrimPrefix(cleaned, "./")
+}
+
+func isOneOffMigrationPlaybook(normalized string) bool {
+	switch normalized {
+	case "tools/ansible/identity-network.yml",
+		"tools/ansible/communication-agent.yml",
+		"tools/ansible/local-network-46.yml",
+		"tools/ansible/identity-platform.yml",
+		"tools/ansible/identity-platform-origin.yml",
+		"tools/ansible/local-network-platform-restart.yml":
+		return true
+	}
+	return false
+}
 
 var rcdReleaseSubmission sync.Mutex
 
@@ -82,12 +106,17 @@ func (p *TaskPool) prepareRCDRelease(task *db.Task, project int, user *int) (fun
 	if err != nil {
 		return nil, err
 	}
-	if tpl.Playbook == "tools/ansible/semaphore-release.yml" || task.Playbook == "tools/ansible/semaphore-release.yml" {
+	tplPlaybook := normalizePlaybookPath(tpl.Playbook)
+	taskPlaybook := normalizePlaybookPath(task.Playbook)
+	if tplPlaybook == "tools/ansible/semaphore-release.yml" || taskPlaybook == "tools/ansible/semaphore-release.yml" {
 		return nil, fmt.Errorf("请从设备与版本页面创建升级或恢复，不再运行旧发布模板")
 	}
-	if tpl.Playbook != "tools/ansible/release-platform.yml" && tpl.Playbook != "tools/ansible/control-platform.yml" {
+	if isOneOffMigrationPlaybook(tplPlaybook) || isOneOffMigrationPlaybook(taskPlaybook) {
+		return nil, fmt.Errorf("一次性迁移剧本不允许通过 Semaphore 任务队列执行")
+	}
+	if tplPlaybook != "tools/ansible/release-platform.yml" && tplPlaybook != "tools/ansible/control-platform.yml" {
 		delete(task.Params, "rcd_operation_id")
-		if task.Playbook == "tools/ansible/release-platform.yml" || task.Playbook == "tools/ansible/control-platform.yml" {
+		if taskPlaybook == "tools/ansible/release-platform.yml" || taskPlaybook == "tools/ansible/control-platform.yml" {
 			return nil, rcd.ErrInvalid
 		}
 		return nil, nil
@@ -156,10 +185,33 @@ func rcdReleaseExtraVars(store db.Store, task db.Task, vars map[string]any) erro
 		return err
 	}
 	if err = ValidateRCDOperationTemplate(store, task.ProjectID, o); err != nil {
-		return err
+		return &db_lib.AnsibleLaunchError{Err: err}
 	}
 	if o.State != "queued" {
 		return fmt.Errorf("发布已取消、已执行或待确认，禁止重新派发")
+	}
+	root := os.Getenv("SEMAPHORE_RCD_PACKAGES_PATH")
+	reports := ReleaseReportDirectory(root, task.ProjectID, task.ID)
+	if err = os.MkdirAll(reports, 0700); err != nil {
+		return &db_lib.AnsibleLaunchError{Err: err}
+	}
+	if !o.ServiceControl() {
+		packages, err := rcd.NewPackages(repo, root)
+		if err != nil {
+			return &db_lib.AnsibleLaunchError{Err: err}
+		}
+		p, err := repo.Get(context.Background(), task.ProjectID, o.Request.PackageID)
+		if err != nil {
+			return &db_lib.AnsibleLaunchError{Err: err}
+		}
+		if !p.Enabled || p.Revision != o.Request.PackageRevision || p.Manifest.BinarySHA256 != o.Package.BinarySHA256 {
+			return &db_lib.AnsibleLaunchError{Err: fmt.Errorf("%w: 软件包已停用、修订变化或摘要不匹配", rcd.ErrConflict)}
+		}
+		f, err := packages.OpenArchive(task.ProjectID, p)
+		if err != nil {
+			return &db_lib.AnsibleLaunchError{Err: err}
+		}
+		f.Close()
 	}
 	// Native executor preparation is the one-way execution admission. Cancellation
 	// CAS may win first; a restarted task never re-enters an already running op.
@@ -167,35 +219,13 @@ func rcdReleaseExtraVars(store db.Store, task db.Task, vars map[string]any) erro
 	if err = repo.UpdateOperation(context.Background(), task.ProjectID, o, o.Revision); err != nil {
 		return err
 	}
-	root := os.Getenv("SEMAPHORE_RCD_PACKAGES_PATH")
-	reports := ReleaseReportDirectory(root, task.ProjectID, task.ID)
-	if err = os.MkdirAll(reports, 0700); err != nil {
-		return err
-	}
-	if o.ServiceControl() {
-		hosts := []string{}
-		for _, t := range o.Targets {
-			hosts = append(hosts, t.HostAlias)
-		}
-		vars["rcd_platform_control"] = map[string]any{"operation_id": o.ID, "task_id": task.ID, "component": o.Request.Component, "action": o.Request.Action, "actor": o.Actor, "targets": o.Targets, "hosts": hosts, "report_directory": reports, "commands_paused": o.Request.CommandsPaused, "application": o.Application, "project_id": task.ProjectID}
-		return nil
-	}
-	packages, err := rcd.NewPackages(repo, root)
-	if err != nil {
-		return err
-	}
-	p, err := repo.Get(context.Background(), task.ProjectID, o.Request.PackageID)
-	if err != nil {
-		return err
-	}
-	f, err := packages.OpenArchive(task.ProjectID, p)
-	if err != nil {
-		return err
-	}
-	f.Close()
 	hosts := []string{}
 	for _, t := range o.Targets {
 		hosts = append(hosts, t.HostAlias)
+	}
+	if o.ServiceControl() {
+		vars["rcd_platform_control"] = map[string]any{"operation_id": o.ID, "task_id": task.ID, "component": o.Request.Component, "action": o.Request.Action, "actor": o.Actor, "targets": o.Targets, "hosts": hosts, "report_directory": reports, "commands_paused": o.Request.CommandsPaused, "application": o.Application, "project_id": task.ProjectID}
+		return nil
 	}
 	vars["rcd_platform_release"] = map[string]any{"operation_id": o.ID, "task_id": task.ID, "component": o.Package.Component,
 		"actor": o.Actor, "action": o.Request.Action, "targets": o.Targets, "hosts": hosts, "report_directory": reports,
@@ -253,6 +283,9 @@ func confirmedRCDRecovery(o rcd.Operation, target rcd.ReleaseTarget, report rele
 	}
 	if o.Package.Component == "agent" {
 		return report.Acceptance["agent_http_ready"] == true
+	}
+	if rcd.IsApplicationComponent(o.Package.Component) {
+		return report.Acceptance["normal_process_ready"] == true
 	}
 	return report.Acceptance["opc_tcp_reachable"] == true
 }
@@ -408,5 +441,7 @@ func (p *TaskPool) scheduleRCDPostRelease(task db.Task) {
 }
 
 func IsRCDReleaseTemplate(playbook string) bool {
-	return strings.HasSuffix(playbook, "/release-platform.yml") || strings.HasSuffix(playbook, "/semaphore-release.yml") || strings.HasSuffix(playbook, "/control-platform.yml")
+	p := normalizePlaybookPath(playbook)
+	return p == "tools/ansible/release-platform.yml" || p == "tools/ansible/semaphore-release.yml" || p == "tools/ansible/control-platform.yml" ||
+		strings.HasSuffix(p, "/release-platform.yml") || strings.HasSuffix(p, "/semaphore-release.yml") || strings.HasSuffix(p, "/control-platform.yml")
 }

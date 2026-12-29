@@ -63,7 +63,9 @@ func TestRCDPackageCompatibilityAndHistoryShowActiveFirstInstall(t *testing.T) {
 	if err = repo.UpdateOperation(ctx, 1, o, o.Revision); err != nil {
 		t.Fatal(err)
 	}
-	setup, _, err := repo.CreateHostSetup(ctx, 1, rcd.HostSetupRequest{Name: "host", Address: d.Address, SSHPort: 22, SSHUser: "operator", ServiceAccount: "operator", SSHKeyID: 1, BecomeKeyID: 2}, "active-first-install", "admin", 1)
+	setupReq := rcd.HostSetupRequest{Name: "host", Address: d.Address, SSHPort: 22, SSHUser: "operator", ServiceAccount: "operator", SSHKeyID: 1, BecomeKeyID: 2}
+	install := rcd.HostSetupInstall{PackageID: p.ID, PackageRevision: p.Revision, Component: "communicate", ArchiveSHA256: p.ArchiveSHA256, BinarySHA256: p.Manifest.BinarySHA256}
+	setup, _, err := repo.CreateExistingFirstInstall(ctx, 1, d, setupReq, install, "active-first-install", "admin", 1, "linux/amd64")
 	if err != nil {
 		t.Fatal(err)
 	}

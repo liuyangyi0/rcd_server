@@ -116,11 +116,11 @@ NodeKey { NamespaceURI, Identifier }
 
 ### 通信程序同步发送输入
 
-新通信程序在 `urn:SerialServer` 的 Devices 下按原文档发布 `DATA.*` 变量：接收点只读，发送输入为可写的UInt32/String标量，不添加串口或方向前缀；Fire使用UInt32状态编号。管理端仅对当前所选来源目录中实际存在且可写的输入转发写入，不把它们当 `_Send` 控制命令或创建 ACK 等待。来源和连接 epoch 在写入开始时固定，错误/不明结果不重投、不换源。每个在途字段通过路由预占阻止组选源和维护竞态，不同字段允许批量并行写；完成下级 Write 后释放，不逐点持久化高频控制命令审计。
+新通信程序在下级 4842 的 `urn:SerialServer` Devices 下按原文档发布带点号的 `DATA.*` 变量：接收点只读，发送输入为可写的 UInt32/String 标量，不添加串口或方向前缀；Fire 使用 UInt32 状态编号。管理端 4840 对外发布 `urn:SerialServer` 中以 `DATA.` 或 `RcdSync.` 开头的通信变量时，统一将 NodeId、BrowseName 和 DisplayName 中的 `.` 改写为 `_`（即 `DATA_*` / `RcdSync_*`，如 `ns=2;s=DATA_Buildings_91UBH_Fire`），且**不在 4840 发布带点号的 `DATA.*` / `RcdSync.*` 节点**；管理端内部 `NodeKey`、缓存及向下级 4842 的读写仍使用原始点号名称，普通采集 KKS 保持原名。管理端仅对当前所选来源目录中实际存在且可写的输入转发写入，不把它们当 `_Send` 控制命令或创建 ACK 等待。来源和连接 epoch 在写入开始时固定，错误/不明结果不重投、不换源。每个在途字段通过路由预占阻止组选源和维护竞态，不同字段允许批量并行写；完成下级 Write 后释放，不逐点持久化高频控制命令审计。
 
-通信程序承担输入完整性、单字段新鲜度和组包。默认客户端每 5000 ms 刷新，15000 ms 未写入的必需字段导致停止发送；值相同的 Write 也刷新时间，管理端订阅不得刷新。刷新周期和超时由通信来源配置并通过只读节点公布，不自动改外部客户端定时器。TX 设置/状态与输入均排除来源冗余差异判断。OPC 写入成功仅表示输入缓存接收，串口完成写出及对端业务确认是不同层次；协议无 ACK 时不声称对端确认。
+通信程序承担输入完整性与组包；历史上按单字段超时自动停发输入的机制已退役（`TransmitStatus` 固定报告 `input_expiry_enabled = false`，只读节点 `InputRefreshIntervalMs` 与 `InputTimeoutMs` 均为 `0`，旧配置字段仅作兼容解析而不再生效）。客户端首次连接或通信程序重启后写入当前值，之后只需在值变化时写入；最后一次成功写入的值在通信程序本次运行期间持续保留并用于周期发送，直到被后续写入覆盖或通信程序重启（客户端断开不会在超时后自动停止发送）。接收侧超时仍按 `receive_timeout_ms` 判断。TX 设置/状态与输入均排除来源冗余差异判断。OPC 写入成功仅表示输入缓存接收，串口完成写出及对端业务确认是不同层次；协议无 ACK 时不声称对端确认。
 
-整包入口为 `ns=2;s=TransmitSnapshot` 可写String，状态为 `ns=2;s=TransmitStatus`，刷新/过期参数为 `InputRefreshIntervalMs` / `InputTimeoutMs`。管理端转发完整JSON字段集（上限64KiB），固定Session选源和epoch，保持维护栅栏，不创建ACK等待或自动重投。下级在单次临界区校验revision、完整字段集和类型后整体替换发送缓存。首次整包提交成功后，本进程该端口拒绝逐点写入，避免另一客户端拆改原子快照；未切换前保留逐点模式。选择路由不会撤回旧来源已接受的缓存，也不授予独占发送权。管理端保留对历史`RcdSync.*`来源的写入识别，但新通信程序不再发布这些前缀节点，原名升级需同步替换点表。普通同步字段仍受8192字节限制；非`_Send`数据写入不读取ACK时间基线。完整字段、状态及类型见[通信客户端说明](../../../communicate/docs/opc-client-guide.md)。
+整包入口为 `ns=2;s=TransmitSnapshot` 可写 String，状态为 `ns=2;s=TransmitStatus`，兼容只读节点 `InputRefreshIntervalMs` / `InputTimeoutMs` 现行恒为 `0`。注意 `TransmitSnapshot` JSON 中的 `fields` 键保留下级原始点号名称（例如 `DATA.Buildings.11UBE.Fire`），不可改写为下划线；管理端原样转发完整 JSON 字段集（上限 64 KiB），固定 Session 选源和 epoch，保持维护栅栏，不创建 ACK 等待或自动重投。下级在单次临界区校验 revision、完整字段集和类型后整体替换发送缓存。首次整包提交成功后，本进程该端口拒绝逐点写入，避免另一客户端拆改原子快照；未切换前保留逐点模式。选择路由不会撤回旧来源已接受的缓存，也不授予独占发送权。管理端保留对历史 `RcdSync.*` 来源的写入识别（并在 4840 对外改写为 `RcdSync_*`），但新通信程序不再发布这些前缀节点，原名升级需同步替换点表。普通同步字段仍受 8192 字节限制；非 `_Send` 数据写入不读取 ACK 时间基线。完整字段、状态及类型见[通信客户端说明](../../../communicate/docs/opc-client-guide.md)。
 
 上级服务端要求 namespace 顺序固定：
 
@@ -131,9 +131,9 @@ NodeKey { NamespaceURI, Identifier }
 | 2 | `urn:SerialServer` | 旧 RCD 点表兼容 |
 | 3 | `urn:RcdManager:management` | 管理节点 |
 
-`ns=2` 保留下级目录发现出的 string NodeId、BrowseName、数据类型、value rank、访问级别和父子关系：
+`ns=2` 保留下级目录发现出的数据类型、value rank、访问级别和父子关系；普通采集节点保留原始 string NodeId 与 BrowseName，而以 `DATA.` 或 `RcdSync.` 开头的通信变量在管理端 4840 对外统一改写为下划线 `DATA_*` / `RcdSync_*`（且不再发布带点号的 `DATA.*` / `RcdSync.*` 节点；下级 4842 与 `TransmitSnapshot` JSON `fields` 键保留点号）：
 
-- `Objects/Devices/<KKS>`；
+- `Objects/Devices/<KKS>`（通信变量在 4840 为 `DATA_*` / `RcdSync_*`）；
 - `Objects/Devices/<port>_Send`；
 - `Objects/Methods/<port>_SendCommand`；
 - 方法属性 `InputArguments` 和 `OutputArguments`。
@@ -221,9 +221,9 @@ Web 面板按来源和版本缓存，按标签按需请求，退出后释放配�
 
 写 `<port>_Send` 或 Call `<port>_SendCommand` 时，管理程序在操作开始时固化 Session、组、来源和端口。pending key 为 `source_id + port`。变量写入采用每物理端口 FIFO，最多 64 条（含正在执行的一条）；队满返回 `BadWaitingForResponse`，不覆盖已接收命令。同步 Method 不进入队列，有执行或排队命令时仍返回占用。
 
-队列仅位于管理端；下级继续一次执行一个事务，不改变串口时序、重试或 ACK 规则。每条接受的请求保存独立载荷、物理目标及连接代次，相同载荷不合并；只有取得上一条可信终态才派发下一条。下级明确报告 ACK 超时等失败后可以继续；管理端等待超时、通信中断或执行结果不明时终止该端口剩余队列并记明原因，不盲目发送。命令总期限从接受时开始（沿用 `CommandPendingTTL`，默认 30 秒），包括排队时间。进程重启不重放待发命令；持久化的 `Queued` 审计改记为中断失败。
+队列仅位于管理端；下级继续一次执行一个事务，不改变串口时序、重试或 ACK 规则。每条接受的请求保存独立载荷、物理目标及连接代次，相同载荷不合并；只有取得上一条可信终态才派发下一条。只有确认收到 ACK 或下级确认尚未发上串口线的失败（非 `ack_timeout` 且 `SentCount == 0`）后才可继续派发下一条；若下级报告 `Failed` + `ack_timeout`、`SentCount > 0` 或 `SentUnconfirmed`，以及管理端等待超时、通信中断或执行结果不明时，均须终止该端口剩余队列并记明原因，不盲目发送。命令总期限从接受时开始（沿用 `CommandPendingTTL`，默认 30 秒），包括排队时间。进程重启不重放待发命令；持久化的 `Queued` 审计改记为中断失败。
 
-`Groups/<group>/PendingCommandCount` 包含排队与执行；新增 `QueuedCommandCount`、`ExecutingCommandCount`、`CommandQueueCapacityPerPort` 供客户端观察。OPC Write 的 `Good` 只表示已接受，不能作为硬件执行成功。队列不是跨管理端的全局队列；其它管理端的竞争仍由下级物理端口互斥拒绝。新通信程序的`DATA.*`发送输入与`TransmitSnapshot`保持快照同步语义，不进入此命令队列。
+`Groups/<group>/PendingCommandCount` 包含排队与执行；新增 `QueuedCommandCount`、`ExecutingCommandCount`、`CommandQueueCapacityPerPort` 供客户端观察。OPC Write 的 `Good` 只表示已接受，不能作为硬件执行成功。队列不是跨管理端的全局队列；其它管理端的竞争仍由下级物理端口互斥拒绝。新通信程序的发送输入（下级 4842 为 `DATA.*`，管理端 4840 对外发布为 `DATA_*`）与 `TransmitSnapshot` 保持快照同步语义，不进入此命令队列。
 
 任一端口命令 pending 时，其所在组的默认源和所有 Session 选源均被锁定：OPC 返回 `BadWaitingForResponse`，REST 返回 HTTP 409。Session 中途关闭或来源随后断线不会将命令改投其他来源。
 

@@ -10,11 +10,13 @@ from a second serial port.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -159,13 +161,41 @@ def terminate(process: subprocess.Popen[str]) -> str:
     return output
 
 
+DEFAULT_OPC_PORT = 4841
+
+
+def normalize_endpoint(endpoint: str) -> tuple[str, int]:
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.scheme.lower() != "opc.tcp" or not parsed.hostname:
+        raise ValueError(f"invalid OPC UA endpoint (expected opc.tcp://host[:port]/): {endpoint}")
+    port = DEFAULT_OPC_PORT if parsed.port is None else parsed.port
+    if not 1 <= port <= 65535:
+        raise ValueError(f"invalid OPC UA port in endpoint: {endpoint}")
+    if parsed.port is not None:
+        return endpoint, port
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    netloc = f"{host}:{port}"
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo = f"{userinfo}:{parsed.password}"
+        netloc = f"{userinfo}@{netloc}"
+    normalized = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+    return normalized, port
+
+
+def extract_endpoint_port(endpoint: str) -> int:
+    _, port = normalize_endpoint(endpoint)
+    return port
+
+
 def parse_args(argv: Iterable[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run automated OPC UA to serial E2E test.")
     parser.add_argument("--server-serial", required=True, help="serial port opened by rcd_server, for example COM21")
     parser.add_argument("--monitor-serial", help="peer serial port used to read bytes and send ACK")
     parser.add_argument("--baud", type=int, default=28800)
     parser.add_argument("--hex", default="010602", help="command body without checksum")
-    parser.add_argument("--endpoint", default="opc.tcp://127.0.0.1:4841/")
+    parser.add_argument("--endpoint", default="opc.tcp://127.0.0.1:14841/")
     parser.add_argument("--startup-timeout", type=float, default=20.0)
     parser.add_argument("--serial-timeout", type=float, default=5.0)
     parser.add_argument("--server-timeout-ms", type=int, default=1000)
@@ -185,6 +215,7 @@ def parse_args(argv: Iterable[str]) -> argparse.Namespace:
 
 def main(argv: Iterable[str]) -> int:
     args = parse_args(argv)
+    endpoint, opc_port = normalize_endpoint(args.endpoint)
     server_exe = build_server(args.skip_build)
 
     temp_dir = Path(tempfile.mkdtemp(prefix="rcd_opc_e2e_"))
@@ -200,22 +231,26 @@ def main(argv: Iterable[str]) -> int:
         )
 
         print(f"SERVER DIR: {temp_dir}")
+        print(f"OPC ENDPOINT: {endpoint} (RCD_OPCUA_PORT={opc_port})")
         print(f"SERVER SERIAL: {args.server_serial}")
         if args.monitor_serial:
             print(f"MONITOR SERIAL: {args.monitor_serial}")
         else:
             print("MONITOR SERIAL: <none>; this can test OPC acceptance but cannot prove bytes on the wire")
 
+        server_env = os.environ.copy()
+        server_env["RCD_OPCUA_PORT"] = str(opc_port)
         process = subprocess.Popen(
             [str(temp_exe)],
             cwd=str(temp_dir),
+            env=server_env,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=1,
         )
         try:
-            ready, output = wait_for_opc(args.endpoint, args.startup_timeout)
+            ready, output = wait_for_opc(endpoint, args.startup_timeout)
             if not ready:
                 print("OPC READY: failed")
                 if output:
@@ -226,7 +261,7 @@ def main(argv: Iterable[str]) -> int:
                 PYTHON,
                 str(OPC_CLIENT),
                 "--endpoint",
-                args.endpoint,
+                endpoint,
                 "--port",
                 args.server_serial,
                 "--hex",
@@ -269,7 +304,7 @@ def main(argv: Iterable[str]) -> int:
                     PYTHON,
                     str(OPC_CLIENT),
                     "--endpoint",
-                    args.endpoint,
+                    endpoint,
                     "--port",
                     args.server_serial,
                     "--hex",

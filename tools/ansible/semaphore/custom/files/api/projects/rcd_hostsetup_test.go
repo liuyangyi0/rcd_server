@@ -360,3 +360,88 @@ func TestHostSetupEnsureScheduleCanRecoverAfterRegistration(t *testing.T) {
 		t.Fatal("registered device skipped schedule repair", store.calls, e)
 	}
 }
+
+func TestHostSetupConfirmKeysConflictKeepsUnconfirmedAndSucceedsAtomically(t *testing.T) {
+	store := dbsql.InitConfigCreateTestStore()
+	defer store.Close()
+	if _, e := store.Sql().Db.Exec("insert into project(id,created,name) values(1,CURRENT_TIMESTAMP,'RCD')"); e != nil {
+		t.Fatal(e)
+	}
+	repo, ctx := store.RCDRepository(), context.Background()
+	s, _, e := repo.CreateHostSetup(ctx, 1, rcd.HostSetupRequest{Name: "fixture", Address: "192.0.2.10", SSHPort: 22, SSHUser: "operator", SSHKeyID: 1, ServiceAccount: "operator"}, "fixture-confirm-keys", "operator", 1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	s.TemplateID = 9
+	s.HostKeys = []rcd.HostKey{{Algorithm: "ssh-ed25519", Fingerprint: "SHA256:testfp", PublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA=="}}
+	s.SetResult("awaiting_host_key", "")
+	s, e = repo.UpdateHostSetup(ctx, 1, s, s.Revision)
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := rcdHostSetupController{
+		store: store,
+		repo:  repo,
+		confirmHostKeys: func(rcd.HostSetup) error {
+			return rcd.ErrConflict
+		},
+	}
+	raw, _ := json.Marshal(map[string]any{"revision": s.Revision, "fingerprints": []string{"SHA256:testfp"}, "confirmed": true})
+	r := httptest.NewRequest("POST", "/", bytes.NewReader(raw))
+	r.Header.Set("If-Match", s.ETag())
+	r = helpers.SetContextValue(r, "project", db.Project{ID: 1})
+	r = helpers.SetContextValue(r, "user", &db.User{ID: 1, Username: "operator"})
+	r = mux.SetURLVars(r, map[string]string{"setup_id": s.ID})
+	w := httptest.NewRecorder()
+	c.confirmKeys(w, r)
+	if w.Code != 409 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	got, e := repo.HostSetup(ctx, 1, s.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got.State != "host_key_conflict" || got.HostKeysConfirmed || got.Phase != "keyscan" {
+		t.Fatalf("conflict persisted confirmed/probe state: %+v", got)
+	}
+	if _, lockErr := repo.ActiveHostSetup(ctx, 1, s.Request.Address); !errors.Is(lockErr, rcd.ErrNotFound) {
+		t.Fatal("host_key_conflict retained active lock", lockErr)
+	}
+}
+
+func TestHostSetupHistoricalInstalledStoppedSurvivesScheduleAndControlRebind(t *testing.T) {
+	store := dbsql.InitConfigCreateTestStore()
+	defer store.Close()
+	if _, e := store.Sql().Db.Exec("insert into project(id,created,name) values(1,CURRENT_TIMESTAMP,'RCD')"); e != nil {
+		t.Fatal(e)
+	}
+	repo, ctx := store.RCDRepository(), context.Background()
+	s, _, e := repo.CreateHostSetup(ctx, 1, rcd.HostSetupRequest{Name: "fixture", Address: "192.0.2.15", SSHPort: 22, SSHUser: "operator", SSHKeyID: 1, ServiceAccount: "operator"}, "fixture-historical-get", "operator", 1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	d, e := repo.AddDevice(ctx, 1, rcd.DeviceBinding{Name: "fixture", Address: "192.0.2.15", HostAlias: s.HostAlias(), InventoryID: 4, TemplateID: 12, ReleaseTemplateID: 13}, "operator")
+	if e != nil {
+		t.Fatal(e)
+	}
+	s.DeviceID = d.ID
+	s.InspectionTemplateID = 12
+	s.ControlTemplateID = 14
+	s.SetResult("installed_stopped", "")
+	s, e = repo.UpdateHostSetup(ctx, 1, s, s.Revision)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Simulate an admin later changing the device's control template and schedule.
+	if _, e = repo.BindControlTemplate(ctx, 1, d.ID, d.Revision, 99); e != nil {
+		t.Fatal(e)
+	}
+	scheduleStore := &setupScheduleStore{}
+	c := rcdHostSetupController{store: scheduleStore, repo: repo}
+	req := httptest.NewRequest("GET", "/", nil)
+	req = helpers.SetContextValue(req, "project", db.Project{ID: 1})
+	got, e := c.reconcile(req, s)
+	if e != nil || got.State != "installed_stopped" || scheduleStore.calls != 0 {
+		t.Fatalf("historical installed_stopped GET failed or re-checked schedule: err=%v calls=%d got=%+v", e, scheduleStore.calls, got)
+	}
+}

@@ -48,7 +48,8 @@ func TestRCDFirstInstallExcludesUpgradeAndServiceControlAdmission(t *testing.T) 
 	}
 	request := rcd.OperationRequest{PackageID: p.ID, PackageRevision: 1, Action: "upgrade", CommandsPaused: true, Targets: []rcd.OperationTarget{{DeviceID: d.ID, Revision: d.Revision}}}
 	setupRequest := rcd.HostSetupRequest{Name: "host", Address: d.Address, SSHPort: 22, SSHUser: "operator", ServiceAccount: "operator", SSHKeyID: 1, BecomeKeyID: 2}
-	setup, _, err := r.CreateHostSetup(ctx, 1, setupRequest, "first-setup", "admin", 1)
+	install := rcd.HostSetupInstall{PackageID: p.ID, PackageRevision: p.Revision, Component: "communicate", ArchiveSHA256: p.ArchiveSHA256, BinarySHA256: p.Manifest.BinarySHA256}
+	setup, _, err := r.CreateExistingFirstInstall(ctx, 1, d, setupRequest, install, "first-setup", "admin", 1, "linux/amd64")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestRCDFirstInstallExcludesUpgradeAndServiceControlAdmission(t *testing.T) 
 	go func() {
 		defer wg.Done()
 		<-start
-		_, _, e := r.CreateHostSetup(ctx, 1, setupRequest, "setup-race", "admin", 1)
+		_, _, e := r.CreateExistingFirstInstall(ctx, 1, d, setupRequest, install, "setup-race", "admin", 1, "linux/amd64")
 		results <- e
 	}()
 	close(start)

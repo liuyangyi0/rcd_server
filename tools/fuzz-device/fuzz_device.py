@@ -549,35 +549,48 @@ class FuzzRunner:
         frame = self.valid_frame()
         self.log('[rapid_fire] 发送100帧不等回复...')
         self.flush_buffers()
-        blast_data = frame * 100  # 记录实际发送的完整数据
         t0 = time.monotonic()
         send_ok = True
+        sent_frames = 0
         try:
             for i in range(100):
                 if self.stopped:
                     return
                 write_serial_frame(self.port, frame, self.baud, self.mark_space_parity)
+                sent_frames += 1
         except serial.SerialException as e:
             self.log(f'[rapid_fire] 写入错误: {e}', 'ERROR')
             send_ok = False
         elapsed = (time.monotonic() - t0) * 1000
+        blast_data = frame * sent_frames  # 记录实际发送的完整数据
 
         self._current_step += 1
         if self.progress_callback:
             self.progress_callback(self._current_step, self._total_steps)
 
+        if not send_ok:
+            self.log(
+                f'[rapid_fire/blast_100] 连发写入失败（仅发出 {sent_frames}/100 帧），本次极速连发未通过',
+                'ERROR',
+            )
+        else:
+            self.log(f'[rapid_fire/blast_100] 已完整发出 {sent_frames} 帧 ({len(blast_data)} 字节)')
+
         time.sleep(1.0)  # 等设备处理
         alive = self.check_alive()
-        self.log(f'[rapid_fire/blast_100] 设备: {"存活" if alive else "宕机!!"}',
-                 'INFO' if alive else 'ERROR')
+        effective_alive = alive and send_ok
+        self.log(
+            f'[rapid_fire/blast_100] 发送: {"完整(100帧)" if send_ok else f"失败({sent_frames}/100帧)"} | 设备: {"存活" if alive else "宕机!!"}',
+            'INFO' if effective_alive else 'ERROR',
+        )
 
-        result = TestResult('rapid_fire', 'blast_100', frame, None, alive, elapsed)
+        result = TestResult('rapid_fire', 'blast_100', blast_data, None, effective_alive, elapsed)
         self.results.append(result)
 
         if 'rapid_fire' in self.summaries:
             s = self.summaries['rapid_fire']
-            s.total = 100
-            s.record_alive(alive)
+            s.total = sent_frames
+            s.record_alive(effective_alive)
 
         self._current_step += 1
         if self.progress_callback:
@@ -722,7 +735,7 @@ class FuzzApp:
 
         ttk.Label(row0, text='端口:').pack(side='left')
         self.port_var = tk.StringVar()
-        self.port_combo = ttk.Combobox(row0, textvariable=self.port_var, width=12, state='readonly')
+        self.port_combo = ttk.Combobox(row0, textvariable=self.port_var, width=18, state='normal')
         self.port_combo.pack(side='left', padx=(2, 10))
         ttk.Button(row0, text='刷新', command=self._refresh_ports, width=4).pack(side='left', padx=(0, 10))
 

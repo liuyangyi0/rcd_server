@@ -18,11 +18,16 @@ function component(name, axios = {}, stored = new Map()) {
   const code = source.match(/<script>([\s\S]*?)<\/script>/)[1]
     .replace(/^import .*;\r?$/gm, '').replace('export default', 'module.exports =');
   const timers = [];
+  const sessionStored = new Map();
   const context = { module: { exports: {} }, axios, crypto: webcrypto, Blob,
     EventBus: { $emit() {} }, PermissionsCheck: {}, USER_PERMISSIONS: {},
     ReleaseWizard: {}, ComponentHistory: {}, ServiceControl: {}, MachineBinding: {}, HostStatus: {},
     SoftwareDefinitions: {}, HostEnrollment: {},
-    sessionStorage: { getItem() { return null; }, setItem() {} },
+    sessionStorage: {
+      getItem(key) { return sessionStored.has(key) ? sessionStored.get(key) : null; },
+      setItem(key, value) { sessionStored.set(key, String(value)); },
+      removeItem(key) { sessionStored.delete(key); },
+    },
     document: { title: '' },
     clearTimeout() {}, setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; } };
   const helpers = prepareView(context, stored);
@@ -38,7 +43,7 @@ function component(name, axios = {}, stored = new Map()) {
   for (const [key, get] of Object.entries(definition.computed || {})) {
     Object.defineProperty(state, key, { get: get.bind(state) });
   }
-  return { state, definition, timers, ...helpers };
+  return { state, definition, timers, sessionStored, ...helpers };
 }
 function pkg(id = 'p1', comp = 'lower') { return { id, revision: 1, manifest: { component: comp, version: id } }; }
 function device() { return { id: 'd1', revision: 2, state: 'checked', last_success_at: new Date().toISOString(), release_template_id: 1, inventory_id: 5, components: [{ component: 'lower', state: 'running' }] }; }
@@ -1087,4 +1092,61 @@ test('verified first-start history explains its time while repeated releases rem
   assert.equal(s.items.length, 2); assert.equal(s.total, 2);
   assert.match(s.historyNote(s.items[0]), /首次安装后启动确认/);
   assert.match(s.historyNote(s.items[0]), /启动验收时间/); assert.equal(s.historyNote(s.items[1]), '');
+});
+
+test('host enrollment clears pending flags on first-attempt 401/403/409 and higher-revision pre-install refreshes', async () => {
+  const { state: s } = enrollmentReady({
+    post: async () => { throw { response: { status: 409, data: { error: 'revision changed' } } }; },
+  });
+  s.userId = 7;
+  assert.match(s.storageKey(), /:7:/);
+  s.setup = setup('awaiting_host_key'); s.resumeId = s.setup.id;
+  s.cancelConfirmed = true;
+  await s.cancel();
+  assert.equal(s.pendingCancel, null);
+  s.keysConfirmed = true;
+  await s.confirmKeys();
+  assert.equal(s.pendingKeys, null);
+  s.setup = setup('ready_for_install');
+  s.packages = [pkg('p1')]; s.packageId = 'p1'; s.installConfirmed = true;
+  await s.install();
+  assert.equal(s.pendingInstall, null);
+  // After an ambiguous reply (pending set at revision 2), refreshing a higher revision
+  // in the same pre-install state without install clears stale pending flags.
+  s.pendingKeys = { revision: 2, fingerprints: ['SHA256:first'], confirmed: true };
+  s.accept({ ...setup('awaiting_host_key'), revision: 3 });
+  assert.equal(s.pendingKeys, null);
+  s.pendingInstall = { key: 'k', body: { revision: 3, package_id: 'p1' } };
+  s.pendingCancel = { revision: 3 };
+  s.accept({ ...setup('ready_for_install'), revision: 4, install: null });
+  assert.equal(s.pendingInstall, null);
+  assert.equal(s.pendingCancel, null);
+  // First-attempt 401 on cancel must not deadlock UI.
+  const { state: s2 } = enrollmentReady({
+    post: async () => { throw { response: { status: 401 } }; },
+  });
+  s2.setup = setup('ready_for_install'); s2.cancelConfirmed = true;
+  await s2.cancel();
+  assert.equal(s2.pendingCancel, null);
+});
+
+test('host enrollment falls back to legacy sessionStorage key when actor-scoped key is absent', () => {
+  const { state: s, sessionStored } = enrollmentReady({});
+  s.userId = 7;
+  sessionStored.set('rcd-host-setup:1:new', JSON.stringify({
+    setup_id: 'legacy-setup-id',
+    pending_create: { key: 'req-1', body: { ...s.request, name: 'Legacy Host' } },
+  }));
+  s.restore();
+  assert.equal(s.resumeId, 'legacy-setup-id');
+  assert.equal(s.request.name, 'Legacy Host');
+  assert.ok(sessionStored.has('rcd-host-setup:1:7:new'));
+  assert.equal(sessionStored.has('rcd-host-setup:1:new'), false);
+  // Actor-scoped key takes precedence when both keys exist.
+  const { state: s2, sessionStored: stored2 } = enrollmentReady({});
+  s2.userId = 7;
+  stored2.set('rcd-host-setup:1:new', JSON.stringify({ setup_id: 'old-id' }));
+  stored2.set('rcd-host-setup:1:7:new', JSON.stringify({ setup_id: 'scoped-id' }));
+  s2.restore();
+  assert.equal(s2.resumeId, 'scoped-id');
 });

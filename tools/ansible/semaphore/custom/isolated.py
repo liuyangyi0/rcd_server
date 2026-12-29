@@ -39,18 +39,36 @@ def main():
     for name in ('cookie_hash', 'cookie_encryption', 'access_key_encryption'):
         config[name] = base64.b64encode(secrets.token_bytes(32)).decode()
     config_path = root / 'config.json'
-    config_path.write_text(json.dumps(config))
-    config_path.chmod(0o600)
+    fd = os.open(config_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        stream.write(json.dumps(config))
+        stream.flush()
+        os.fsync(stream.fileno())
     password = secrets.token_urlsafe(24)
     login = root / 'browser-credentials.json'
-    login.write_text(json.dumps({'url': url, 'auth': 'rcd-test', 'password': password}))
-    login.chmod(0o600)
+    fd = os.open(login, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        stream.write(json.dumps({'url': url, 'auth': 'rcd-test', 'password': password}))
+        stream.flush()
+        os.fsync(stream.fileno())
     env = dict(os.environ, SEMAPHORE_RCD_PACKAGES_PATH=str(root / 'packages'))
     # Native CLI performs native migrations and password hashing.
+    probe = subprocess.run([str(args.binary), 'user', 'add', '--help'],
+                           env=env, text=True, capture_output=True, check=False, timeout=15)
+    help_text = (probe.stdout or '') + '\n' + (probe.stderr or '')
+    user_cmd = [str(args.binary), 'user', 'add', '--config', str(config_path),
+                '--login', 'rcd-test', '--name', 'RCD Test', '--email', 'rcd-test@example.invalid',
+                '--admin']
     with (root / 'setup.log').open('w') as output:
-        subprocess.run([str(args.binary), 'user', 'add', '--config', str(config_path),
-                        '--login', 'rcd-test', '--name', 'RCD Test', '--email', 'rcd-test@example.invalid',
-                        '--admin', '--password', password], env=env, stdout=output, stderr=subprocess.STDOUT, check=True)
+        if '--password-stdin' in help_text:
+            subprocess.run(user_cmd + ['--password-stdin'], env=env, input=password + '\n',
+                           text=True, stdout=output, stderr=subprocess.STDOUT, check=True)
+        elif '--stdin' in help_text:
+            subprocess.run(user_cmd + ['--stdin'], env=env, input=password + '\n',
+                           text=True, stdout=output, stderr=subprocess.STDOUT, check=True)
+        else:
+            subprocess.run(user_cmd + ['--password', password], env=env,
+                           stdout=output, stderr=subprocess.STDOUT, check=True)
     print('Isolated Semaphore: ' + url, flush=True)
     process = None
     def terminate(_signum, _frame):

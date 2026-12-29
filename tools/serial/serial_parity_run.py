@@ -13,6 +13,21 @@ from serial_parity_report import summarize
 stop_requested = False
 
 
+def gateway_running():
+    result = subprocess.run(
+        ["pgrep", "-x", "rcd_server"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    raise RuntimeError(
+        f"Cannot establish whether rcd_server is running (pgrep exited {result.returncode})"
+    )
+
+
 def stop(signum, frame):
     global stop_requested
     stop_requested = True
@@ -75,7 +90,7 @@ def main():
     for mode, rx_mode in variants:
         if stop_requested:
             break
-        if subprocess.run(["pgrep", "-x", "rcd_server"], stdout=subprocess.DEVNULL).returncode == 0:
+        if gateway_running():
             raise SystemExit("Refusing to test while rcd_server is running")
         phase = f"{args.prefix}-{mode}-{rx_mode}"
         print("PHASE_START", phase, "seconds", args.seconds, flush=True)
@@ -87,18 +102,22 @@ def main():
                 log = root / f"{stem}.jsonl"
                 error_log = root / f"{stem}.err"
                 # Exclusive creation prevents accidentally replacing prior test evidence.
-                with (
-                    log.open("x", encoding="utf-8", errors="replace") as output,
-                    error_log.open("x", encoding="utf-8", errors="replace") as error,
-                ):
-                    process = subprocess.Popen(
-                        ["timeout", "-k", "3s", f"{args.seconds + 10}s", str(root / "probe"),
-                         port, "28800", str(args.seconds), "0", mode, rx_mode, query],
-                        stdout=output, stderr=error, start_new_session=True)
+                with log.open("x", encoding="utf-8", errors="replace") as output:
+                    with error_log.open("x", encoding="utf-8", errors="replace") as error:
+                        process = subprocess.Popen(
+                            ["timeout", "-k", "3s", f"{args.seconds + 10}s", str(root / "probe"),
+                             port, "28800", str(args.seconds), "0", mode, rx_mode, query],
+                            stdout=output, stderr=error, start_new_session=True)
                 children.append((process, log))
             last_update = 0
             while any(p.poll() is None for p, _ in children) and not stop_requested:
-                if subprocess.run(["pgrep", "-x", "rcd_server"], stdout=subprocess.DEVNULL).returncode == 0:
+                try:
+                    running = gateway_running()
+                except (OSError, RuntimeError) as error:
+                    print(f"ABORT: {error}; releasing ports", flush=True)
+                    stop_requested = True
+                    break
+                if running:
                     print("ABORT: rcd_server started during the test; releasing ports", flush=True)
                     stop_requested = True
                     break

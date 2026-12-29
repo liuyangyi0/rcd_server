@@ -8,12 +8,43 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::Context;
-use rcd_server::calc_engine::config::{load_calc_config, normalize_data_type, CalcRule};
+use rcd_server::calc_engine::config::{normalize_data_type, CalcRule};
 use rcd_server::calc_engine::parser::{extract_variables as parser_extract, parse};
 use rcd_server::calc_engine::tokenizer::tokenize;
 use rcd_server::csv_parser::Config as CsvConfig;
+use serde::Deserialize;
 
 use crate::metrics::{GlobalSummary, RuleReport};
+
+#[derive(Deserialize, Debug, Default)]
+struct StateInputEntry {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct CalcFile {
+    #[serde(default)]
+    rules: Vec<CalcRule>,
+    #[serde(default)]
+    state_inputs: Vec<StateInputEntry>,
+}
+
+fn load_calc_file(path: &Path) -> anyhow::Result<CalcFile> {
+    if !path.is_file() {
+        anyhow::bail!("calc.toml 文件不存在或不是文件: {}", path.display());
+    }
+    let content = fs::read_to_string(path).with_context(|| format!("读取 {:?} 失败", path))?;
+    toml::from_str(&content).with_context(|| format!("解析 {:?} TOML 失败", path))
+}
+
+fn collect_state_input_names(entries: &[StateInputEntry]) -> HashSet<String> {
+    entries
+        .iter()
+        .filter(|entry| !entry.name.trim().is_empty())
+        .map(|entry| entry.name.clone())
+        .collect()
+}
 
 /// 加载结果：每条规则的报告 + 全局摘要。
 pub struct AnalyzeResult {
@@ -24,24 +55,28 @@ pub struct AnalyzeResult {
 /// CSV 交叉校验索引。
 ///
 /// - `real_kks` 只包含 CSV 真实数据点名 (`Pre + KKS`)，用于判断 `kks_calc` 是否与采集点重名。
-/// - `match_names` 包含真实数据点名和测试工具支持的派生别名，用于判断表达式变量是否能匹配到 CSV。
+/// - `match_names` 仅包含运行期真实可识别的 CSV 点名 (`Pre + KKS`)；不再静默放行
+///   `COM_DeviceID_PreKKS` 派生别名（Rust 下级与 Go 中央计算运行期均不识别该别名）。
+/// - `non_runtime_aliases` 记录 `COM_DeviceID_PreKKS -> 真实 KKS`，用于精准告警提示。
 #[derive(Debug, Clone, Default)]
 pub struct CsvCrossCheckIndex {
     pub real_kks: HashSet<String>,
     pub match_names: HashSet<String>,
+    pub non_runtime_aliases: HashMap<String, String>,
     pub total_records: usize,
 }
 
 /// 从指定路径加载 calc.toml，返回每条规则的分析报告。
 pub fn load_and_analyze(path: &Path) -> anyhow::Result<AnalyzeResult> {
-    if !path.is_file() {
-        anyhow::bail!("calc.toml 文件不存在或不是文件: {}", path.display());
-    }
-    let cfg = load_calc_config(path)
-        .map_err(|e| anyhow::anyhow!(e))
-        .with_context(|| format!("读取 {:?} 失败", path))?;
+    let cfg = load_calc_file(path)?;
+    let state_inputs = collect_state_input_names(&cfg.state_inputs);
     let lines = read_rule_lines(path).unwrap_or_default();
-    Ok(analyze_rules(cfg.rules, None, &lines))
+    Ok(analyze_rules_with_state_inputs(
+        cfg.rules,
+        &state_inputs,
+        None,
+        &lines,
+    ))
 }
 
 /// 加载 calc.toml + CSV 目录，返回每条规则的分析报告（含交叉校验）。
@@ -49,14 +84,15 @@ pub fn load_and_analyze_with_csv(
     calc_path: &Path,
     csv_index: &CsvCrossCheckIndex,
 ) -> anyhow::Result<AnalyzeResult> {
-    if !calc_path.is_file() {
-        anyhow::bail!("calc.toml 文件不存在或不是文件: {}", calc_path.display());
-    }
-    let cfg = load_calc_config(calc_path)
-        .map_err(|e| anyhow::anyhow!(e))
-        .with_context(|| format!("读取 {:?} 失败", calc_path))?;
+    let cfg = load_calc_file(calc_path)?;
+    let state_inputs = collect_state_input_names(&cfg.state_inputs);
     let lines = read_rule_lines(calc_path).unwrap_or_default();
-    Ok(analyze_rules(cfg.rules, Some(csv_index), &lines))
+    Ok(analyze_rules_with_state_inputs(
+        cfg.rules,
+        &state_inputs,
+        Some(csv_index),
+        &lines,
+    ))
 }
 
 /// 扫描 calc.toml 文本，返回每个 `[[rules]]` 块的起始行号（1-based）。
@@ -103,7 +139,12 @@ pub fn scan_csv_dir(dir: &Path) -> anyhow::Result<CsvCrossCheckIndex> {
                 for r in recs {
                     let kks = r.kks;
                     if let Some(scoped) = scoped_csv_variable_name(&conf, &kks) {
-                        index.match_names.insert(scoped);
+                        if scoped != kks {
+                            index
+                                .non_runtime_aliases
+                                .entry(scoped)
+                                .or_insert_with(|| kks.clone());
+                        }
                     }
                     index.real_kks.insert(kks.clone());
                     index.match_names.insert(kks);
@@ -113,6 +154,10 @@ pub fn scan_csv_dir(dir: &Path) -> anyhow::Result<CsvCrossCheckIndex> {
             Err(e) => errors.push(format!("{:?}: {}", f, e)),
         }
     }
+    // 若某条真实 CSV 点名恰好与派生别名相同，则以真实点名为准，不误标为非运行期别名。
+    index
+        .non_runtime_aliases
+        .retain(|alias, _| !index.real_kks.contains(alias));
     if !errors.is_empty() {
         anyhow::bail!("CSV 解析失败：{}", errors.join("；"));
     }
@@ -157,8 +202,18 @@ struct PrelimRule {
     is_self_ref: bool,
 }
 
+#[cfg(test)]
 fn analyze_rules(
     raw: Vec<CalcRule>,
+    csv_index: Option<&CsvCrossCheckIndex>,
+    source_lines: &[usize],
+) -> AnalyzeResult {
+    analyze_rules_with_state_inputs(raw, &HashSet::new(), csv_index, source_lines)
+}
+
+fn analyze_rules_with_state_inputs(
+    raw: Vec<CalcRule>,
+    state_inputs: &HashSet<String>,
     csv_index: Option<&CsvCrossCheckIndex>,
     source_lines: &[usize],
 ) -> AnalyzeResult {
@@ -359,21 +414,28 @@ fn analyze_rules(
             let duplicate_kks = !rule.kks_calc.trim().is_empty()
                 && seen_count.get(&rule.kks_calc).copied().unwrap_or(0) > 1;
 
-            let (collides_with_csv, missing_in_csv) = if let Some(csv) = csv_index {
-                let collides = csv.real_kks.contains(&rule.kks_calc);
-                let missing: Vec<String> = if can_run {
-                    base_deps
-                        .iter()
-                        .filter(|v| !csv.match_names.contains(v.as_str()))
-                        .cloned()
-                        .collect()
+            let (collides_with_csv, missing_in_csv, non_runtime_aliases) =
+                if let Some(csv) = csv_index {
+                    let collides = csv.real_kks.contains(&rule.kks_calc);
+                    let mut missing = Vec::new();
+                    let mut alias_hits = Vec::new();
+                    if can_run {
+                        for v in &base_deps {
+                            if csv.match_names.contains(v.as_str())
+                                || state_inputs.contains(v.as_str())
+                            {
+                                continue;
+                            }
+                            if let Some(real_kks) = csv.non_runtime_aliases.get(v.as_str()) {
+                                alias_hits.push(format!("{} -> {}", v, real_kks));
+                            }
+                            missing.push(v.clone());
+                        }
+                    }
+                    (collides, missing, alias_hits)
                 } else {
-                    Vec::new()
+                    (false, Vec::new(), Vec::new())
                 };
-                (collides, missing)
-            } else {
-                (false, Vec::new())
-            };
 
             let source_line = source_lines.get(idx).copied().unwrap_or(0);
             RuleReport {
@@ -398,6 +460,7 @@ fn analyze_rules(
                 duplicate_kks,
                 collides_with_csv,
                 missing_in_csv,
+                non_runtime_aliases,
                 source_line,
             }
         })
@@ -409,6 +472,7 @@ fn analyze_rules(
     // 6) 全局摘要
     let mut summary = GlobalSummary {
         total_rules: reports.len(),
+        state_inputs_count: state_inputs.len(),
         ..Default::default()
     };
     for r in &reports {
@@ -439,6 +503,11 @@ fn analyze_rules(
         summary.csv_real_kks = csv.real_kks.len();
         summary.csv_match_names = csv.match_names.len();
         summary.csv_collisions = reports.iter().filter(|r| r.collides_with_csv).count();
+        summary.non_runtime_alias_vars = reports
+            .iter()
+            .flat_map(|r| r.non_runtime_aliases.iter())
+            .collect::<HashSet<_>>()
+            .len();
         summary.base_vars_missing = reports
             .iter()
             .flat_map(|r| r.missing_in_csv.iter())
@@ -672,15 +741,17 @@ mod tests {
         }
     }
 
-    fn csv_index(real: &[&str], aliases: &[&str]) -> CsvCrossCheckIndex {
+    fn csv_index(real: &[&str], non_runtime_aliases: &[(&str, &str)]) -> CsvCrossCheckIndex {
         let mut index = CsvCrossCheckIndex::default();
         for name in real {
             index.real_kks.insert((*name).to_string());
             index.match_names.insert((*name).to_string());
             index.total_records += 1;
         }
-        for name in aliases {
-            index.match_names.insert((*name).to_string());
+        for (alias, target) in non_runtime_aliases {
+            index
+                .non_runtime_aliases
+                .insert((*alias).to_string(), (*target).to_string());
         }
         index
     }
@@ -873,15 +944,15 @@ mod tests {
     }
 
     #[test]
-    fn scoped_csv_alias_matches_but_does_not_collide() {
-        let csv = csv_index(
-            &["9CYE94GH254_PUMP1_M_TEST_04KV"],
-            &["ttyAP3_64_9CYE94GH254_PUMP1_M_TEST_04KV"],
-        );
+    fn scoped_csv_alias_is_flagged_as_non_runtime_and_missing() {
         let alias = "ttyAP3_64_9CYE94GH254_PUMP1_M_TEST_04KV";
+        let real = "9CYE94GH254_PUMP1_M_TEST_04KV";
+        let csv = csv_index(&[real], &[(alias, real)]);
         let res = analyze(vec![rule("OUT", alias)], Some(&csv));
         let r = res.reports.iter().find(|r| r.name == "OUT").unwrap();
-        assert!(r.missing_in_csv.is_empty());
+        assert_eq!(r.missing_in_csv, vec![alias]);
+        assert_eq!(r.non_runtime_aliases, vec![format!("{} -> {}", alias, real)]);
+        assert_eq!(res.summary.non_runtime_alias_vars, 1);
 
         let alias_output = analyze(vec![rule(alias, "1")], Some(&csv));
         let r = alias_output
@@ -891,7 +962,7 @@ mod tests {
             .unwrap();
         assert!(!r.collides_with_csv);
 
-        let real_output = analyze(vec![rule("9CYE94GH254_PUMP1_M_TEST_04KV", "1")], Some(&csv));
+        let real_output = analyze(vec![rule(real, "1")], Some(&csv));
         assert!(real_output.reports[0].collides_with_csv);
     }
 
@@ -907,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_csv_dir_adds_scoped_com_device_alias() {
+    fn scan_csv_dir_records_scoped_alias_as_non_runtime_warning_not_valid_match() {
         let dir =
             std::env::temp_dir().join(format!("nesting-check-scoped-csv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -936,16 +1007,29 @@ PUMP1_M_TEST_04KV,bool,I,5,3,0,1,0,1
             csv.real_kks
         );
         assert!(
-            csv.match_names
+            !csv.match_names
                 .contains("ttyAP3_64_9CYE94GH254_PUMP1_M_TEST_04KV"),
-            "got: {:?}",
+            "non-runtime alias must not be silently accepted in match_names: {:?}",
             csv.match_names
+        );
+        assert_eq!(
+            csv.non_runtime_aliases
+                .get("ttyAP3_64_9CYE94GH254_PUMP1_M_TEST_04KV")
+                .map(String::as_str),
+            Some("9CYE94GH254_PUMP1_M_TEST_04KV")
         );
         let res = analyze(
             vec![rule("OUT", "ttyAP3_64_9CYE94GH254_PUMP1_M_TEST_04KV")],
             Some(&csv),
         );
-        assert!(res.reports[0].missing_in_csv.is_empty());
+        assert_eq!(
+            res.reports[0].missing_in_csv,
+            vec!["ttyAP3_64_9CYE94GH254_PUMP1_M_TEST_04KV"]
+        );
+        assert_eq!(
+            res.reports[0].non_runtime_aliases,
+            vec!["ttyAP3_64_9CYE94GH254_PUMP1_M_TEST_04KV -> 9CYE94GH254_PUMP1_M_TEST_04KV"]
+        );
         let alias_collision = analyze(
             vec![rule("ttyAP3_64_9CYE94GH254_PUMP1_M_TEST_04KV", "1")],
             Some(&csv),
@@ -953,6 +1037,64 @@ PUMP1_M_TEST_04KV,bool,I,5,3,0,1,0,1
         assert!(!alias_collision.reports[0].collides_with_csv);
         let real_collision = analyze(vec![rule("9CYE94GH254_PUMP1_M_TEST_04KV", "1")], Some(&csv));
         assert!(real_collision.reports[0].collides_with_csv);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn central_calc_state_inputs_do_not_report_false_base_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("nesting-check-state-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let calc_path = dir.join("calc.toml");
+        std::fs::write(
+            &calc_path,
+            r#"
+[[state_inputs]]
+name = "9CYE91_COMM_STATE"
+mode = "fixed"
+[[state_inputs.targets]]
+source_id = "rcd-46"
+port_id = "/dev/ttyWCH0"
+device_id = "11"
+
+[[state_inputs]]
+name = "GROUP_A_COMM_STATE"
+mode = "group_default"
+group_id = "group-a"
+[[state_inputs.targets]]
+source_id = "rcd-46"
+port_id = "/dev/ttyWCH0"
+device_id = "12"
+
+[[rules]]
+kks_calc = "VALID_CENTRAL"
+data_type = "bool"
+expression = "(9CYE91_COMM_STATE == 1) && (GROUP_A_COMM_STATE == 1) && (REAL_POINT > 0)"
+
+[[rules]]
+kks_calc = "MISSING_CENTRAL"
+data_type = "bool"
+expression = "(9CYE91_COMM_STATE == 1) && (UNKNOWN_POINT > 0)"
+"#,
+        )
+        .expect("写入中央 calc.toml");
+
+        let csv = csv_index(&["REAL_POINT"], &[]);
+        let res = load_and_analyze_with_csv(&calc_path, &csv).expect("解析中央 calc.toml");
+        assert_eq!(res.summary.state_inputs_count, 2);
+        let by_name: HashMap<&str, &RuleReport> =
+            res.reports.iter().map(|r| (r.name.as_str(), r)).collect();
+        assert!(
+            by_name["VALID_CENTRAL"].missing_in_csv.is_empty(),
+            "state_inputs 应被识别为有效运行期输入，不应误报 base_missing: {:?}",
+            by_name["VALID_CENTRAL"].missing_in_csv
+        );
+        assert_eq!(
+            by_name["MISSING_CENTRAL"].missing_in_csv,
+            vec!["UNKNOWN_POINT"]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

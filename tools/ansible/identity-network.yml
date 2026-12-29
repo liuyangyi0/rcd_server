@@ -1,21 +1,34 @@
 ---
-- name: Install local transport bindings by stable identity
-  hosts: rcd58:rcd46
+- name: Install local transport bindings by stable identity (one-off migration; requires explicit --limit)
+  hosts: rcd46:rcd58
   gather_facts: false
   serial: 1
   any_errors_fatal: true
   vars:
     local_identities:
-      rcd58: {source: rcd-58, agent: rcd92-58}
       rcd46: {source: rcd-46, agent: real-lower}
+      rcd58: {source: rcd-58, agent: rcd92-58}
   tasks:
-    - name: Require current authorization and reviewed target
+    - name: Require explicit single-host --limit, current authorization and reviewed target
       ansible.builtin.assert:
         that:
-          - rcd_local_network.commands_paused is sameas true
+          - ansible_limit is defined
+          - ansible_limit | default('') in ['rcd46', 'rcd58']
+          - ansible_play_hosts_all | length == 1
+          - inventory_hostname == ansible_limit
           - inventory_hostname in local_identities
-          - ansible_user == 'lenovo'
+          - rcd_local_network is defined
+          - rcd_local_network.commands_paused is sameas true
+          - rcd_local_network.sha256 is defined
           - rcd_local_network.sha256 is match('^[0-9a-f]{64}$')
+          - >-
+            inventory_hostname != 'rcd46' or (
+              rcd_local_network.binary is defined and
+              rcd_local_network.binary is match('^/[A-Za-z0-9_./-]+$') and
+              '..' not in rcd_local_network.binary.split('/')
+            )
+        fail_msg: Explicit --limit (single host rcd46 or rcd58), commands_paused=true, sha256 and safe binary path are required.
+
     - name: Install transport bindings and communication Agent on 46
       become: true
       ansible.builtin.command:
@@ -27,31 +40,53 @@
           - --agent-id
           - "{{ local_identities[inventory_hostname].agent }}"
           - --binary
-          - /home/lenovo/code/rcd_identity_20261110/releases/build-identity-20261110-2/binary
+          - "{{ rcd_local_network.binary }}"
           - --sha256
           - "{{ rcd_local_network.sha256 }}"
           - --commands-paused
         expand_argument_vars: false
       when: inventory_hostname == 'rcd46'
-    - name: Create private staging directory on 58
-      become: true
-      ansible.builtin.file:
-        path: /var/tmp/rcd-identity-20261110
-        state: directory
-        mode: '0700'
+
+    - name: Run verified 58 manager local bindings in a private temporary directory
       when: inventory_hostname == 'rcd58'
-    - name: Stage controlled helpers on 58
       become: true
-      ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../release/{{ item }}"
-        dest: "/var/tmp/rcd-identity-20261110/{{ item }}"
-        mode: '0600'
-        directory_mode: '0700'
-      loop: [identity_network_install.py, local_network_install.py, deployment.py, release.py, application_profile.py, release_probe.py]
-      when: inventory_hostname == 'rcd58'
-    - name: Install 58 manager local bindings without restarting its lower
-      become: true
-      ansible.builtin.command:
-        argv: [/usr/bin/python3, /var/tmp/rcd-identity-20261110/identity_network_install.py, --source-id, rcd-58, --agent-id, rcd92-58, --commands-paused, --resume-preparation]
-        expand_argument_vars: false
-      when: inventory_hostname == 'rcd58'
+      block:
+        - name: Allocate private staging directory on 58
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: rcd-identity-
+          register: rcd_identity_stage
+
+        - name: Stage controlled helpers on 58
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../release/{{ item }}"
+            dest: "{{ rcd_identity_stage.path }}/{{ item }}"
+            mode: '0600'
+          loop: [identity_network_install.py, local_network_install.py, deployment.py, release.py, application_profile.py, release_probe.py]
+
+        - name: Verify staged script SHA-256 before execution
+          ansible.builtin.stat:
+            path: "{{ rcd_identity_stage.path }}/identity_network_install.py"
+            checksum_algorithm: sha256
+          register: rcd_identity_script
+
+        - name: Refuse execution if staged script digest does not match pinned sha256
+          ansible.builtin.assert:
+            that:
+              - rcd_identity_script.stat.exists
+              - not rcd_identity_script.stat.islnk
+              - rcd_identity_script.stat.checksum == rcd_local_network.sha256
+
+        - name: Install 58 manager local bindings without restarting its lower
+          ansible.builtin.command:
+            argv: >-
+              {{ ['/usr/bin/python3', rcd_identity_stage.path ~ '/identity_network_install.py',
+                  '--source-id', 'rcd-58', '--agent-id', 'rcd92-58', '--commands-paused']
+                 + (['--resume-preparation'] if (rcd_local_network.resume_preparation | default(false) is sameas true) else []) }}
+            expand_argument_vars: false
+      always:
+        - name: Clean up private staging directory on 58
+          ansible.builtin.file:
+            path: "{{ rcd_identity_stage.path }}"
+            state: absent
+          when: rcd_identity_stage is defined and rcd_identity_stage.path is defined

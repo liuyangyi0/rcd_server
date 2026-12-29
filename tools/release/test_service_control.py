@@ -1,8 +1,13 @@
 """Isolated service transaction regression: no real systemd/OPC/serial writes."""
+import contextlib
+import io
 import json
 from pathlib import Path
+import sys
 from unittest.mock import patch
 from test_component_deployment import ComponentDeploymentTests, ManagerDeploymentFixture
+import platform_release
+import service_control
 from service_control import ServiceControl
 from release import sha
 from release_probe import completed_journal_report
@@ -154,3 +159,88 @@ class ServiceControlTests(ComponentDeploymentTests):
         with self.assertRaisesRegex(RuntimeError,'lifecycle'):require_no_unfinished_release(self.r)
         v['lifecycle']['request_id']='different';state.write_text(json.dumps(v))
         with self.assertRaisesRegex(RuntimeError,'lifecycle'):require_no_unfinished_release(self.r,allow_agent_recovery=True)
+        # Missing request_id on both sides (None == None) must never pass.
+        v['lifecycle']={'state':'running'};state.write_text(json.dumps(v))
+        durable_json(directory/'lifecycle.json',{'state':'unknown'})
+        with self.assertRaisesRegex(RuntimeError,'lifecycle'):require_no_unfinished_release(self.r,allow_agent_recovery=True)
+
+    def test_agent_recovery_preflight_rejection_does_not_poison_host_marker(self):
+        self.stopped_agent()
+        self.r.systemctl = self.systemctl
+        self.r.running = True
+        op = ServiceControl(self.r, 'd' * 64, 'recover', sha(self.r.entry), 'operator',
+                            {'operation_id': 'd' * 64, 'device_id': 'd1', 'task_id': 1, 'host_alias': 'isolated'})
+        with self.assertRaisesRegex(RuntimeError, 'conclusively stopped'):
+            op.execute()
+        self.assertFalse(op.d.host_marker.exists())
+        self.assertFalse(op.d.path.exists())
+
+    def test_generic_zero_mutation_state_mismatch_does_not_poison_host_marker(self):
+        op = self.generic_operation('e', 'start')
+        self.r.running = True
+        with self.assertRaisesRegex(RuntimeError, 'no longer matches process state'):
+            self.execute(op)
+        self.assertEqual(op.d.record['state'], 'failed_before_execution')
+        require_no_unfinished_release(self.r)
+
+    def test_main_rejects_wrong_host_before_creating_report_dir_or_lock(self):
+        profile_path = self.r.root / 'profile.json'
+        durable_json(profile_path, self.r.p)
+        argv = ['service_control.py', '--profile', str(profile_path), '--host', self.r.p['host'],
+                '--component', 'manager', '--operation-id', 'f' * 64, '--device-id', 'd1',
+                '--host-alias', 'isolated', '--action', 'stop', '--expected-sha256', sha(self.r.entry),
+                '--initiator', 'operator', '--task-id', '1', '--commands-paused']
+        with patch.object(sys, 'argv', argv), \
+             patch.object(service_control.Release, 'local_host', side_effect=RuntimeError('wrong host')), \
+             patch.object(service_control, 'target_lock', side_effect=AssertionError('lock acquired on wrong host')):
+            with self.assertRaisesRegex(RuntimeError, 'wrong host'):
+                service_control.main()
+        self.assertFalse((self.r.root / 'platform-reports').exists())
+
+    def test_main_inspect_works_off_host_without_local_host_or_lock(self):
+        profile_path = self.r.root / 'profile.json'
+        durable_json(profile_path, self.r.p)
+        report_dir = self.r.root / 'platform-reports'
+        report_dir.mkdir(parents=True)
+        saved = {'operation_id': 'f' * 64, 'state': 'succeeded', 'kind': 'service_control'}
+        durable_json(report_dir / ('f' * 64 + '.json'), saved)
+        argv = ['service_control.py', '--profile', str(profile_path), '--host', self.r.p['host'],
+                '--component', 'manager', '--operation-id', 'f' * 64, '--device-id', 'd1',
+                '--host-alias', 'isolated', '--action', 'stop', '--expected-sha256', sha(self.r.entry),
+                '--initiator', 'operator', '--task-id', '1', '--inspect']
+        stdout = io.StringIO()
+        with patch.object(sys, 'argv', argv), \
+             patch.object(service_control.Release, 'local_host', side_effect=AssertionError('local_host not needed for --inspect')), \
+             patch.object(service_control, 'target_lock', side_effect=AssertionError('lock not needed for --inspect')), \
+             contextlib.redirect_stdout(stdout):
+            service_control.main()
+        self.assertEqual(json.loads(stdout.getvalue()), saved)
+
+    def test_main_propagates_report_persistence_failure_after_execute_error(self):
+        profile_path = self.r.root / 'profile.json'
+        durable_json(profile_path, self.r.p)
+        argv = ['service_control.py', '--profile', str(profile_path), '--host', self.r.p['host'],
+                '--component', 'manager', '--operation-id', 'f' * 64, '--device-id', 'd1',
+                '--host-alias', 'isolated', '--action', 'stop', '--expected-sha256', sha(self.r.entry),
+                '--initiator', 'operator', '--task-id', '1', '--commands-paused']
+        with patch.object(sys, 'argv', argv), \
+             patch.object(service_control.Release, 'local_host', return_value=None), \
+             patch.object(service_control.ServiceControl, 'execute', side_effect=RuntimeError('injected failure')), \
+             patch.object(service_control, 'durable_json', side_effect=OSError('disk full')), \
+             patch('builtins.print', side_effect=AssertionError('printed unpersisted report')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                service_control.main()
+
+    def test_platform_release_main_propagates_report_persistence_failure(self):
+        profile_path = self.r.root / 'profile.json'
+        durable_json(profile_path, self.r.p)
+        argv = ['platform_release.py', 'execute', '--profile', str(profile_path), '--host', self.r.p['host'],
+                '--component', 'manager', '--operation-id', 'e' * 64, '--device-id', 'd1',
+                '--host-alias', 'isolated', '--initiator', 'operator', '--task-id', '1', '--commands-paused']
+        with patch.object(sys, 'argv', argv), \
+             patch.object(platform_release.Release, 'local_host', return_value=None), \
+             patch.object(platform_release.ComponentDeployment, 'deploy', side_effect=RuntimeError('injected deploy')), \
+             patch.object(platform_release, 'durable_json', side_effect=OSError('read-only fs')), \
+             patch('builtins.print', side_effect=AssertionError('printed unpersisted report')):
+            with self.assertRaisesRegex(OSError, 'read-only fs'):
+                platform_release.main()

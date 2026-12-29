@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,10 @@ class PackageTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.binary = self.root / 'binary'
-        self.binary.write_bytes(b'\x7fELF\x02\x01' + b'\x00' * 12 + b'\x3e\x00' + b'fixture-not-executable')
+        self.binary.write_bytes(
+            b'\x7fELF\x02\x01\x01' + b'\x00' * 9 + b'\x02\x00' + b'\x3e\x00'
+            + b'\x00' * 44 + b'fixture-not-executable'
+        )
         self.source = {'component': 'manager', 'binary_sha256': digest(self.binary),
                        'source': {'sha256': 'b' * 64, 'files': {'private/path': 'not exported'}},
                        'host': '192.0.2.1', 'toolchain': 'private detail',
@@ -63,6 +67,28 @@ class PackageTests(unittest.TestCase):
         self.binary.symlink_to(self.root / 'missing')
         with self.assertRaises(ValueError):
             self.manifest()
+
+    def test_short_or_relocatable_elf_headers_are_rejected(self):
+        bad_headers = (
+            b'\x7fELF\x02\x01' + b'\x00' * 12 + b'\x3e\x00',
+            b'\x7fELF\x02\x01\x00' + b'\x00' * 9 + b'\x02\x00' + b'\x3e\x00' + b'\x00' * 44,
+            b'\x7fELF\x02\x01\x01' + b'\x00' * 9 + b'\x01\x00' + b'\x3e\x00' + b'\x00' * 44,
+        )
+        for raw in bad_headers:
+            self.binary.write_bytes(raw)
+            self.source['binary_sha256'] = digest(self.binary)
+            with self.assertRaisesRegex(ValueError, 'ELF architecture'):
+                self.manifest()
+
+    def test_images_lock_digests_are_valid_64_hex_sha256(self):
+        lock_file = Path(__file__).resolve().parent / 'images.lock.json'
+        lock = load_object(lock_file)
+        images = lock.get('images')
+        self.assertIsInstance(images, dict)
+        self.assertTrue(images)
+        for image, ref in images.items():
+            with self.subTest(image=image):
+                self.assertRegex(ref, r'^sha256:[0-9a-f]{64}$')
 
     def test_explicit_state_compatibility_no_paths_or_booleans(self):
         for change in [{'state_formats': {}}, {'extra': 'unknown'},

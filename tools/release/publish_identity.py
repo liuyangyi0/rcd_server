@@ -38,10 +38,22 @@ if __name__=='__main__':
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]+',args.release):raise ValueError('invalid release id')
     directory=Path('/opt/rcd/releases')/args.release
     target=directory/'identity-public.json'
+    if target.is_symlink():raise ValueError('identity target must not be a symlink')
     result=public_identity(directory)
     if target.exists() and json.loads(target.read_text())!=result:raise ValueError('immutable identity conflict')
-    temporary=directory/'identity-public.json.new'
-    with temporary.open('x') as out:json.dump(result,out,indent=2);out.flush();os.fsync(out.fileno())
-    temporary.chmod(0o644)
-    os.replace(temporary,target)
+    import uuid
+    from deployment import sync_directory
+    temporary=directory/('identity-public.json.new.'+uuid.uuid4().hex)
+    try:
+        fd=os.open(temporary,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o644)
+        try:
+            os.fchmod(fd,0o644)
+            with os.fdopen(fd,'w',encoding='utf-8',closefd=False) as out:
+                json.dump(result,out,indent=2);out.flush();os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary,target)
+        sync_directory(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
     print(json.dumps({'host':args.host,'public_identity':str(target),'components':list(result['components']),'services_changed':False}))

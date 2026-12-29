@@ -101,14 +101,72 @@ WantedBy=default.target
 '''
 
 
+def open_directory(path):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('fixed absolute directory required: ' + str(path))
+    descriptor = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_fd
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def make_owned_dir(path, mode, owner=None):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts or not path.name:
+        raise ValueError('fixed absolute directory required: ' + str(path))
+    parent_fd = open_directory(path.parent)
+    try:
+        os.mkdir(path.name, mode, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, mode)
+            if owner is not None:
+                os.fchown(fd, owner.pw_uid, owner.pw_gid)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def new_file(path, content, owner=None):
-    with path.open('x') as stream:
-        os.chmod(path, 0o600)
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
-    if owner:
-        os.chown(path, owner.pw_uid, owner.pw_gid)
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts or not path.name:
+        raise ValueError('fixed absolute file path required: ' + str(path))
+    parent_fd = open_directory(path.parent)
+    try:
+        fd = os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            if owner is not None:
+                os.fchown(fd, owner.pw_uid, owner.pw_gid)
+            with os.fdopen(fd, 'wb', closefd=False) as stream:
+                stream.write(content.encode('utf-8'))
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def running_image_digest(pid, expected_entry):
+    if type(pid) is not int or pid <= 1:
+        raise RuntimeError('communication Agent reported invalid child pid')
+    exe = Path('/proc') / str(pid) / 'exe'
+    if exe.resolve() != Path(expected_entry).resolve():
+        raise RuntimeError('running communication image does not match fixed entry')
+    return digest(exe)
 
 
 def migrate(phase, binary, expected, operation, host, managers):
@@ -130,14 +188,14 @@ def migrate(phase, binary, expected, operation, host, managers):
     with target_lock(lock):
         require_no_unfinished_release(lock)
         if phase == 'prepare':
-            if migration.exists() or unit.exists() or AGENT.exists() or (ROOT / 'agent').exists():
+            if any(p.exists() or p.is_symlink() for p in (migration, unit, AGENT, ROOT / 'agent')):
                 raise RuntimeError('existing migration/Agent; inspect original receipt, never re-adopt')
             if show(OLD).get('LoadState') != 'loaded':
                 raise RuntimeError('legacy communication service binding missing')
             with socket.socket() as probe:
                 probe.bind(('0.0.0.0', 8092))
             backup = ROOT / ('agent-migration-backup-' + operation)
-            backup.mkdir(mode=0o700)
+            make_owned_dir(backup, 0o700)
             for name, file in [('legacy.service', units / OLD), ('config.toml', cfg)]:
                 shutil.copy2(file, backup / name)
             if PROFILE.exists():
@@ -145,10 +203,9 @@ def migrate(phase, binary, expected, operation, host, managers):
             durable_json(migration, {'operation_id': operation, 'phase': 'prepare_intent',
                                     'config_sha256': digest(cfg), 'agent_sha256': expected, 'backup': str(backup)})
             dropin = units / (OLD + '.d')
-            if dropin.exists():
+            if dropin.exists() or dropin.is_symlink():
                 raise RuntimeError('legacy unit has unexpected overrides; inspect before migration')
-            dropin.mkdir(mode=0o700)
-            os.chown(dropin, account.pw_uid, account.pw_gid)
+            make_owned_dir(dropin, 0o700, account)
             new_file(dropin / 'communication-agent.conf',
                      '[Unit]\nConditionPathExists=!/var/lib/rcd/communicate/sync46/agent-managed\n[Service]\nSendSIGKILL=no\n', account)
             systemctl('daemon-reload')
@@ -177,7 +234,7 @@ def migrate(phase, binary, expected, operation, host, managers):
             raise RuntimeError('migration identity/phase mismatch; inspect, never replay')
         if digest(cfg) != record['config_sha256'] or not stopped(OLD):
             raise RuntimeError('configuration or legacy stopped evidence changed')
-        if unit.exists() or AGENT.exists() or (ROOT / 'agent').exists():
+        if any(p.exists() or p.is_symlink() for p in (unit, AGENT, ROOT / 'agent')):
             raise RuntimeError('activation effects already present; inspect original operation')
         profile = json.loads(PROFILE.read_text())
         validate_communication_profile(profile)
@@ -189,8 +246,7 @@ def migrate(phase, binary, expected, operation, host, managers):
         durable_json(PROFILE, profile)
         atomic_copy(binary, AGENT, executable=True)
         new_file(unit, service, account)
-        (ROOT / 'agent').mkdir(mode=0o750)
-        os.chown(ROOT / 'agent', account.pw_uid, account.pw_gid)
+        make_owned_dir(ROOT / 'agent', 0o750, account)
     # Never hold the publisher lock while the new Agent opens the same host lock.
     systemctl('daemon-reload')
     systemctl('enable', '--now', UNIT)
@@ -216,7 +272,11 @@ def migrate(phase, binary, expected, operation, host, managers):
         validate_communication_profile(profile)
         if profile.get('communicate_agent') != COMMUNICATION_AGENT_GUARD:
             raise RuntimeError('communication Agent guard changed during activation')
-        record.update(phase='completed', pid=state['pid'], binary_sha256=digest(ENTRY))
+        entry_sha = digest(ENTRY)
+        running_sha = running_image_digest(state['pid'], ENTRY)
+        if running_sha != entry_sha:
+            raise RuntimeError('running communication image digest differs from disk entry')
+        record.update(phase='completed', pid=state['pid'], binary_sha256=running_sha)
         durable_json(migration, record)
     return record
 

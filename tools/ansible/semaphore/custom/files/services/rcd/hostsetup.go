@@ -89,6 +89,7 @@ type HostSetup struct {
 	QueryNotQueued        bool              `json:"-"`
 	DeviceID              string            `json:"device_id"`
 	ExistingDevice        bool              `json:"existing_device"`
+	Provisioned           bool              `json:"-"`
 	DeviceRevision        int               `json:"-"`
 	Error                 string            `json:"error"`
 	Warnings              []string          `json:"warnings"`
@@ -133,6 +134,7 @@ type persistedHostSetup struct {
 	InstallKey           string             `json:"install_key,omitempty"`
 	InstallAdmissionID   string             `json:"install_admission_id,omitempty"`
 	DeviceRevision       int                `json:"device_revision"`
+	Provisioned          bool               `json:"provisioned,omitempty"`
 	ReconcileRevision    int                `json:"reconcile_revision,omitempty"`
 	QueryNotQueued       bool               `json:"query_not_queued,omitempty"`
 }
@@ -143,7 +145,7 @@ type persistedHostKey struct {
 }
 
 func (s HostSetup) dbBody() []byte {
-	p := persistedHostSetup{HostSetup: s, UserID: s.UserID, Nonce: s.Nonce, InventoryID: s.InventoryID, TemplateID: s.TemplateID, InspectionTemplateID: s.InspectionTemplateID, ReleaseTemplateID: s.ReleaseTemplateID, ControlTemplateID: s.ControlTemplateID, EnvironmentID: s.EnvironmentID, RepositoryID: s.RepositoryID, RequestKey: s.RequestKey, RequestHash: s.RequestHash, DeviceRevision: s.DeviceRevision}
+	p := persistedHostSetup{HostSetup: s, UserID: s.UserID, Nonce: s.Nonce, InventoryID: s.InventoryID, TemplateID: s.TemplateID, InspectionTemplateID: s.InspectionTemplateID, ReleaseTemplateID: s.ReleaseTemplateID, ControlTemplateID: s.ControlTemplateID, EnvironmentID: s.EnvironmentID, RepositoryID: s.RepositoryID, RequestKey: s.RequestKey, RequestHash: s.RequestHash, DeviceRevision: s.DeviceRevision, Provisioned: s.Provisioned}
 	p.ReconcileRevision = s.ReconcileRevision
 	p.QueryNotQueued = s.QueryNotQueued
 	for _, k := range s.HostKeys {
@@ -189,6 +191,7 @@ func scanHostSetup(row scanner) (HostSetup, error) {
 		s.Install.AdmissionID = p.InstallAdmissionID
 	}
 	s.DeviceRevision = p.DeviceRevision
+	s.Provisioned = p.Provisioned
 	s.ReconcileRevision = p.ReconcileRevision
 	s.QueryNotQueued = p.QueryNotQueued
 	return s, nil
@@ -326,6 +329,35 @@ func (r *Repository) insertHostSetup(ctx context.Context, project int, s HostSet
 		}
 		var binding DeviceBinding
 		if json.Unmarshal([]byte(raw), &binding) != nil || !net.ParseIP(s.Request.Address).Equal(net.ParseIP(binding.Address)) {
+			return ErrConflict
+		}
+	} else {
+		rows, e := tx.QueryContext(ctx, r.Bind("select binding from rcd_device where project_id=?"), project)
+		if e != nil {
+			return e
+		}
+		target := net.ParseIP(s.Request.Address)
+		duplicate := false
+		for rows.Next() {
+			var raw string
+			if e = rows.Scan(&raw); e != nil {
+				rows.Close()
+				return e
+			}
+			var binding DeviceBinding
+			if json.Unmarshal([]byte(raw), &binding) == nil {
+				if ip := net.ParseIP(binding.Address); ip != nil && target.Equal(ip) {
+					duplicate = true
+					break
+				}
+			}
+		}
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return rowsErr
+		}
+		if duplicate {
 			return ErrConflict
 		}
 	}
@@ -487,9 +519,9 @@ func (s HostSetup) InstallationTaskID() int {
 	}
 	return 0
 }
-func (r *Repository) ConfirmHostSetupKeys(ctx context.Context, project int, s HostSetup, fingerprints []string) (HostSetup, error) {
+func (s HostSetup) ValidateKeyConfirmation(fingerprints []string) error {
 	if s.State != "awaiting_host_key" || len(s.HostKeys) == 0 || len(fingerprints) != len(s.HostKeys) {
-		return s, ErrConflict
+		return ErrConflict
 	}
 	expected := []string{}
 	for _, k := range s.HostKeys {
@@ -500,8 +532,15 @@ func (r *Repository) ConfirmHostSetupKeys(ctx context.Context, project int, s Ho
 	sort.Strings(actual)
 	for i := range expected {
 		if expected[i] != actual[i] {
-			return s, ErrConflict
+			return ErrConflict
 		}
+	}
+	return nil
+}
+
+func (r *Repository) ConfirmHostSetupKeys(ctx context.Context, project int, s HostSetup, fingerprints []string) (HostSetup, error) {
+	if err := s.ValidateKeyConfirmation(fingerprints); err != nil {
+		return s, err
 	}
 	s.HostKeysConfirmed = true
 	s.StartPhase("probe", "ssh_probe_queued")

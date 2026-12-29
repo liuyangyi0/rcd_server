@@ -122,6 +122,9 @@ pub fn run(cli: Cli) -> ExitCode {
     let s = &res.summary;
     println!("\n=== calc.toml 汇总 ===");
     println!("规则总数：{}", s.total_rules);
+    if s.state_inputs_count > 0 {
+        println!("中央计算状态输入（[[state_inputs]]）：{}", s.state_inputs_count);
+    }
     println!("编译失败：{}", s.compile_failed);
     println!("循环依赖：{}", s.in_cycle);
     println!("依赖循环被跳过：{}", s.blocked_by_cycle);
@@ -132,8 +135,9 @@ pub fn run(cli: Cli) -> ExitCode {
     if s.csv_loaded {
         println!("\n=== CSV 交叉校验 ===");
         println!("CSV 真实点位：{}", s.csv_real_kks);
-        println!("CSV 可匹配变量名：{}", s.csv_match_names);
+        println!("CSV 可匹配运行期变量名：{}", s.csv_match_names);
         println!("与真实 CSV 点位重名：{}", s.csv_collisions);
+        println!("非运行期别名引用（COM_DeviceID_PreKKS）：{}", s.non_runtime_alias_vars);
         println!("变量缺失 / 疑似写错：{}", s.base_vars_missing);
     }
 
@@ -214,6 +218,12 @@ fn print_brief(r: &crate::metrics::RuleReport) {
     );
     if let Some(err) = &r.compile_error {
         println!("    └── {}", err);
+    }
+    if !r.non_runtime_aliases.is_empty() {
+        println!(
+            "    └── 非运行期别名（Rust/Go 均不识别，应改用真实 KKS）: {}",
+            r.non_runtime_aliases.join(", ")
+        );
     }
     if !r.missing_in_csv.is_empty() {
         println!("    └── 运行期缺失变量: {}", r.missing_in_csv.join(", "));

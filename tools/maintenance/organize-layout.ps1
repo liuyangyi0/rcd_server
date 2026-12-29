@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Root = (Join-Path $PSScriptRoot '../..'),
     [string]$Plan = (Join-Path $PSScriptRoot 'layout-2026-09-19.json'),
     [switch]$Apply
@@ -14,7 +14,17 @@ function In-Root([string]$Relative) {
     if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Outside worktree: $Relative" }
     return $full
 }
-function Relative-ToRoot([string]$Full) { return [IO.Path]::GetRelativePath($rootPath, $Full).Replace('\', '/') }
+function Get-RelativePathCompat([string]$BaseDir, [string]$TargetPath) {
+    $baseFull = [IO.Path]::GetFullPath($BaseDir).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    $targetFull = [IO.Path]::GetFullPath($TargetPath)
+    $baseUri = [Uri]::new($baseFull)
+    $targetUri = [Uri]::new($targetFull)
+    if ($baseUri.Scheme -ne $targetUri.Scheme) { return $targetFull }
+    $relative = [Uri]::UnescapeDataString($baseUri.MakeRelativeUri($targetUri).ToString())
+    if ([string]::IsNullOrEmpty($relative)) { return '.' }
+    return $relative.Replace('/', [IO.Path]::DirectorySeparatorChar)
+}
+function Relative-ToRoot([string]$Full) { return (Get-RelativePathCompat $rootPath $Full).Replace('\', '/') }
 $moves = @(Get-Content -LiteralPath $Plan -Raw | ConvertFrom-Json)
 $inventory = @()
 foreach ($move in $moves) {
@@ -30,7 +40,7 @@ foreach ($move in $moves) {
     }
     $files = if ($entry.PSIsContainer) { @($children | Where-Object { -not $_.PSIsContainer }) } else { @($entry) }
     foreach ($file in $files) {
-        $destination = if ($entry.PSIsContainer) { Join-Path $target ([IO.Path]::GetRelativePath($source, $file.FullName)) } else { $target }
+        $destination = if ($entry.PSIsContainer) { Join-Path $target (Get-RelativePathCompat $source $file.FullName) } else { $target }
         $inventory += [PSCustomObject]@{ from = (Relative-ToRoot $file.FullName); to = (Relative-ToRoot $destination); bytes = $file.Length; sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
     }
 }
@@ -42,7 +52,7 @@ function Map-Path([string]$Path) {
         $source = In-Root $move.from
         if ($Path.Equals($source, [StringComparison]::OrdinalIgnoreCase)) { return (In-Root $move.to) }
         if ($Path.StartsWith($source + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-            return (Join-Path (In-Root $move.to) ([IO.Path]::GetRelativePath($source, $Path)))
+            return (Join-Path (In-Root $move.to) (Get-RelativePathCompat $source $Path))
         }
     }
     return $Path
@@ -71,21 +81,50 @@ foreach ($move in $moves) {
 foreach ($file in $inventory) {
     if ((Get-FileHash -LiteralPath (In-Root $file.to) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $file.sha256) { throw "Content verification failed: $($file.to)" }
 }
+function Rebase-MarkdownLinks([string]$Content, [string]$OldPath, [string]$NewPath) {
+    $sb = [Text.StringBuilder]::new($Content.Length)
+    $inFence = $false
+    $fenceChar = ''
+    $fenceLen = 0
+    foreach ($lineMatch in [regex]::Matches($Content, '[^\r\n]*(?:\r\n|\n|$)')) {
+        $line = $lineMatch.Value
+        if ($line.Length -eq 0) { continue }
+        $trimmed = $line -replace '[\r\n]+$', ''
+        if (-not $inFence) {
+            if ($trimmed -match '^[ \t]{0,3}(`{3,}|~{3,})') {
+                $inFence = $true
+                $fenceChar = $Matches[1][0]
+                $fenceLen = $Matches[1].Length
+                [void]$sb.Append($line)
+                continue
+            }
+            $updated = [regex]::Replace($line, '\]\((?<link>[^)\r\n]+)\)', {
+                param($match)
+                $link = $match.Groups['link'].Value
+                if ($link -match '^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|#|/)') { return $match.Value }
+                $parts = $link -split '(?=[#?])', 2
+                $pathPart = $parts[0].Trim('<', '>')
+                $resolved = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $OldPath) ([Uri]::UnescapeDataString($pathPart))))
+                $mapped = Map-Path $resolved
+                $relative = (Get-RelativePathCompat (Split-Path -Parent $NewPath) $mapped).Replace('\', '/')
+                $suffix = if ($parts.Count -gt 1) { $parts[1] } else { '' }
+                return '](' + $relative + $suffix + ')'
+            })
+            [void]$sb.Append($updated)
+        } else {
+            [void]$sb.Append($line)
+            $closePattern = '^[ \t]{0,3}' + [regex]::Escape([string]$fenceChar) + '{' + $fenceLen + ',}[ \t]*$'
+            if ($trimmed -match $closePattern) {
+                $inFence = $false
+            }
+        }
+    }
+    return $sb.ToString()
+}
 foreach ($old in ($documents | Select-Object -Unique)) {
     $new = Map-Path $old
     $content = [IO.File]::ReadAllText($new)
-    $rebased = [regex]::Replace($content, '\]\((?<link>[^)\r\n]+)\)', {
-        param($match)
-        $link = $match.Groups['link'].Value
-        if ($link -match '^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|#|/)') { return $match.Value }
-        $parts = $link -split '(?=[#?])', 2
-        $pathPart = $parts[0].Trim('<','>')
-        $resolved = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $old) ([Uri]::UnescapeDataString($pathPart))))
-        $mapped = Map-Path $resolved
-        $relative = [IO.Path]::GetRelativePath((Split-Path -Parent $new), $mapped).Replace('\','/')
-        $suffix = if ($parts.Count -gt 1) { $parts[1] } else { '' }
-        return '](' + $relative + $suffix + ')'
-    })
+    $rebased = Rebase-MarkdownLinks -Content $content -OldPath $old -NewPath $new
     if ($rebased -cne $content) { [IO.File]::WriteAllText($new, $rebased, [Text.UTF8Encoding]::new($false)) }
 }
 $record.completed = $true

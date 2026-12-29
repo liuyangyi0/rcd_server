@@ -7,6 +7,7 @@
 | 下级原名 | 管理端提供给客户端的NodeId | 类型 |
 | --- | --- | --- |
 | `DATA.Buildings.91UBH.Fire` | `ns=2;s=DATA_Buildings_91UBH_Fire` | UInt32 |
+| `DATA.Buildings.91UBH.Fire_01` | `ns=2;s=DATA_Buildings_91UBH_Fire_01` | UInt32 |
 | `DATA.Header.detectorTemp3` | `ns=2;s=DATA_Header_detectorTemp3` | UInt32 |
 
 名称转换不改变角色决定的读写权限。新版不同时发布旧点号NodeId，客户端升级接入时需重新Browse并替换旧绑定。普通采集KKS名称保持原值。
@@ -28,7 +29,7 @@
 1. 客户端连接管理端 `opc.tcp://192.168.10.46:4840`。无需直连通信程序4842。
 2. 当前46采用“1号侧示例角色”：接收9号侧的数据，发送1号侧的数据。**串口、接收任务和发送开关仍停用**；已完成OPC接入，尚未完成真实串口收发验收。
 3. 业务名称沿用原文档，例如 `DATA.Buildings.91UBH.Fire`，不再加 `rx9.`、`RcdSync.*.TX.` 等前缀。
-4. 楼宇Fire状态是 `UInt32` 数值，不是五字节字符串。正常=1，红色报警=2，其他状态见第5节。
+4. 每栋楼的原5字节Fire拆分为两个 `UInt32` 变量：`DATA.Buildings.<名称>.Fire`（首字节，0…255）和 `DATA.Buildings.<名称>.Fire_01`（后4字节大端整数，0…4294967295）。正常参考值为 `10 / 2231371264 (0x85000600)`，红色报警参考值为 `1 / 2281703168 (0x88000700)`，完整对照见第5节。
 5. 发送可选“逐点写入”或“整包原子提交”。有跨变量一致性要求时使用整包。
 6. 默认每5秒发整包。已写入字段使用最近值；缺项默认按方向补齐，也可选择必须齐全。可开启值变化后尽快发送。
 7. **Write返回Good只表示输入已接受，不表示串口已经发送，更不表示对方已收到。**
@@ -117,7 +118,7 @@ ns=2;s=DATA.PumpStationCtrl[0]
 
 ## 3. 当前46的接收变量：9号侧 → 1号侧
 
-“接收”是指通信程序从串口对方收到后发布，OPC客户端只读/订阅。当前共15项，AccessLevel为1（CurrentRead）。
+“接收”是指通信程序从串口对方收到后发布，OPC客户端只读/订阅。当前共26项，AccessLevel为1（CurrentRead）。
 
 | 序号 | 完整变量名（不含ns=2;s=） | OPC类型 | 含义 / 格式 |
 | --- | --- | --- | --- |
@@ -125,19 +126,30 @@ ns=2;s=DATA.PumpStationCtrl[0]
 | 2 | `DATA.AES.SGC85.State` | String | 原始5字节，10个十六进制字符；不是Fire编号 |
 | 3 | `DATA.AES.GMM1` | String | 原始35字节，70个十六进制字符 |
 | 4 | `DATA.PumpStationCtrl[0]` | String | 原始8字节，16个十六进制字符；保留方括号 |
-| 5 | `DATA.Buildings.91UBH.Fire` | UInt32 | Fire状态，见第5节 |
-| 6 | `DATA.Buildings.91UGM.Fire` | UInt32 | Fire状态，见第5节 |
-| 7 | `DATA.Buildings.91UGQ.Fire` | UInt32 | Fire状态，见第5节 |
-| 8 | `DATA.Buildings.91UKT.Fire` | UInt32 | Fire状态，见第5节 |
-| 9 | `DATA.Buildings.91UKZ.Fire` | UInt32 | Fire状态，见第5节 |
-| 10 | `DATA.Buildings.91UYA.Fire` | UInt32 | Fire状态，见第5节 |
-| 11 | `DATA.Buildings.91UZD.Fire` | UInt32 | Fire状态，见第5节 |
-| 12 | `DATA.Buildings.11UGS.Fire` | UInt32 | Fire状态，见第5节 |
-| 13 | `DATA.Buildings.12UGS.Fire` | UInt32 | Fire状态，见第5节 |
-| 14 | `DATA.Buildings.13UGS.Fire` | UInt32 | Fire状态，见第5节 |
-| 15 | `DATA.Buildings.91UYZ.Fire` | UInt32 | Fire状态，见第5节 |
+| 5 | `DATA.Buildings.91UBH.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 6 | `DATA.Buildings.91UBH.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 7 | `DATA.Buildings.91UGM.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 8 | `DATA.Buildings.91UGM.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 9 | `DATA.Buildings.91UGQ.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 10 | `DATA.Buildings.91UGQ.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 11 | `DATA.Buildings.91UKT.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 12 | `DATA.Buildings.91UKT.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 13 | `DATA.Buildings.91UKZ.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 14 | `DATA.Buildings.91UKZ.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 15 | `DATA.Buildings.91UYA.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 16 | `DATA.Buildings.91UYA.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 17 | `DATA.Buildings.91UZD.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 18 | `DATA.Buildings.91UZD.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 19 | `DATA.Buildings.11UGS.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 20 | `DATA.Buildings.11UGS.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 21 | `DATA.Buildings.12UGS.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 22 | `DATA.Buildings.12UGS.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 23 | `DATA.Buildings.13UGS.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 24 | `DATA.Buildings.13UGS.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
+| 25 | `DATA.Buildings.91UYZ.Fire` | UInt32 | Fire首字节（0…255），见第5节 |
+| 26 | `DATA.Buildings.91UYZ.Fire_01` | UInt32 | Fire后四字节大端UInt32，见第5节 |
 
-例如，读取 `DATA.Buildings.91UBH.Fire` 得到 `Value=3, StatusCode=Good`，表示对方上报“红色报警闪”。
+例如，同时读取 `DATA.Buildings.91UBH.Fire` 得到 `Value=1, StatusCode=Good` 且 `DATA.Buildings.91UBH.Fire_01` 得到 `Value=3355444992`（`0xC8000700`）`StatusCode=Good`，表示对方上报“红色报警闪”（原五字节 `01 C8 00 07 00`）。
 
 Header只有在收到有效帧后才有对应身份含义。当前停用时可能显示0和BadOutOfService，不能把这个0解释为“0号机组”。
 
@@ -145,7 +157,7 @@ HW、AES、GMM和泵站原始块没有足够的内部业务字段定义，因此
 
 ## 4. 当前46的发送变量：1号侧 → 9号侧
 
-“发送输入”由OPC客户端提供，通信程序负责类型校验、数据整合、组包和串口发送。当前共39项，AccessLevel为3（CurrentRead | CurrentWrite）。
+“发送输入”由OPC客户端提供，通信程序负责类型校验、数据整合、组包和串口发送。当前共74项，AccessLevel为3（CurrentRead | CurrentWrite）。
 
 | 序号 | 完整变量名（不含ns=2;s=） | OPC类型 | 允许写入的范围 / 格式 |
 | --- | --- | --- | --- |
@@ -153,41 +165,76 @@ HW、AES、GMM和泵站原始块没有足够的内部业务字段定义，因此
 | 2 | `DATA.Header.detectorTemp6` | UInt32 | 0…255，协议原始字节 |
 | 3 | `DATA.AKONs.1CYE18GH204.HW` | String | 969字节，严格1938个十六进制字符 |
 | 4 | `DATA.PumpStationCtrl` | String | 8字节，严格16个十六进制字符 |
-| 5 | `DATA.Buildings.11UBE.Fire` | UInt32 | 1…8，见第5节 |
-| 6 | `DATA.Buildings.11UBF.Fire` | UInt32 | 1…8，见第5节 |
-| 7 | `DATA.Buildings.11UBN.Fire` | UInt32 | 1…8，见第5节 |
-| 8 | `DATA.Buildings.11UBR.Fire` | UInt32 | 1…8，见第5节 |
-| 9 | `DATA.Buildings.11UBS.Fire` | UInt32 | 1…8，见第5节 |
-| 10 | `DATA.Buildings.11UBT.Fire` | UInt32 | 1…8，见第5节 |
-| 11 | `DATA.Buildings.11UBU.Fire` | UInt32 | 1…8，见第5节 |
-| 12 | `DATA.Buildings.11UBZ.Fire` | UInt32 | 1…8，见第5节 |
-| 13 | `DATA.Buildings.11UCB.Fire` | UInt32 | 1…8，见第5节 |
-| 14 | `DATA.Buildings.11UJA.Fire` | UInt32 | 1…8，见第5节 |
-| 15 | `DATA.Buildings.11UJE.Fire` | UInt32 | 1…8，见第5节 |
-| 16 | `DATA.Buildings.11UJG.Fire` | UInt32 | 1…8，见第5节 |
-| 17 | `DATA.Buildings.11UJZ.Fire` | UInt32 | 1…8，见第5节 |
-| 18 | `DATA.Buildings.11UKA.Fire` | UInt32 | 1…8，见第5节 |
-| 19 | `DATA.Buildings.11UKC.Fire` | UInt32 | 1…8，见第5节 |
-| 20 | `DATA.Buildings.11UKD.Fire` | UInt32 | 1…8，见第5节 |
-| 21 | `DATA.Buildings.11UKT.Fire` | UInt32 | 1…8，见第5节 |
-| 22 | `DATA.Buildings.11UMA.Fire` | UInt32 | 1…8，见第5节 |
-| 23 | `DATA.Buildings.11UMZ.Fire` | UInt32 | 1…8，见第5节 |
-| 24 | `DATA.Buildings.11UQA.Fire` | UInt32 | 1…8，见第5节 |
-| 25 | `DATA.Buildings.11UQB.Fire` | UInt32 | 1…8，见第5节 |
-| 26 | `DATA.Buildings.11USG.Fire` | UInt32 | 1…8，见第5节 |
-| 27 | `DATA.Buildings.11USP.Fire` | UInt32 | 1…8，见第5节 |
-| 28 | `DATA.Buildings.11USZ.Fire` | UInt32 | 1…8，见第5节 |
-| 29 | `DATA.Buildings.11UYZ.Fire` | UInt32 | 1…8，见第5节 |
-| 30 | `DATA.Buildings.12UBE.Fire` | UInt32 | 1…8，见第5节 |
-| 31 | `DATA.Buildings.12UBF.Fire` | UInt32 | 1…8，见第5节 |
-| 32 | `DATA.Buildings.12UBT.Fire` | UInt32 | 1…8，见第5节 |
-| 33 | `DATA.Buildings.12UBZ.Fire` | UInt32 | 1…8，见第5节 |
-| 34 | `DATA.Buildings.13UBF.Fire` | UInt32 | 1…8，见第5节 |
-| 35 | `DATA.Buildings.13UBZ.Fire` | UInt32 | 1…8，见第5节 |
-| 36 | `DATA.Buildings.14UBZ.Fire` | UInt32 | 1…8，见第5节 |
-| 37 | `DATA.Buildings.1JME34.Fire` | UInt32 | 1…8，见第5节 |
-| 38 | `DATA.Buildings.1JMF10.Fire` | UInt32 | 1…8，见第5节 |
-| 39 | `DATA.Buildings.1JMF34.Fire` | UInt32 | 1…8，见第5节 |
+| 5 | `DATA.Buildings.11UBE.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 6 | `DATA.Buildings.11UBE.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 7 | `DATA.Buildings.11UBF.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 8 | `DATA.Buildings.11UBF.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 9 | `DATA.Buildings.11UBN.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 10 | `DATA.Buildings.11UBN.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 11 | `DATA.Buildings.11UBR.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 12 | `DATA.Buildings.11UBR.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 13 | `DATA.Buildings.11UBS.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 14 | `DATA.Buildings.11UBS.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 15 | `DATA.Buildings.11UBT.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 16 | `DATA.Buildings.11UBT.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 17 | `DATA.Buildings.11UBU.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 18 | `DATA.Buildings.11UBU.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 19 | `DATA.Buildings.11UBZ.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 20 | `DATA.Buildings.11UBZ.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 21 | `DATA.Buildings.11UCB.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 22 | `DATA.Buildings.11UCB.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 23 | `DATA.Buildings.11UJA.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 24 | `DATA.Buildings.11UJA.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 25 | `DATA.Buildings.11UJE.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 26 | `DATA.Buildings.11UJE.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 27 | `DATA.Buildings.11UJG.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 28 | `DATA.Buildings.11UJG.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 29 | `DATA.Buildings.11UJZ.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 30 | `DATA.Buildings.11UJZ.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 31 | `DATA.Buildings.11UKA.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 32 | `DATA.Buildings.11UKA.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 33 | `DATA.Buildings.11UKC.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 34 | `DATA.Buildings.11UKC.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 35 | `DATA.Buildings.11UKD.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 36 | `DATA.Buildings.11UKD.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 37 | `DATA.Buildings.11UKT.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 38 | `DATA.Buildings.11UKT.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 39 | `DATA.Buildings.11UMA.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 40 | `DATA.Buildings.11UMA.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 41 | `DATA.Buildings.11UMZ.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 42 | `DATA.Buildings.11UMZ.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 43 | `DATA.Buildings.11UQA.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 44 | `DATA.Buildings.11UQA.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 45 | `DATA.Buildings.11UQB.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 46 | `DATA.Buildings.11UQB.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 47 | `DATA.Buildings.11USG.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 48 | `DATA.Buildings.11USG.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 49 | `DATA.Buildings.11USP.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 50 | `DATA.Buildings.11USP.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 51 | `DATA.Buildings.11USZ.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 52 | `DATA.Buildings.11USZ.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 53 | `DATA.Buildings.11UYZ.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 54 | `DATA.Buildings.11UYZ.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 55 | `DATA.Buildings.12UBE.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 56 | `DATA.Buildings.12UBE.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 57 | `DATA.Buildings.12UBF.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 58 | `DATA.Buildings.12UBF.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 59 | `DATA.Buildings.12UBT.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 60 | `DATA.Buildings.12UBT.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 61 | `DATA.Buildings.12UBZ.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 62 | `DATA.Buildings.12UBZ.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 63 | `DATA.Buildings.13UBF.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 64 | `DATA.Buildings.13UBF.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 65 | `DATA.Buildings.13UBZ.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 66 | `DATA.Buildings.13UBZ.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 67 | `DATA.Buildings.14UBZ.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 68 | `DATA.Buildings.14UBZ.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 69 | `DATA.Buildings.1JME34.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 70 | `DATA.Buildings.1JME34.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 71 | `DATA.Buildings.1JMF10.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 72 | `DATA.Buildings.1JMF10.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
+| 73 | `DATA.Buildings.1JMF34.Fire` | UInt32 | 0…255，Fire首字节，见第5节 |
+| 74 | `DATA.Buildings.1JMF34.Fire_01` | UInt32 | 0…4294967295，Fire后四字节大端UInt32，见第5节 |
 
 不要将接收的 `DATA.PumpStationCtrl[0]` 与发送的 `DATA.PumpStationCtrl` 混淆；二者是文档定义的不同变量名。
 
@@ -200,42 +247,46 @@ HW、AES、GMM和泵站原始块没有足够的内部业务字段定义，因此
 - 长度必须严格一致，不能省略前导0，不得写入原始二进制ByteString。
 - 空字符串不是“保持原值”，不足长度也不会自动补0。
 
-## 5. Fire状态编号
+## 5. Fire五字节拆分与参考值
 
-本节只适用于 `DATA.Buildings.<名称>.Fire`。所有接收和发送方向采用同一套编号。
+本节只适用于 `DATA.Buildings.<名称>.Fire` 与 `DATA.Buildings.<名称>.Fire_01`。每栋楼原本的串口5字节拆分为两个 `UInt32` 变量：
 
-| OPC数值（UInt32） | 含义 | 对应串口五字节（十六进制） | 客户端可否发送 |
+- `DATA.Buildings.<名称>.Fire`：第0字节（`0…255`，发送超过255被拒绝）。
+- `DATA.Buildings.<名称>.Fire_01`：第1…4字节按大端序（Big-Endian）组成的 `UInt32`（`0…4294967295`）。
+
+所有接收和发送方向采用同一套拆包与组包规则，收发透传任意合法五字节组合。下表列出文档已确认的8组参考值：
+
+| 含义 | 对应串口五字节（十六进制） | Fire（首字节，UInt32） | Fire_01（后四字节大端，UInt32） |
 | --- | --- | --- | --- |
-| 0 | 未知编码，不代表正常 | 没有固定对应 | 不允许 |
-| 1 | 正常 | `0A 85 00 06 00` | 允许 |
-| 2 | 红色报警 | `01 88 00 07 00` | 允许 |
-| 3 | 红色报警闪 | `01 C8 00 07 00` | 允许 |
-| 4 | 黄色报警 | `05 86 00 0C 00` | 允许 |
-| 5 | 黄色报警闪 | `05 A6 00 0C 00` | 允许 |
-| 6 | 故障报警 | `06 82 00 12 00` | 允许 |
-| 7 | 故障报警闪 | `06 C2 00 12 00` | 允许 |
-| 8 | 闭锁 | `09 85 00 04 00` | 允许 |
+| 正常 | `0A 85 00 06 00` | `10` (`0x0A`) | `2231371264` (`0x85000600`) |
+| 红色报警 | `01 88 00 07 00` | `1` (`0x01`) | `2281703168` (`0x88000700`) |
+| 红色报警闪 | `01 C8 00 07 00` | `1` (`0x01`) | `3355444992` (`0xC8000700`) |
+| 黄色报警 | `05 86 00 0C 00` | `5` (`0x05`) | `2248150016` (`0x86000C00`) |
+| 黄色报警闪 | `05 A6 00 0C 00` | `5` (`0x05`) | `2785020928` (`0xA6000C00`) |
+| 故障报警 | `06 82 00 12 00` | `6` (`0x06`) | `2181042688` (`0x82001200`) |
+| 故障报警闪 | `06 C2 00 12 00` | `6` (`0x06`) | `3254784512` (`0xC2001200`) |
+| 闭锁 | `09 85 00 04 00` | `9` (`0x09`) | `2231370752` (`0x85000400`) |
 
-1…8是本OPC接口的状态编号，串口仍使用表中的原始五字节；客户端不需要自行拼接这五字节、压缩、长度头或CRC。
+客户端按上表成对读写 `Fire` 与 `Fire_01`，不需要自行处理压缩、长度头或CRC。常亮与闪烁报警共用同一首字节（红警与红警闪均为 `1`，黄警与黄警闪均为 `5`，故障与故障闪均为 `6`），必须结合同楼宇 `Fire_01` 区分；发送状态切换时应成对写入。
 
-依据 `91BAOWEIFENXI.xls` 状态表，开路、短路、手动等部分故障示例使用相同五字节，现有报文不能区分具体原因，因此统一落在6/7，不提供虚构的细分类。
+该拆分不适用于 `DATA.AES.SGC85.State`（保持5字节10字符十六进制String），也不适用于HW、GMM或泵站原始块。依据 `91BAOWEIFENXI.xls` 状态表，开路、短路、手动等部分故障示例使用相同五字节，现有报文不能区分具体原因，不提供虚构的细分类。
 
 请区分两种0：
 
-- **Good / 0**：收到有效业务帧，但其中五字节未匹配已定义的Fire编码。
+- **Good / 0**：收到有效业务帧，该字节位置原始值确实为0（未列于上表的五字节同样原样透传）。
 - **非Good / 0**：可能是尚无数据、停用或通信中断，不能据此判定设备状态。
 
 发送必须选择真正的OPC **UInt32** 类型。下列写法不同：
 
 | 写法 | 是否正确 |
 | --- | --- |
-| OPC UInt32数值 `2` | 正确，红色报警 |
-| OPC String `"2"` | 错误，类型不符 |
-| OPC Double/Float数值 `2.0` | 错误，不是UInt32 |
-| OPC UInt32数值 `0` 或 `9` | 错误，超出允许的发送状态 |
+| `Fire` 写 OPC UInt32 `1` 且 `Fire_01` 写 OPC UInt32 `2281703168` | 正确，红色报警（`01 88 00 07 00`） |
+| OPC String `"1"` 或 `"2281703168"` | 错误，类型不符 |
+| OPC Double/Float 数值 `1.0` | 错误，不是UInt32 |
+| `Fire` 写 OPC UInt32 `256` | 错误，首字节超出 `0…255` |
 | OPC String `"0188000700"` 写Fire | 错误，Fire不接受五字节字符串 |
 
-整包JSON里的Fire也必须使用整数 `2`，不能写为 `"2"` 或 `2.0`。
+整包JSON里的 `Fire` 和 `Fire_01` 也必须使用无符号整数（如 `1`、`2281703168`），不能写为字符串或浮点数。
 
 ## 6. 发送方式一：逐点写入
 
@@ -243,28 +294,34 @@ HW、AES、GMM和泵站原始块没有足够的内部业务字段定义，因此
 
 1. 确认本Session选中正确来源，检查串口和发送功能已经由现场负责人启用。
 2. 读取 TransmitStatus，确认当前目标和 input_mode="individual"。
-3. 在`require_complete`策略下首次写齐第4节的全部39项；`fill_normal`策略可只写实际提供的项，缺项由发送阶段补齐，不会把输入读值伪造为正常。
+3. 在`require_complete`策略下首次写齐第4节的全部74项；`fill_normal`策略可只写实际提供的项，缺项由发送阶段补齐，不会把输入读值伪造为正常。
 4. 值变化时写相应输入。通信程序按周期发送，send_on_change 开启时在串口可用时提前发送。
 5. 对每一项检查Write的节点级结果。不能只看网络调用成功或整次服务请求成功。
 6. 读取发送状态，核对策略、`send_ready`及补齐数量；输入条件满足仍须等待串口调度。
 
-默认 fill_normal 仅补未写过的字段：1→9 使用历史样本的对应字段，9→1 未写入的 Fire 为 1、原始块为零。require_complete 等待所有字段至少写入一次。
+默认 fill_normal 仅补未写过的字段：1→9 使用历史样本的对应字段，9→1 未写入的楼宇补正常（`Fire=10`、`Fire_01=2231371264` / `0x85000600`）、原始块为零。require_complete 等待所有字段至少写入一次。
 
 ### 6.2 单点示例A：设置11UBE红色报警
 
-在客户端的写入对话框中填写：
+在客户端的写入对话框中成对填写首字节与后四字节（管理端4840用下划线NodeId `DATA_Buildings_11UBE_Fire` 与 `DATA_Buildings_11UBE_Fire_01`）：
 
 ```text
 NodeId：ns=2;s=DATA.Buildings.11UBE.Fire
 Attribute：Value
 Value类型：UInt32
-Value：2
+Value：1
+IndexRange：留空
+
+NodeId：ns=2;s=DATA.Buildings.11UBE.Fire_01
+Attribute：Value
+Value类型：UInt32
+Value：2281703168
 IndexRange：留空
 ```
 
-发送普通Value即可，不附带Bad/Uncertain状态码。检查该节点的Write结果：
+发送普通Value即可，不附带Bad/Uncertain状态码。检查每个节点的Write结果：
 
-- Good：本次输入被接受。其他38项按缺项策略处理，实际发送等待串口调度。
+- Good：本次输入被接受。其他72项按缺项策略处理，实际发送等待串口调度。
 - BadOutOfService：当前发送或串口停用，输入未被接受。
 - 其他非Good：按第10节处理，不能当作刷新成功。
 
@@ -281,7 +338,7 @@ IndexRange：留空
 
 ### 6.4 逐点方式的一致性边界
 
-逐点写入互相独立。即使一次OPC Write请求携带39个节点，也**不是39项全成全败的事务**；在分项到达与串口发送之间可能出现“部分字段新、部分字段旧”。
+逐点写入互相独立。即使一次OPC Write请求携带74个节点，也**不是74项全成全败的事务**；在分项到达与串口发送之间可能出现“部分字段新、部分字段旧”（同一楼宇的 `Fire` 与 `Fire_01` 分开写入时也可能短暂不同步）。
 
 同一输入的并发写入可能因占用被拒绝。建议由一个写入任务串行管理数据刷新；需要整批一致性时改用第7节，而不是尝试通过写入顺序模拟原子性。
 
@@ -302,7 +359,7 @@ IndexRange：留空
 请求结构为 `{"revision": 当前版本, "fields": {完整发送字段}}`。
 
 1. 使用**同一个Session**读取 `ns=2;s=TransmitStatus`，解析返回的JSON字符串，取得当前 `revision`。
-2. 将全部39个当前业务值放入fields，不带接收字段，也不带Header身份字段。
+2. 将全部74个当前业务值放入fields，不带接收字段，也不带Header身份字段。
 3. 将整个JSON文本作为一个OPC **String**写入TransmitSnapshot。不要把JSON对象作为OPC结构体，也不要再次对整段JSON加一层外部字符串引号。
 4. 检查该单节点的Write结果。Good后，成功提交的revision为本次请求值加1。
 5. 值变化时使用当前 revision 提交完整新快照。原快照持续用于周期发送，直到成功替换或通信程序重启。
@@ -310,7 +367,7 @@ IndexRange：留空
 
 管理端的读取来自订阅缓存，成功写入后短时间仍可能看到旧revision。等待状态推进；不要因此将旧revision/旧数据反复重投。每次成功的逐点写入也会推进同一revision。
 
-### 7.2 当前46可用的完整39项示例：1号侧 → 9号侧
+### 7.2 当前46可用的完整74项示例：1号侧 → 9号侧
 
 以下是**完整字段集**，没有省略项；HW使用了1938个十六进制字符（969字节）的全0示例。温度字节20/21、Fire及原始块均为格式演示值，不能直接作为真实业务数据使用。
 
@@ -326,46 +383,81 @@ IndexRange：留空
     "DATA.Header.detectorTemp6": 21,
     "DATA.AKONs.1CYE18GH204.HW": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
     "DATA.PumpStationCtrl": "0000000000000000",
-    "DATA.Buildings.11UBE.Fire": 2,
-    "DATA.Buildings.11UBF.Fire": 1,
-    "DATA.Buildings.11UBN.Fire": 1,
-    "DATA.Buildings.11UBR.Fire": 1,
-    "DATA.Buildings.11UBS.Fire": 1,
-    "DATA.Buildings.11UBT.Fire": 1,
-    "DATA.Buildings.11UBU.Fire": 1,
-    "DATA.Buildings.11UBZ.Fire": 1,
-    "DATA.Buildings.11UCB.Fire": 1,
-    "DATA.Buildings.11UJA.Fire": 1,
-    "DATA.Buildings.11UJE.Fire": 1,
-    "DATA.Buildings.11UJG.Fire": 1,
-    "DATA.Buildings.11UJZ.Fire": 1,
-    "DATA.Buildings.11UKA.Fire": 1,
-    "DATA.Buildings.11UKC.Fire": 1,
-    "DATA.Buildings.11UKD.Fire": 1,
-    "DATA.Buildings.11UKT.Fire": 1,
-    "DATA.Buildings.11UMA.Fire": 1,
-    "DATA.Buildings.11UMZ.Fire": 1,
-    "DATA.Buildings.11UQA.Fire": 1,
-    "DATA.Buildings.11UQB.Fire": 1,
-    "DATA.Buildings.11USG.Fire": 1,
-    "DATA.Buildings.11USP.Fire": 1,
-    "DATA.Buildings.11USZ.Fire": 1,
-    "DATA.Buildings.11UYZ.Fire": 1,
-    "DATA.Buildings.12UBE.Fire": 1,
-    "DATA.Buildings.12UBF.Fire": 1,
-    "DATA.Buildings.12UBT.Fire": 1,
-    "DATA.Buildings.12UBZ.Fire": 1,
-    "DATA.Buildings.13UBF.Fire": 1,
-    "DATA.Buildings.13UBZ.Fire": 1,
-    "DATA.Buildings.14UBZ.Fire": 1,
-    "DATA.Buildings.1JME34.Fire": 1,
-    "DATA.Buildings.1JMF10.Fire": 1,
-    "DATA.Buildings.1JMF34.Fire": 1
+    "DATA.Buildings.11UBE.Fire": 1,
+    "DATA.Buildings.11UBE.Fire_01": 2281703168,
+    "DATA.Buildings.11UBF.Fire": 10,
+    "DATA.Buildings.11UBF.Fire_01": 2231371264,
+    "DATA.Buildings.11UBN.Fire": 10,
+    "DATA.Buildings.11UBN.Fire_01": 2231371264,
+    "DATA.Buildings.11UBR.Fire": 10,
+    "DATA.Buildings.11UBR.Fire_01": 2231371264,
+    "DATA.Buildings.11UBS.Fire": 10,
+    "DATA.Buildings.11UBS.Fire_01": 2231371264,
+    "DATA.Buildings.11UBT.Fire": 10,
+    "DATA.Buildings.11UBT.Fire_01": 2231371264,
+    "DATA.Buildings.11UBU.Fire": 10,
+    "DATA.Buildings.11UBU.Fire_01": 2231371264,
+    "DATA.Buildings.11UBZ.Fire": 10,
+    "DATA.Buildings.11UBZ.Fire_01": 2231371264,
+    "DATA.Buildings.11UCB.Fire": 10,
+    "DATA.Buildings.11UCB.Fire_01": 2231371264,
+    "DATA.Buildings.11UJA.Fire": 10,
+    "DATA.Buildings.11UJA.Fire_01": 2231371264,
+    "DATA.Buildings.11UJE.Fire": 10,
+    "DATA.Buildings.11UJE.Fire_01": 2231371264,
+    "DATA.Buildings.11UJG.Fire": 10,
+    "DATA.Buildings.11UJG.Fire_01": 2231371264,
+    "DATA.Buildings.11UJZ.Fire": 10,
+    "DATA.Buildings.11UJZ.Fire_01": 2231371264,
+    "DATA.Buildings.11UKA.Fire": 10,
+    "DATA.Buildings.11UKA.Fire_01": 2231371264,
+    "DATA.Buildings.11UKC.Fire": 10,
+    "DATA.Buildings.11UKC.Fire_01": 2231371264,
+    "DATA.Buildings.11UKD.Fire": 10,
+    "DATA.Buildings.11UKD.Fire_01": 2231371264,
+    "DATA.Buildings.11UKT.Fire": 10,
+    "DATA.Buildings.11UKT.Fire_01": 2231371264,
+    "DATA.Buildings.11UMA.Fire": 10,
+    "DATA.Buildings.11UMA.Fire_01": 2231371264,
+    "DATA.Buildings.11UMZ.Fire": 10,
+    "DATA.Buildings.11UMZ.Fire_01": 2231371264,
+    "DATA.Buildings.11UQA.Fire": 10,
+    "DATA.Buildings.11UQA.Fire_01": 2231371264,
+    "DATA.Buildings.11UQB.Fire": 10,
+    "DATA.Buildings.11UQB.Fire_01": 2231371264,
+    "DATA.Buildings.11USG.Fire": 10,
+    "DATA.Buildings.11USG.Fire_01": 2231371264,
+    "DATA.Buildings.11USP.Fire": 10,
+    "DATA.Buildings.11USP.Fire_01": 2231371264,
+    "DATA.Buildings.11USZ.Fire": 10,
+    "DATA.Buildings.11USZ.Fire_01": 2231371264,
+    "DATA.Buildings.11UYZ.Fire": 10,
+    "DATA.Buildings.11UYZ.Fire_01": 2231371264,
+    "DATA.Buildings.12UBE.Fire": 10,
+    "DATA.Buildings.12UBE.Fire_01": 2231371264,
+    "DATA.Buildings.12UBF.Fire": 10,
+    "DATA.Buildings.12UBF.Fire_01": 2231371264,
+    "DATA.Buildings.12UBT.Fire": 10,
+    "DATA.Buildings.12UBT.Fire_01": 2231371264,
+    "DATA.Buildings.12UBZ.Fire": 10,
+    "DATA.Buildings.12UBZ.Fire_01": 2231371264,
+    "DATA.Buildings.13UBF.Fire": 10,
+    "DATA.Buildings.13UBF.Fire_01": 2231371264,
+    "DATA.Buildings.13UBZ.Fire": 10,
+    "DATA.Buildings.13UBZ.Fire_01": 2231371264,
+    "DATA.Buildings.14UBZ.Fire": 10,
+    "DATA.Buildings.14UBZ.Fire_01": 2231371264,
+    "DATA.Buildings.1JME34.Fire": 10,
+    "DATA.Buildings.1JME34.Fire_01": 2231371264,
+    "DATA.Buildings.1JMF10.Fire": 10,
+    "DATA.Buildings.1JMF10.Fire_01": 2231371264,
+    "DATA.Buildings.1JMF34.Fire": 10,
+    "DATA.Buildings.1JMF34.Fire_01": 2231371264
   }
 }
 ```
 
-检查点：只有39个fields；第一个Fire值2表示红色报警，其余示例1表示正常；HW必须保留完整1938字符。若从排版工具复制，请确认没有把长字符串截断或插入换行。
+检查点：只有74个fields；11UBE的 `Fire=1` 与 `Fire_01=2281703168`（`0x88000700`）表示红色报警，其余楼宇示例 `Fire=10` 与 `Fire_01=2231371264`（`0x85000600`）表示正常；HW必须保留完整1938字符。若从排版工具复制，请确认没有把长字符串截断或插入换行。
 
 ### 7.3 原子模式规则
 
@@ -381,11 +473,11 @@ IndexRange：留空
 
 若请求超时/连接中断，结果可能不明；**不要盲目重发旧快照**。重新连接、核实来源和当前状态，必要时核对输入值，确认后再提交最新完整数据。多个写入者存在时，revision增加本身不能证明“是哪一个客户端的包被接受”。
 
-### 7.4 反向角色的完整14项示例：9号侧 → 1号侧
+### 7.4 反向角色的完整25项示例：9号侧 → 1号侧
 
-仅供以后配置为“9号发送侧”的实例使用。**不能将此14项示例写到当前46的39项发送入口**；会因字段集不匹配被拒绝。
+仅供以后配置为“9号发送侧”的实例使用。**不能将此25项示例写到当前46的74项发送入口**；会因字段集不匹配被拒绝。
 
-反向角色接收第4节的1→9清单（含Header共40项，只读），发送第3节清单中除Header外的14项（读写）。角色改变的是权限和方向，原变量名不改。
+反向角色接收第4节的1→9清单（含Header共75项，只读），发送第3节清单中除Header外的25项（读写）。角色改变的是权限和方向，原变量名不改。
 
 <!-- example: unit9-to1 -->
 
@@ -396,22 +488,33 @@ IndexRange：留空
     "DATA.AES.SGC85.State": "0285000000",
     "DATA.AES.GMM1": "0000000000000000000000000000000000000000000000000000000000000000000000",
     "DATA.PumpStationCtrl[0]": "0000000000000000",
-    "DATA.Buildings.91UBH.Fire": 2,
-    "DATA.Buildings.91UGM.Fire": 1,
-    "DATA.Buildings.91UGQ.Fire": 1,
-    "DATA.Buildings.91UKT.Fire": 1,
-    "DATA.Buildings.91UKZ.Fire": 1,
-    "DATA.Buildings.91UYA.Fire": 1,
-    "DATA.Buildings.91UZD.Fire": 1,
-    "DATA.Buildings.11UGS.Fire": 1,
-    "DATA.Buildings.12UGS.Fire": 1,
-    "DATA.Buildings.13UGS.Fire": 1,
-    "DATA.Buildings.91UYZ.Fire": 1
+    "DATA.Buildings.91UBH.Fire": 1,
+    "DATA.Buildings.91UBH.Fire_01": 2281703168,
+    "DATA.Buildings.91UGM.Fire": 10,
+    "DATA.Buildings.91UGM.Fire_01": 2231371264,
+    "DATA.Buildings.91UGQ.Fire": 10,
+    "DATA.Buildings.91UGQ.Fire_01": 2231371264,
+    "DATA.Buildings.91UKT.Fire": 10,
+    "DATA.Buildings.91UKT.Fire_01": 2231371264,
+    "DATA.Buildings.91UKZ.Fire": 10,
+    "DATA.Buildings.91UKZ.Fire_01": 2231371264,
+    "DATA.Buildings.91UYA.Fire": 10,
+    "DATA.Buildings.91UYA.Fire_01": 2231371264,
+    "DATA.Buildings.91UZD.Fire": 10,
+    "DATA.Buildings.91UZD.Fire_01": 2231371264,
+    "DATA.Buildings.11UGS.Fire": 10,
+    "DATA.Buildings.11UGS.Fire_01": 2231371264,
+    "DATA.Buildings.12UGS.Fire": 10,
+    "DATA.Buildings.12UGS.Fire_01": 2231371264,
+    "DATA.Buildings.13UGS.Fire": 10,
+    "DATA.Buildings.13UGS.Fire_01": 2231371264,
+    "DATA.Buildings.91UYZ.Fire": 10,
+    "DATA.Buildings.91UYZ.Fire_01": 2231371264
   }
 }
 ```
 
-反向同样先读取自己的revision；值变化时整包更新，Fire类型和编号不变。`DATA.AES.SGC85.State`仍为原始5字节String，不是Fire编号，缺项补齐时使用全零原始块而非Fire=1。
+反向同样先读取自己的revision；值变化时整包更新，Fire拆分规则与参考值不变。`DATA.AES.SGC85.State`仍为原始5字节String，不拆分，缺项补齐时使用全零原始块而非楼宇Fire正常值。
 
 ## 8. 刷新、超时和实际串口发送的关系
 
@@ -420,14 +523,14 @@ IndexRange：留空
 | 客户端写入 | 首次及值变化时 | 进程重启后重新写入当前值 |
 | 串口周期发送间隔 | 5000ms | 程序按时隙发送最新有效快照，不由客户端逐字节发送 |
 | 值变化触发 | false | 改为true后值变化尽快发送整包，同时保留周期发送；同值写入不触发 |
-| 缺失输入处理 | fill_normal | 1→9按历史接收样本补齐（含故障/未知编码）；9→1楼宇补1、其余补零；可改为require_complete（不全停发） |
+| 缺失输入处理 | fill_normal | 1→9按历史接收样本补齐（含故障/非标准五字节）；9→1楼宇补正常（`Fire=10`、`Fire_01=2231371264`）、其余补零；可改为require_complete（不全停发） |
 | 对方接收数据超时 | 15000ms | 长时间没有有效对方业务帧，接收变量输出坏质量 |
 
 兼容节点 InputRefreshIntervalMs 和 InputTimeoutMs 在本版均返回 0。
 
 **“有变化立即写”始终指客户端立即向OPC提交最新输入。** 默认仅按周期发送；网页开启“值变化触发发送”后，变化会在下一个安全机会尽快发送最新整包，并保留无变化的周期发送。实际发送仍受启动错峰、对方正在发送的帧、空闲间隔和串口状态限制，程序不会为新值打断对方帧。
 
-这是**当前状态快照同步**，不是逐条事件/控制队列。同一发送时隙前连续更新2→3→1，可能只发出最后的1，不保证三个中间状态都在线路出现。原采集程序的 `_Send` FIFO与本接口是两回事；需要每个动作逐条执行时，不能用本同步接口代替命令协议。
+这是**当前状态快照同步**，不是逐条事件/控制队列。同一发送时隙前连续更新（例如首字节1→5→10），可能只发出最后的10，不保证三个中间状态都在线路出现。原采集程序的 `_Send` FIFO与本接口是两回事；需要每个动作逐条执行时，不能用本同步接口代替命令协议。
 
 同一串口最多一包在发送。发送开始后该包内容固定；期间收到的新输入只覆盖最新待发快照，不追加到驱动发送队列。程序继续接收对方数据，等待驱动输出队列排空后，再按实际压缩帧长度与串口参数完成保守线速保护，最后满足本机发送后的空闲间隔及对方帧避让条件，再发最新整包。周期也从该完成时刻重新计时。
 
@@ -448,7 +551,7 @@ IndexRange：留空
 | `ns=2;s=InputRefreshIntervalMs` | UInt32，只读 | 本版为 0，无周期刷新要求 |
 | `ns=2;s=InputTimeoutMs` | UInt32，只读 | 本版为 0，已写入值不过期 |
 
-当前46共58个业务/辅助节点：15接收变量＋39发送输入＋以上4项。两侧的总数相同，但收发权限和发送输入数量不同。
+当前46共104个业务/辅助节点：26接收变量＋74发送输入＋以上4项。两侧的总数相同，但收发权限和发送输入数量不同。
 
 ### 9.2 TransmitStatus字段
 
@@ -460,7 +563,7 @@ IndexRange：留空
 | `send_on_change` | 是否在有效发送内容变化后尽快发送；仍受半双工避让和启动错峰限制 |
 | `missing_input_policy` | `fill_normal`补齐默认值；`require_complete`任一缺失则停发 |
 | `input_expiry_enabled` | 本版固定为 false |
-| `required_inputs` | 必需发送输入数；当前46为39，反向为14 |
+| `required_inputs` | 必需发送输入数；当前46为74，反向为25 |
 | `received_inputs` | 本进程已接受的不同字段数 |
 | `stale_inputs` | 本版固定为 0 |
 | `missing_inputs` | 尚未由客户端提供的字段数 |
@@ -479,7 +582,7 @@ IndexRange：留空
 | `last_send_error` | 最近发送错误；空字符串不等于已发送成功，可能尚未尝试 |
 | `meaning` | 状态语义说明文本 |
 
-当前停用且刚启动时，常见状态为：transmit_enabled=false、required_inputs=39、received_inputs=0、complete_writes=0。这与停用配置一致，不是队列丢失。
+当前停用且刚启动时，常见状态为：transmit_enabled=false、required_inputs=74、received_inputs=0、complete_writes=0。这与停用配置一致，不是队列丢失。
 
 ### 9.3 三种“成功”不要混淆
 
@@ -548,7 +651,7 @@ IndexRange：留空
 
 - [ ] 使用完整原始变量名和正确命名空间，未添加任务/方向前缀。
 - [ ] 已在执行Read/Subscribe/Write的同一Session中核对选源。
-- [ ] Fire使用UInt32，写入1…8；原始块使用定长String。
+- [ ] Fire与Fire_01均使用UInt32（Fire取0…255，Fire_01取后4字节大端UInt32）；原始块使用定长String。
 - [ ] Header只读，整包fields不包含Header。
 - [ ] 已选择逐点或整包方式，未将多个普通Write误认为原子事务。
 - [ ] 核对变化触发及缺项策略；采用原子提交时提供全部字段。

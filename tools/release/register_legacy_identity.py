@@ -24,6 +24,14 @@ def digest(path):
     return value.hexdigest()
 
 
+def _is_relative_to(path, root):
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def checked_file(path, expected):
     path = Path(path)
     if not re.fullmatch(r'[a-f0-9]{64}', expected):
@@ -56,7 +64,7 @@ def identity(binary, binary_sha, evidence_root, checksums, checksums_sha,
         if '\\' in name or '..' in parts or name in files:
             raise ValueError('unsafe or duplicate source checksum path')
         path = root.joinpath(*parts)
-        if not path.resolve(strict=True).is_relative_to(root) or any(
+        if not _is_relative_to(path.resolve(strict=True), root) or any(
                 root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1)):
             raise ValueError('source checksum path escapes original snapshot')
         checked_file(path, match[1])

@@ -38,7 +38,7 @@ def durable_json(path, data):
             # small intent markers, not private deployment journals/configs.
             if path.name == '.rcd-host-release-active.json' or path.name.endswith('.release-active.json'):
                 control = path.parent / '.rcd-host-control'
-                if control.exists():
+                if control.exists() or control.is_symlink():
                     info = control.lstat()
                     if not stat.S_ISDIR(info.st_mode):
                         raise RuntimeError('host control directory must not be a symlink')
@@ -105,29 +105,81 @@ def host_directory(release):
     return Path(getattr(release, 'p', {}).get('host_lock_dir', release.entry.parent))
 
 
+def host_marker_path(release):
+    return host_directory(release) / '.rcd-host-release-active.json'
+
+
+HOST_MARKER_TERMINAL_STATES = ('succeeded', 'recovered', 'failed_before_install', 'failed_before_execution')
+COMPONENT_MARKER_TERMINAL_STATES = ('succeeded', 'recovered')
+
+
 def require_no_unfinished_release(release, allow_agent_recovery=False):
     from release_probe import read_json, COMMUNICATION_ENTRY, require_communication_migration_ready
-    if host_directory(release) == COMMUNICATION_ENTRY.parent:
+    host_dir = host_directory(release)
+    if host_dir.is_symlink():
+        raise RuntimeError('host release directory must not be a symlink')
+    if host_dir == COMMUNICATION_ENTRY.parent:
         require_communication_migration_ready()
-    lifecycle = host_directory(release) / '.rcd-host-control' / 'lifecycle.json'
-    if lifecycle.exists():
+    lifecycle = host_dir / '.rcd-host-control' / 'lifecycle.json'
+    if lifecycle.exists() or lifecycle.is_symlink():
         data = read_json(lifecycle, 65536)
         if data.get('state') not in ('succeeded', 'failed'):
             saved = read_json(release.runtime / 'process-state.json', 8 << 20) if allow_agent_recovery and release.p['component'] == 'agent' else {}
-            if not saved.get('lifecycle') or saved['lifecycle'].get('request_id') != data.get('request_id'):
+            req_id = data.get('request_id')
+            saved_lifecycle = saved.get('lifecycle') if isinstance(saved.get('lifecycle'), dict) else {}
+            saved_req_id = saved_lifecycle.get('request_id')
+            if (not isinstance(req_id, str) or not req_id
+                    or not isinstance(saved_req_id, str) or saved_req_id != req_id):
                 raise RuntimeError('unfinished host lifecycle operation; reconcile the original control request')
             # Recovering this exact stopped owner does not resolve or replay its
             # lower job. The recovered Agent loads it as unknown/admission closed.
-    host_marker = host_directory(release) / '.rcd-host-release-active.json'
-    if host_marker.exists():
+    host_marker = host_marker_path(release)
+    if host_marker.exists() or host_marker.is_symlink():
         data = read_json(host_marker, 65536)
-        if data.get('state') not in ('succeeded', 'recovered', 'failed_before_install'):
-            raise RuntimeError('unfinished host release; reconcile the original operation before any component upgrade')
-    marker = marker_path(release)
-    if marker.exists():
-        data = read_json(marker, 65536)
-        if data.get('state') != 'succeeded':
-            raise RuntimeError('unfinished release; use inspect-deployment, do not replay or roll back blindly')
+        if data.get('state') not in HOST_MARKER_TERMINAL_STATES:
+            raise RuntimeError('unfinished host release; reconcile the original unfinished release before any component upgrade')
+    candidates = []
+    if host_dir.is_dir():
+        for entry in sorted(host_dir.iterdir()):
+            if (entry.name.startswith('.') and entry.name.endswith('.release-active.json')
+                    and entry.name != '.rcd-host-release-active.json'):
+                candidates.append(entry)
+    own_marker = marker_path(release)
+    if own_marker not in candidates and (own_marker.exists() or own_marker.is_symlink()):
+        candidates.append(own_marker)
+    for marker in candidates:
+        if marker.exists() or marker.is_symlink():
+            data = read_json(marker, 65536)
+            if data.get('state') not in COMPONENT_MARKER_TERMINAL_STATES:
+                raise RuntimeError('unfinished release; use inspect-deployment, do not replay or roll back blindly')
+
+
+def require_host_ready_for_recovery(release, deployment_id, record_path):
+    from release_probe import read_json, COMMUNICATION_ENTRY, require_communication_migration_ready
+    host_dir = host_directory(release)
+    if host_dir.is_symlink():
+        raise RuntimeError('host release directory must not be a symlink')
+    if host_dir == COMMUNICATION_ENTRY.parent:
+        require_communication_migration_ready()
+    lifecycle = host_dir / '.rcd-host-control' / 'lifecycle.json'
+    if lifecycle.exists() or lifecycle.is_symlink():
+        data = read_json(lifecycle, 65536)
+        if data.get('state') not in ('succeeded', 'failed'):
+            raise RuntimeError('unfinished host lifecycle operation; reconcile the original control request')
+    host_marker = host_marker_path(release)
+    if host_marker.exists() or host_marker.is_symlink():
+        data = read_json(host_marker, 65536)
+        if data.get('state') not in HOST_MARKER_TERMINAL_STATES:
+            if data.get('deployment_id') != deployment_id or data.get('record') != str(record_path):
+                raise RuntimeError('active host marker belongs to another deployment')
+    if host_dir.is_dir():
+        own_name = marker_path(release).name
+        for entry in sorted(host_dir.iterdir()):
+            if (entry.name.startswith('.') and entry.name.endswith('.release-active.json')
+                    and entry.name not in ('.rcd-host-release-active.json', own_name)):
+                data = read_json(entry, 65536)
+                if data.get('state') not in COMPONENT_MARKER_TERMINAL_STATES:
+                    raise RuntimeError('unfinished release on another component; reconcile it first')
 
 
 @contextmanager
@@ -328,7 +380,10 @@ class Deployment:
                            'initiator': initiator, 'created_at': now(), 'stages': []}
             self.save()
             marker = {'deployment_id': self.id, 'record': str(self.path), 'state': 'running'}
+            host_marker = {'deployment_id': self.id, 'component': r.p['component'],
+                           'record': str(self.path), 'state': 'running'}
             durable_json(marker_path(r), marker)
+            durable_json(host_marker_path(r), host_marker)
             self.step('maintenance_enter', lambda: self.maintenance_action('enter'))
             self.step('drained', self.drain)
             self.step('stopped', lambda: self.process_action('stop'), {'request_id': self.id + '.stop'})
@@ -352,7 +407,9 @@ class Deployment:
             self.record['state'] = 'succeeded'
             self.save()
             marker['state'] = 'succeeded'
+            host_marker['state'] = 'succeeded'
             durable_json(marker_path(r), marker)
+            durable_json(host_marker_path(r), host_marker)
             return {'deployment_record': str(self.path), 'recovery_backup': backup['path'],
                     'software_acceptance': accepted, 'business_acceptance': 'not_performed'}
 

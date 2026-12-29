@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Native Semaphore service control. Fixed profiles, no package and no replay."""
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ class ServiceControl:
         self.hold = release.runtime / 'manual-stop.json'
         self.report_binding = report_binding
         self.acceptance = {}
+        self.mutated = False
 
     def mark(self, state):
         self.d.record['state'] = state
@@ -62,6 +64,27 @@ class ServiceControl:
         if '!' + str(self.hold) not in conditions or kill != 'no':
             raise ReleaseProblem('service_guard_missing', '尚未安装管理端人为停止保护和禁止强杀设置，请先完成接入')
 
+    def preflight_manager(self):
+        self.require_manager_guard()
+        if self.action in ('stop', 'restart'):
+            pid = self.r.pid()
+            if pid:
+                if sha('/proc/' + str(pid) + '/exe') != self.expected:
+                    raise RuntimeError('running manager image changed')
+            elif self.hold.exists() or self.hold.is_symlink():
+                read_json(self.hold)
+            else:
+                saved = self.r.runtime / 'release-maintenance.json'
+                if (saved.exists() or saved.is_symlink()) and read_json(saved).get('active'):
+                    raise RuntimeError('stopped manager has unrelated unfinished maintenance')
+        if self.action == 'start':
+            hold = read_json(self.hold) if (self.hold.exists() or self.hold.is_symlink()) else {}
+            fence_id = hold.get('fence_id', '')
+            saved_path = self.r.runtime / 'release-maintenance.json'
+            saved = read_json(saved_path) if (saved_path.exists() or saved_path.is_symlink()) else {}
+            if saved.get('active') and (not fence_id or saved.get('deployment_id') != fence_id):
+                raise RuntimeError('manager retained maintenance is not the confirmed manual stop')
+
     def manager_stop(self):
         pid = self.r.pid()
         owner = ''
@@ -69,6 +92,7 @@ class ServiceControl:
             if sha('/proc/' + str(pid) + '/exe') != self.expected:
                 raise RuntimeError('running manager image changed')
             owner = self.d.id
+            self.mutated = True
             self.d.step('maintenance_enter', lambda: self.manager_change('enter', owner))
             end = time.monotonic() + 120
             while True:
@@ -80,12 +104,13 @@ class ServiceControl:
                 if time.monotonic() >= end:
                     raise ReleaseProblem('drain_timeout', '管理端在途事务排空超时；未停止服务，保留维护供核对')
                 time.sleep(.25)
-        elif self.hold.exists():
+        elif self.hold.exists() or self.hold.is_symlink():
             owner = read_json(self.hold).get('fence_id', '')
         else:
             saved = self.r.runtime / 'release-maintenance.json'
-            if saved.exists() and read_json(saved).get('active'):
+            if (saved.exists() or saved.is_symlink()) and read_json(saved).get('active'):
                 raise RuntimeError('stopped manager has unrelated unfinished maintenance')
+        self.mutated = True
         def hold_and_stop():
             durable_json(self.hold, {'schema_version': 1, 'desired_state': 'stopped', 'fence_id': owner,
                                     'operation_id': self.d.id, 'manager_instance_id': self.d.record.get('manager_instance_id', '')})
@@ -102,12 +127,13 @@ class ServiceControl:
         self.acceptance = self.d.step('service_stop', hold_and_stop)
 
     def manager_start(self):
-        hold = read_json(self.hold) if self.hold.exists() else {}
+        hold = read_json(self.hold) if (self.hold.exists() or self.hold.is_symlink()) else {}
         fence_id = hold.get('fence_id', '')
         saved_path = self.r.runtime / 'release-maintenance.json'
-        saved = read_json(saved_path) if saved_path.exists() else {}
+        saved = read_json(saved_path) if (saved_path.exists() or saved_path.is_symlink()) else {}
         if saved.get('active') and (not fence_id or saved.get('deployment_id') != fence_id):
             raise RuntimeError('manager retained maintenance is not the confirmed manual stop')
+        self.mutated = True
         def start():
             # Durable intent precedes removing the boot inhibit. If replies are
             # lost, the original task remains unknown; no automatic second start.
@@ -127,7 +153,7 @@ class ServiceControl:
             return result
         self.acceptance = self.d.step('service_start', start)
 
-    def recover_agent(self):
+    def preflight_recover_agent(self):
         # Start only a conclusively stopped Agent. Do not rewrite desired state,
         # maintenance IDs, or child records in an attempt to "repair" it.
         if not self.d.confirmed_service_stopped():
@@ -151,6 +177,12 @@ class ServiceControl:
                 raise RuntimeError('Agent service changed before recovery')
         finally:
             os.close(fd)
+        return state
+
+    def recover_agent(self, state=None):
+        if state is None:
+            state = self.preflight_recover_agent()
+        self.mutated = True
         def start():
             self.r.systemctl('start', '--no-block', self.r.p['control']['unit'])
             result = self.r.accept(self.expected)
@@ -172,6 +204,7 @@ class ServiceControl:
         pid = self.r.pid()
         if not pid or sha('/proc/' + str(pid) + '/exe') != self.expected:
             raise RuntimeError('registered application running identity changed')
+        self.mutated = True
         def stop():
             durable_json(self.hold, {'schema_version': 1, 'desired_state': 'stopped', 'operation_id': self.d.id})
             self.r.systemctl('stop', '--no-block', self.r.p['control']['unit'])
@@ -187,39 +220,53 @@ class ServiceControl:
     def application_start(self):
         self.r.require_application_service()
         self.d.stopped()
+        saved_hold = None
+        if self.hold.exists() or self.hold.is_symlink():
+            hold = read_json(self.hold)
+            if hold.get('desired_state') != 'stopped':
+                raise RuntimeError('registered application manual-stop identity invalid')
+            saved_hold = hold
+        self.mutated = True
         def start():
-            if self.hold.exists():
-                hold = read_json(self.hold)
-                if hold.get('desired_state') != 'stopped':
-                    raise RuntimeError('registered application manual-stop identity invalid')
-                self.hold.unlink();sync_directory(self.hold.parent)
+            if saved_hold is not None:
+                self.hold.unlink()
+                sync_directory(self.hold.parent)
+            try:
+                self.r.systemctl('start', '--no-block', self.r.p['control']['unit'])
+                result = self.r.accept(self.expected)
+            except BaseException:
+                if saved_hold is not None and not self.hold.exists() and not self.hold.is_symlink():
+                    durable_json(self.hold, saved_hold)
+                raise
             # Initial install intentionally leaves the service disabled. Only an
             # explicit confirmed start opts it into normal boot startup.
             self.r.systemctl('enable', self.r.p['control']['unit'])
-            self.r.systemctl('start', '--no-block', self.r.p['control']['unit'])
-            result = self.r.accept(self.expected)
             result.update(state='running', normal_process_stop_only=True)
             return result
         self.acceptance = self.d.step('application_start', start)
 
-    def execute(self):
+    def execute(self, *, _locked=False):
         self.r.local_host()
-        with target_lock(self.r):
+        with (nullcontext() if _locked else target_lock(self.r)):
             require_no_unfinished_release(self.r, allow_agent_recovery=self.r.p['component'] == 'agent')
-            if self.d.path.exists():
+            if self.d.path.exists() or self.d.path.is_symlink():
                 raise RuntimeError('operation already recorded; inspect original evidence, never replay')
             if not self.r.application:
                 self.r.preflight()
             if sha(self.r.entry) != self.expected:
                 raise RuntimeError('pinned disk image changed')
+            agent_state = None
             if self.r.p['component'] == 'manager':
-                self.require_manager_guard()
+                self.preflight_manager()
+            elif self.r.p['component'] == 'agent':
+                agent_state = self.preflight_recover_agent()
             self.d.directory.mkdir(parents=True, mode=0o700)
             self.d.record = {'schema_version': 1, 'kind': 'service_control', 'deployment_id': self.d.id,
                              'component': self.r.p['component'], 'host': self.r.p['host'],
                              'profile_sha256': fingerprint(self.r.p), 'initiator': self.actor,
                              'action': self.action, 'created_at': now(), 'stages': [],
                              'report_binding': self.report_binding, 'binary_sha256': self.expected}
+            self.mutated = False
             self.mark('running')
             try:
                 if self.r.application:
@@ -228,14 +275,16 @@ class ServiceControl:
                     # inspect the effective unit before any process action.
                     self.d.step('application_unit_reload', lambda: self.r.systemctl('daemon-reload'))
                     self.r.preflight()
-                    pid=self.r.pid()
-                    if (self.action=='start' and pid) or (self.action in ('stop','restart') and not pid):
+                    pid = self.r.pid()
+                    if (self.action == 'start' and pid) or (self.action in ('stop', 'restart') and not pid):
                         raise RuntimeError('registered application action no longer matches process state')
                 if self.r.p['component'] == 'agent':
-                    self.recover_agent()
+                    self.recover_agent(agent_state)
                 elif self.r.application:
-                    if self.action in ('stop','restart'): self.application_stop()
-                    if self.action in ('start','restart'): self.application_start()
+                    if self.action in ('stop', 'restart'):
+                        self.application_stop()
+                    if self.action in ('start', 'restart'):
+                        self.application_start()
                 else:
                     if self.action in ('stop', 'restart'):
                         self.manager_stop()
@@ -244,6 +293,9 @@ class ServiceControl:
                 self.d.record['acceptance'] = self.acceptance
                 self.mark('succeeded')
             except Exception:
+                self.mark('needs_maintenance' if self.mutated else 'failed_before_execution')
+                raise
+            except BaseException:
                 self.mark('needs_maintenance')
                 raise
         return self.acceptance
@@ -270,24 +322,45 @@ def main():
     if args.inspect:
         print(json.dumps(read_json(output), ensure_ascii=False))
         return
+    r.local_host()
     if not args.commands_paused or args.task_id < 1:
         p.error('current pause confirmation and native task required')
-    # Never overwrite an earlier report when the same execution is requested.
-    if output.exists() or op.d.path.exists():
-        raise RuntimeError('original operation exists; use read-only inspection')
+    output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     report = dict(binding, kind='service_control', state='failed_before_execution', binary_sha256=args.expected_sha256,
                   stages=[], acceptance={}, error='')
+    failed = False
+    persisted = False
     try:
-        report['acceptance'] = op.execute()
-        report['state'] = 'succeeded'
-    except Exception as error:
-        report['state'] = (op.d.record or {}).get('state', 'failed_before_execution')
-        report['error'] = public_error(error)['message']
-    finally:
-        from platform_release import public_stages
-        report['stages'] = public_stages(op.d.record or {})
-        output.parent.mkdir(parents=True, exist_ok=True)
-        durable_json(output, report)
+        with target_lock(r):
+            # Never overwrite an earlier report when the same execution is requested.
+            if output.exists() or output.is_symlink() or op.d.path.exists() or op.d.path.is_symlink():
+                raise RuntimeError('original operation exists; use read-only inspection')
+            try:
+                report['acceptance'] = op.execute(_locked=True)
+                report['state'] = 'succeeded'
+            except BaseException as error:
+                failed = True
+                if op.d.record is not None:
+                    recorded = op.d.record.get('state')
+                    if not isinstance(error, Exception):
+                        report['state'] = recorded if recorded in ('needs_maintenance', 'unknown', 'recovery_failed') else 'needs_maintenance'
+                    else:
+                        report['state'] = recorded if recorded and recorded != 'running' else 'needs_maintenance'
+                else:
+                    report['state'] = 'failed_before_execution'
+                if isinstance(error, Exception):
+                    report['error'] = public_error(error)['message']
+                else:
+                    report['error'] = '执行被中断；请补查原事务，不会自动重复执行'
+                raise
+            finally:
+                from platform_release import public_stages
+                report['stages'] = public_stages(op.d.record or {})
+                durable_json(output, report)
+                persisted = True
+    except Exception:
+        if not (failed and persisted):
+            raise
     print(json.dumps(dict(report, report_path=str(output)), ensure_ascii=False))
     if report['state'] != 'succeeded':
         raise SystemExit(1)

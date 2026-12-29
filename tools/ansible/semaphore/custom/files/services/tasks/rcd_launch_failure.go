@@ -31,6 +31,9 @@ func recordRCDLaunchFailure(store db.Store, task db.Task, runErr error) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	o.State = "failed_before_install"
+	if o.ServiceControl() {
+		o.State = "failed_before_execution"
+	}
 	o.Error = "执行器未启动，未连接目标机、未替换程序；可修复后创建新操作"
 	for i := range o.Targets {
 		o.Targets[i].State = o.State

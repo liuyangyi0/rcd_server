@@ -167,3 +167,53 @@ func TestRCDHostSetupFirstInstallChecksAdapterVersion(t *testing.T) {
 		t.Fatal("newer adapter requirement bypassed")
 	}
 }
+
+func TestRCDHostSetupRejectsExistingDeviceIPAndBlocksBindingEdits(t *testing.T) {
+	store := InitConfigCreateTestStore()
+	defer store.Close()
+	if _, e := store.Sql().Db.Exec("insert into project(id,created,name) values(1,CURRENT_TIMESTAMP,'RCD')"); e != nil {
+		t.Fatal(e)
+	}
+	repo, ctx := store.RCDRepository(), context.Background()
+	d, e := repo.AddStandaloneDevice(ctx, 1, rcd.DeviceBinding{Name: "existing", Address: "2001:db8::10", HostAlias: "existing", InventoryID: 1, TemplateID: 2}, "operator")
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Blank-host setup must reject already registered IPs (even unnormalized IPv6) inside insertHostSetup tx.
+	blankReq := rcd.HostSetupRequest{Name: "dup", Address: "2001:db8:0:0::10", SSHPort: 22, SSHUser: "operator", SSHKeyID: 1, BecomeKeyID: 2, ServiceAccount: "operator"}
+	if _, _, e = repo.CreateHostSetup(ctx, 1, blankReq, "dup-blank-ip", "operator", 1); !errors.Is(e, rcd.ErrConflict) {
+		t.Fatal("blank host setup accepted existing device IP", e)
+	}
+	// Active host setup blocks standalone device creation on the same IP.
+	newReq := rcd.HostSetupRequest{Name: "fresh", Address: "192.0.2.55", SSHPort: 22, SSHUser: "operator", SSHKeyID: 1, BecomeKeyID: 2, ServiceAccount: "operator"}
+	setup, _, e := repo.CreateHostSetup(ctx, 1, newReq, "fresh-setup", "operator", 1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = repo.AddStandaloneDevice(ctx, 1, rcd.DeviceBinding{Name: "race", Address: "192.0.2.55", HostAlias: "race", InventoryID: 1, TemplateID: 3}, "operator"); !errors.Is(e, rcd.ErrConflict) {
+		t.Fatal("standalone device add bypassed active host setup", e)
+	}
+	// During an active existing-device first install, binding edits must be blocked.
+	install := rcd.HostSetupInstall{PackageID: "pkg-1", PackageRevision: 1, Component: "communicate", ArchiveSHA256: "a", BinarySHA256: "b"}
+	existingSetup, _, e := repo.CreateExistingFirstInstall(ctx, 1, d, blankReq, install, "existing-first-install", "operator", 1, "linux/amd64")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = repo.BindReleaseTemplate(ctx, 1, d.ID, d.Revision, 20); !errors.Is(e, rcd.ErrConflict) {
+		t.Fatal("release binding bypassed active host setup", e)
+	}
+	if _, e = repo.BindControlTemplate(ctx, 1, d.ID, d.Revision, 21); !errors.Is(e, rcd.ErrConflict) {
+		t.Fatal("control binding bypassed active host setup", e)
+	}
+	m := rcd.MachineBinding{Name: "renamed", OPCEndpoint: "opc.tcp://[2001:db8::10]:4841", AgentURL: "http://[2001:db8::10]:8090", AgentInstanceID: "a1", GatewayInstanceID: "g1", ManagerInstanceID: "m1"}
+	if _, e = repo.BindMachine(ctx, 1, d.ID, d.Revision, m); !errors.Is(e, rcd.ErrConflict) {
+		t.Fatal("machine binding bypassed active host setup", e)
+	}
+	// Owning setup may bind initial control template during reconcile, while unrelated setup cannot.
+	if _, e = repo.BindControlTemplateForSetup(ctx, 1, d.ID, d.Revision, 21, setup.ID); !errors.Is(e, rcd.ErrConflict) {
+		t.Fatal("foreign setup bound control template", e)
+	}
+	if _, e = repo.BindControlTemplateForSetup(ctx, 1, d.ID, d.Revision, 21, existingSetup.ID); e != nil {
+		t.Fatal("owning setup failed initial control binding", e)
+	}
+}

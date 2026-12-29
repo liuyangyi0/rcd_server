@@ -2,7 +2,9 @@
 import json
 from pathlib import Path
 
-from deployment import Deployment, durable_json, fingerprint, marker_path, now, target_lock
+from deployment import (Deployment, durable_json, fingerprint, host_marker_path,
+                        marker_path, now, require_host_ready_for_recovery, target_lock)
+from release_probe import read_json
 
 ORDER = ['maintenance_enter', 'drained', 'stopped', 'backed_up', 'installed', 'started',
          'software_acceptance', 'lower_verified', 'maintenance_completed']
@@ -41,10 +43,17 @@ class FinishDeployment(Deployment):
                 self.record.get('instance_id') != r.p['control']['instance_id'] or
                 self.record.get('profile_sha256') != fingerprint(r.p)):
             raise RuntimeError('recovery journal/profile binding mismatch')
-        marker = json.loads(marker_path(r).read_text())
+        marker = read_json(marker_path(r), 65536)
         if marker.get('deployment_id') != self.id or marker.get('record') != str(self.path):
             raise RuntimeError('active marker belongs to another deployment')
-        if self.record.get('state') == 'succeeded' and marker.get('state') == 'succeeded':
+        require_host_ready_for_recovery(r, self.id, self.path)
+        host_marker = host_marker_path(r)
+        host_marker_finished = True
+        if host_marker.exists() or host_marker.is_symlink():
+            host_data = read_json(host_marker, 65536)
+            if host_data.get('deployment_id') == self.id and host_data.get('state') != 'succeeded':
+                host_marker_finished = False
+        if self.record.get('state') == 'succeeded' and marker.get('state') == 'succeeded' and host_marker_finished:
             raise RuntimeError('deployment already finished; use read-only inspection')
         if self.record.get('rollback') and not getattr(self, 'allow_rollback', False):
             raise RuntimeError('rollback intent exists; use finish-rollback, never resume the upgrade')
@@ -186,6 +195,8 @@ class FinishDeployment(Deployment):
             self.record['outcome'] = 'rolled_back' if self.record.get('rollback') else 'deployed'
             self.save()
             durable_json(marker_path(r), {'deployment_id': self.id, 'record': str(self.path), 'state': 'succeeded'})
+            durable_json(host_marker_path(r), {'deployment_id': self.id, 'component': r.p['component'],
+                                               'record': str(self.path), 'state': 'succeeded'})
             return {'deployment_record': str(self.path), 'recovery_attempt': self.attempt['number'],
                     'software_acceptance': accepted, 'business_acceptance': 'not_performed',
                     'outcome': self.record['outcome'],

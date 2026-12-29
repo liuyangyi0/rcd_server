@@ -5,9 +5,16 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+_SERIAL_DIR = Path(__file__).resolve().parent
+_OPC_DIR = _SERIAL_DIR.parent / "opc"
+for _module_dir in (str(_SERIAL_DIR), str(_OPC_DIR)):
+    if _module_dir not in sys.path:
+        sys.path.insert(0, _module_dir)
 
 import serial_opc_observe as observe
 import serial_parity_matrix as matrix
@@ -151,11 +158,43 @@ class MatrixTests(unittest.TestCase):
         log.write_bytes(
             b'{"type":"query","result":"valid","error_marks":0}\n'
             b'\xff\xfe bad line\n'
+            b'[1, 2, 3]\n'
+            b'"plain-string"\n'
+            b'{"type":"query"}\n'
             b'{"type":"query","result":"timeout","error_marks":1}\n'
         )
         counts, marks = matrix.progress(log)
         self.assertEqual(counts, {"valid": 1, "timeout": 1})
         self.assertEqual(marks, 1)
+
+    def test_export_manifest_exports_all_rows_and_honors_optional_limit(self):
+        with (self.root / "rcd_many.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+            csv.writer(stream).writerows([
+                ["COM", "/dev/ttyWCH4"], ["BaudRate", "28800"], ["IsSpecial", "FALSE"],
+                ["ComIndex", "1"], ["DeviceID", "13"], ["DataLen", "29"], ["Pre", "test_"],
+                ["KKS", "Type"],
+                ["P1", "bool"], ["P2", "bool"], ["P3", "bool"], ["P4", "uint"], ["P5", "float"],
+            ])
+        full_path = self.root / "manifest_all.json"
+        observe.export_manifest(self.root, full_path)
+        full = json.loads(full_path.read_text(encoding="utf-8"))
+        self.assertEqual([item["kks"] for item in full], ["test_P1", "test_P2", "test_P3", "test_P4", "test_P5"])
+
+        capped_path = self.root / "manifest_capped.json"
+        observe.export_manifest(self.root, capped_path, max_points_per_csv=2)
+        capped = json.loads(capped_path.read_text(encoding="utf-8"))
+        self.assertEqual([item["kks"] for item in capped], ["test_P1", "test_P2"])
+
+    def test_parity_run_gateway_detection_fails_closed(self):
+        for code in (0, 1, 2):
+            with self.subTest(code=code), patch.object(
+                parity_run.subprocess, "run", return_value=subprocess.CompletedProcess([], code)
+            ):
+                if code == 2:
+                    with self.assertRaises(RuntimeError):
+                        parity_run.gateway_running()
+                else:
+                    self.assertEqual(parity_run.gateway_running(), code == 0)
 
 
 if __name__ == "__main__":

@@ -111,8 +111,9 @@ def public_manifest(build, expected_manifest_sha256, component, device_types, co
     if not target_machine or binary.is_symlink() or not binary.is_file():
         raise ValueError('regular supported Linux binary required')
     with binary.open('rb') as stream:
-        header = stream.read(20)
-    if (len(header) != 20 or header[:6] != b'\x7fELF\x02\x01' or
+        header = stream.read(64)
+    if (len(header) != 64 or header[:7] != b'\x7fELF\x02\x01\x01' or
+            int.from_bytes(header[16:18], 'little') not in (2, 3) or
             int.from_bytes(header[18:20], 'little') != target_machine):
         raise ValueError('binary ELF architecture mismatch')
     binary_digest = digest(binary)

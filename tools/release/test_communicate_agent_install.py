@@ -93,6 +93,8 @@ class CommunicationAgentActivationTests(unittest.TestCase):
             mock.patch('pwd.getpwnam', return_value=account),
             mock.patch('os.geteuid', return_value=0),
             mock.patch('os.chown'),
+            mock.patch('os.fchown'),
+            mock.patch.object(installer, 'running_image_digest', side_effect=lambda pid, entry: installer.digest(entry)),
             mock.patch.object(installer.subprocess, 'check_output', return_value='192.168.10.46\n'),
         ]
         for patcher in patches:
@@ -173,3 +175,9 @@ class CommunicationAgentActivationTests(unittest.TestCase):
         self.assertEqual(json.loads(self.profile_path.read_text())['communicate_agent'], release_probe.COMMUNICATION_AGENT_GUARD)
         with self.assertRaisesRegex(RuntimeError, 'unfinished communication migration'):
             require_no_unfinished_release(self.release)
+
+    def test_running_exe_digest_mismatch_fails_activation_completion(self):
+        with mock.patch.object(installer, 'running_image_digest', return_value='f' * 64):
+            with self.assertRaisesRegex(RuntimeError, 'running communication image digest differs'):
+                self.activate()
+        self.assertEqual(release_probe.communication_migration()['phase'], 'activate_intent')

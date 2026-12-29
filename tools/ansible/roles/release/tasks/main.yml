@@ -16,6 +16,8 @@
   ansible.builtin.assert:
     that:
       - rcd_confirm_targets is defined
+      - rcd_confirm_targets is sequence
+      - rcd_confirm_targets is not string
       - (rcd_release.host ~ '/' ~ rcd_release.component) in rcd_confirm_targets
       - rcd_no_active_commands | default(false) is sameas true
       - rcd_release.operation_id | default('') is match('^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$')

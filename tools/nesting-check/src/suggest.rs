@@ -81,16 +81,32 @@ pub fn suggest(r: &RuleReport, t: &Thresholds) -> Vec<Suggestion> {
         });
     }
 
-    // ---- 表达式变量既不是有效计算输出，也未匹配到 CSV 点位 ----
+    // ---- 引用了非运行期派生别名（COM_DeviceID_PreKKS）----
+    if !r.non_runtime_aliases.is_empty() {
+        out.push(Suggestion {
+            title: format!("{} 个非运行期派生别名", r.non_runtime_aliases.len()),
+            detail: format!(
+                "命中非运行期 `COM_DeviceID_PreKKS` 别名：{}\n\
+                 Rust 下级采集与 Go 中央计算在运行期均只按真实 CSV 点名（Pre + KKS）索引变量，\n\
+                 不识别带串口/站号前缀的派生别名；运行期会触发 `MissingVariable` 回退 default_value（{}）。\n\
+                 请将表达式中的别名替换为箭头右侧对应的真实 CSV 点名。",
+                r.non_runtime_aliases.join(", "),
+                r.default_value
+            ),
+        });
+    }
+
+    // ---- 表达式变量既不是有效计算输出/状态输入，也未匹配到 CSV 真实点位 ----
     if !r.missing_in_csv.is_empty() {
         out.push(Suggestion {
             title: format!("{} 个运行期缺失变量", r.missing_in_csv.len()),
             detail: format!(
                 "缺失变量 / 疑似写错：{}\n\
-                 这些名字不是当前可输出的计算结果，也没有匹配到已加载 CSV 点位。\n\
+                 这些名字不是当前可输出的计算结果或中央计算 `[[state_inputs]]`，也没有匹配到已加载 CSV 真实点位。\n\
                  运行期 calc_engine 会因 `MissingVariable` 短路，输出 default_value（{}）。\n\
                  修复路径：\n\
                  • 如果它来自下位机采集点，在对应 CSV 中补上数据点定义；\n\
+                 • 如果它是中央计算通信状态输入，在 `[[state_inputs]]` 中声明；\n\
                  • 如果它是中间计算量，新增或修复同名 `kks_calc` 的计算规则；\n\
                  • 或改写表达式，引用已有且有效的变量名。",
                 r.missing_in_csv.join(", "),
@@ -245,6 +261,7 @@ mod tests {
             duplicate_kks: false,
             collides_with_csv: false,
             missing_in_csv: vec![],
+            non_runtime_aliases: vec![],
             source_line: 1,
         }
     }

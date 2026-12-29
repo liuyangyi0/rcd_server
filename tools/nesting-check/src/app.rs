@@ -726,11 +726,16 @@ impl App for RuleApp {
                 );
                 ui.separator();
                 let s = &self.summary;
+                if s.state_inputs_count > 0 {
+                    ui.label(format!("状态输入: {}", s.state_inputs_count));
+                    ui.separator();
+                }
                 if s.csv_loaded {
                     ui.label(format!(
-                        "CSV: {} 真实点位 · {} 可匹配变量名 · 变量缺失 {} · 与真实 CSV 重名 {}",
+                        "CSV: {} 真实点位 · {} 运行期可匹配 · 非运行期别名 {} · 变量缺失 {} · 与真实 CSV 重名 {}",
                         s.csv_real_kks,
                         s.csv_match_names,
+                        s.non_runtime_alias_vars,
                         s.base_vars_missing,
                         s.csv_collisions
                     ));
@@ -1001,11 +1006,20 @@ impl RuleApp {
         if r.collides_with_csv {
             ui.colored_label(crit_color, "⚠ kks_calc 与 CSV 数据点重名，OPC 节点将冲突");
         }
+        if !r.non_runtime_aliases.is_empty() {
+            ui.colored_label(
+                high_color,
+                format!(
+                    "⚠ 非运行期别名（Rust/Go 运行期不识别，应改用真实 CSV 点名）：{}",
+                    r.non_runtime_aliases.join(", ")
+                ),
+            );
+        }
         if !r.missing_in_csv.is_empty() {
             ui.colored_label(
                 high_color,
                 format!(
-                    "⚠ 变量缺失 / 疑似写错（既不是有效计算输出，也未匹配到 CSV 点位）：{}",
+                    "⚠ 变量缺失 / 疑似写错（既不是有效计算输出/状态输入，也未匹配到 CSV 真实点位）：{}",
                     r.missing_in_csv.join(", ")
                 ),
             );
@@ -1864,6 +1878,7 @@ mod tests {
             duplicate_kks: false,
             collides_with_csv: false,
             missing_in_csv: Vec::new(),
+            non_runtime_aliases: Vec::new(),
             source_line: 1,
         }
     }

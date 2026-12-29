@@ -5,6 +5,7 @@ Run prepare-target ON each named host as root; export/register on controller 46.
 Credentials are environment-only. Package export verifies the recorded release.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import http.cookiejar
 import json
@@ -14,8 +15,20 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import urllib.request
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'custom'))
+from install_platform import (
+    ADMIN_DIR,
+    acquire_platform_update_lock,
+    collect_snapshot_files,
+    idle,
+    open_directory_nofollow,
+    open_root_directory,
+)
 
 # Second values are stable Agent instance IDs, not the OPC rcd-30/46/58 source IDs.
 TARGETS = {'30': ('RCD93', 'rcd93-30'), '46': ('lenovo', 'real-lower'), '58': ('lenovo', 'rcd92-58')}
@@ -227,25 +240,68 @@ def register():
 
 
 def install_snapshot(source):
+    if os.geteuid() != 0:
+        raise RuntimeError('root privileges required')
     api = connection()
     project = next(p for p in api('/projects') if p['name'] == 'RCD 运维')
-    if any(t['status'] in ('waiting', 'starting', 'running') for t in api('/project/' + str(project['id']) + '/tasks')):
+    if any(t['status'] in ('waiting', 'starting', 'running', 'stopping') for t in api('/project/' + str(project['id']) + '/tasks')):
         raise RuntimeError('wait for all current platform tasks before updating playbooks')
-    root = Path('/var/lib/semaphore/backups')
-    root.mkdir(mode=0o700, exist_ok=True)
-    backup = Path(tempfile.mkdtemp(prefix='release-connection-', dir=root))
-    with sqlite3.connect('file:/var/lib/semaphore/semaphore.sqlite?mode=ro', uri=True) as src, sqlite3.connect(backup / 'semaphore.sqlite') as dst:
-        src.backup(dst)
-        if dst.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-            raise RuntimeError('platform backup failed')
-    shutil.copytree('/opt/semaphore/playbooks/tools', backup / 'tools')
-    for name in ('ansible', 'release'):
-        shutil.copytree(Path(source) / 'tools' / name, Path('/opt/semaphore/playbooks/tools') / name,
-                        dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-    files = {str(p.relative_to('/opt/semaphore/playbooks')): digest(p)
-             for p in Path('/opt/semaphore/playbooks/tools').rglob('*') if p.is_file() and '__pycache__' not in p.parts}
-    write('/opt/semaphore/release-tools-manifest.json', {'files': files, 'backup': str(backup), 'services_restarted': False})
-    print(json.dumps({'snapshot_installed': True, 'backup': str(backup), 'services_restarted': False}))
+    with acquire_platform_update_lock():
+        db = Path('/var/lib/semaphore/semaphore.sqlite')
+        idle(db)
+        backups_root = ADMIN_DIR / 'backups'
+        os.close(open_root_directory(backups_root, create_missing=True, leaf_mode=0o700, private_leaf=True))
+        backup = Path(tempfile.mkdtemp(prefix='release-connection-', dir=str(backups_root)))
+        os.chmod(backup, 0o700)
+        with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(backup / 'semaphore.sqlite')) as dst:
+            src.backup(dst)
+            if dst.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                raise RuntimeError('platform backup failed')
+        playbooks_root = Path('/opt/semaphore/playbooks')
+        os.close(open_root_directory(playbooks_root, create_missing=True, leaf_mode=0o755))
+        live_tools = playbooks_root / 'tools'
+        if live_tools.is_symlink():
+            raise RuntimeError('playbooks tools path must not be a symlink')
+        if live_tools.exists():
+            shutil.copytree(live_tools, backup / 'tools', symlinks=False)
+        files = collect_snapshot_files(source)
+        stage = Path(tempfile.mkdtemp(prefix='.tools-staging-', dir=str(playbooks_root)))
+        old_stage = playbooks_root / ('.tools-old-' + uuid.uuid4().hex)
+        swapped = False
+        try:
+            os.chmod(stage, 0o755)
+            for rel, expected in files.items():
+                rel_path = Path(rel)
+                if rel_path.parts[:1] != ('tools',):
+                    raise RuntimeError('unexpected snapshot path outside tools/: ' + rel)
+                target = stage / Path(*rel_path.parts[1:])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(Path(source) / rel, target)
+                target.chmod(0o644)
+                if digest(target) != expected:
+                    raise RuntimeError('source changed while staging snapshot: ' + rel)
+            idle(db)
+            if live_tools.exists():
+                os.rename(live_tools, old_stage)
+            try:
+                os.rename(stage, live_tools)
+                swapped = True
+            except BaseException:
+                if old_stage.exists() and not live_tools.exists():
+                    os.rename(old_stage, live_tools)
+                raise
+            parent_fd = open_directory_nofollow(playbooks_root)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+            if old_stage.exists():
+                shutil.rmtree(old_stage)
+        finally:
+            if not swapped and stage.exists():
+                shutil.rmtree(stage)
+        write('/opt/semaphore/release-tools-manifest.json', {'files': files, 'backup': str(backup), 'services_restarted': False})
+        print(json.dumps({'snapshot_installed': True, 'backup': str(backup), 'services_restarted': False}))
 
 
 if __name__ == '__main__':

@@ -209,6 +209,7 @@ export default {
   props: {
     value: Boolean,
     projectId: Number,
+    userId: { type: [Number, String], default: null },
     allowed: Boolean,
     components: Array,
     initialDevice: Object,
@@ -434,9 +435,16 @@ export default {
     newRequestKey() {
       return Array.from(crypto.getRandomValues(new Uint8Array(20)), (v) => v.toString(16).padStart(2, '0')).join('');
     },
+    storageTarget() {
+      return this.initialSetupId
+        ? `setup:${this.initialSetupId}` : this.initialDevice?.id || 'new';
+    },
+    legacyStorageKey() {
+      return `rcd-host-setup:${this.projectId}:${this.storageTarget()}`;
+    },
     storageKey() {
-      return `rcd-host-setup:${this.projectId}:${this.initialSetupId
-        ? `setup:${this.initialSetupId}` : this.initialDevice?.id || 'new'}`;
+      const actor = this.userId != null && this.userId !== '' ? String(this.userId) : 'anon';
+      return `rcd-host-setup:${this.projectId}:${actor}:${this.storageTarget()}`;
     },
     persist() {
       try {
@@ -452,7 +460,12 @@ export default {
     },
     restore() {
       try {
-        const saved = JSON.parse(sessionStorage.getItem(this.storageKey()) || '{}');
+        const key = this.storageKey();
+        const scoped = sessionStorage.getItem(key);
+        const legacyKey = this.legacyStorageKey();
+        const fromLegacy = scoped === null || scoped === undefined;
+        const raw = fromLegacy ? sessionStorage.getItem(legacyKey) : scoped;
+        const saved = JSON.parse(raw || '{}');
         this.resumeId = saved.setup_id || ''; this.pendingCreate = saved.pending_create || null;
         this.pendingKeys = saved.pending_keys || null;
         this.pendingInstall = saved.pending_install || null;
@@ -460,6 +473,12 @@ export default {
         this.pendingReconcile = saved.pending_reconcile || null;
         if (this.pendingCreate) this.request = { ...this.pendingCreate.body };
         if (this.pendingInstall?.component) this.component = this.pendingInstall.component;
+        if (fromLegacy && raw) {
+          sessionStorage.setItem(key, raw);
+          if (typeof sessionStorage.removeItem === 'function') {
+            sessionStorage.removeItem(legacyKey);
+          }
+        }
       } catch (e) { this.storageError = true; }
     },
     reset() {
@@ -511,9 +530,18 @@ export default {
       if (this.initialDevice && data.device_id !== this.initialDevice.id) throw new Error('first-install device identity mismatch');
       if (previous && data.revision < previous.revision) return;
       this.setup = data; this.resumeId = data.id; this.pendingCreate = null;
-      if (data.state !== 'awaiting_host_key') this.pendingKeys = null;
-      if (data.state !== 'ready_for_install' && data.state !== 'unknown') this.pendingInstall = null;
-      if (!['awaiting_host_key', 'ready_for_install', 'unknown'].includes(data.state)) {
+      if (data.state !== 'awaiting_host_key'
+        || (this.pendingKeys && data.revision > this.pendingKeys.revision)) {
+        this.pendingKeys = null;
+      }
+      if ((data.state !== 'ready_for_install' && data.state !== 'unknown')
+        || (data.state === 'ready_for_install' && !data.install
+          && this.pendingInstall && data.revision > this.pendingInstall.body.revision)) {
+        this.pendingInstall = null;
+      }
+      if (!['awaiting_host_key', 'ready_for_install', 'unknown'].includes(data.state)
+        || (['awaiting_host_key', 'ready_for_install'].includes(data.state) && !data.install
+          && this.pendingCancel && data.revision > this.pendingCancel.revision)) {
         this.pendingCancel = null;
       }
       if (data.state !== 'unknown' || (this.pendingReconcile
@@ -589,7 +617,7 @@ export default {
         body,
         { headers: { 'If-Match': `"${body.revision}"` }, timeout: 20000 },
       ), (e) => {
-        if (!retry && [400, 401, 403, 422, 428].includes(e.response?.status)) {
+        if (!retry && [400, 401, 403, 409, 422, 428].includes(e.response?.status)) {
           this.pendingKeys = null; this.persist();
         }
       });
@@ -648,7 +676,7 @@ export default {
         headers: { 'If-Match': `"${pending.body.revision}"`, 'Idempotency-Key': pending.key },
         timeout: 20000,
       }), (e) => {
-        if (!retry && [400, 401, 403, 413, 422, 428].includes(e.response?.status)) {
+        if (!retry && [400, 401, 403, 409, 413, 422, 428].includes(e.response?.status)) {
           this.pendingInstall = null; this.persist();
         }
       });
@@ -672,13 +700,18 @@ export default {
     definitive(e) { return [400, 401, 403, 409, 413, 422, 428].includes(e.response?.status); },
     async cancel() {
       if (!this.canCancel || !this.canSubmitCancel) return;
+      const retry = !!this.pendingCancel;
       const body = this.pendingCancel || { revision: this.setup.revision };
       this.pendingCancel = body; this.persist();
       await this.mutate(() => axios.post(
         `${this.endpoint}/${this.setup.id}/cancel`,
         body,
         { headers: { 'If-Match': `"${body.revision}"` }, timeout: 20000 },
-      ));
+      ), (e) => {
+        if (!retry && [400, 401, 403, 409, 422, 428].includes(e.response?.status)) {
+          this.pendingCancel = null; this.persist();
+        }
+      });
     },
     async reconcile() {
       if (!this.canSubmitReconcile || !this.canReconcile) return;

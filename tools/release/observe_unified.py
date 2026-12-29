@@ -80,8 +80,8 @@ def snapshot(host):
             # not loopback. Do not change its listener to accommodate a probe.
             _, row['fleet'] = http_json('http://192.168.10.46:3000/api/project/1/rcd/fleet', {'Authorization': 'Bearer ' + token})
             for device in row['fleet']['machines']:
-                # Go emits nanoseconds; system Python 3.8 accepts microseconds.
-                raw_stamp = re.sub(r'(\.\d{6})\d+', r'\1', device['last_success_at'])
+                # Go emits trimmed RFC3339Nano fractions; Python 3.8-3.10 requires 3 or 6 digits.
+                raw_stamp = re.sub(r'\.(\d+)', lambda m: '.' + m.group(1)[:6].ljust(6, '0'), device['last_success_at'])
                 stamp = datetime.fromisoformat(raw_stamp.replace('Z', '+00:00'))
                 if (datetime.now(timezone.utc) - stamp).total_seconds() > 180:
                     row['issues'].append('platform_snapshot_stale:' + device['id'])

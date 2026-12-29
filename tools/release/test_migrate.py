@@ -1,9 +1,12 @@
+import json
 import sqlite3
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from deployment import require_no_unfinished_release
 from migrate import copy_verified, tree_manifest, check_databases, service_environment
 
 
@@ -65,3 +68,18 @@ class MigrationCopyTests(unittest.TestCase):
         path.write_bytes(b'not a database')
         with self.assertRaises(sqlite3.DatabaseError):
             check_databases(self.source)
+
+    def test_recovered_sibling_marker_does_not_block_migration_preflight(self):
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        target = types.SimpleNamespace(
+            entry=bin_dir / 'RcdManager',
+            runtime=self.root / 'runtime',
+            p={'component': 'manager'},
+        )
+        sibling = bin_dir / '.rcd_server.release-active.json'
+        sibling.write_text(json.dumps({'deployment_id': 'old', 'state': 'recovered'}))
+        require_no_unfinished_release(target)
+        sibling.write_text(json.dumps({'deployment_id': 'old', 'state': 'running'}))
+        with self.assertRaisesRegex(RuntimeError, 'unfinished release'):
+            require_no_unfinished_release(target)

@@ -131,23 +131,74 @@ def owner(release):
     return pwd.getpwnam(name or 'root')
 
 
+def _ensure_parent_nofollow(directory, uid, gid):
+    directory = Path(directory)
+    if not directory.is_absolute() or '..' in directory.parts:
+        raise ValueError('fixed absolute integration directory required: ' + str(directory))
+    dir_mode = 0o750 if uid else 0o755
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in directory.parts[1:]:
+            created = False
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, dir_mode, dir_fd=fd)
+                os.fsync(fd)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                created = True
+            os.close(fd)
+            fd = next_fd
+            if created:
+                os.fchmod(fd, dir_mode)
+                os.fchown(fd, uid, gid)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def safe_write(path, content, uid, gid):
     # No silent edits of an existing integration or unit; a changed plan needs
     # an explicit maintenance review. Equivalent repeated installation is safe.
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts or not path.name:
+        raise ValueError('fixed absolute integration file path required')
     for part in (path, *path.parents):
-        if part.is_symlink(): raise ValueError('integration paths cannot contain symlinks')
-    raw = content.encode()
-    if path.exists():
-        if not path.is_file() or path.read_bytes() != raw:
-            raise ValueError('existing integration differs; preserve it for review: ' + str(path))
-        return
-    if not path.parent.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chown(path.parent, uid, gid)
-    with path.open('xb') as stream:
-        os.fchmod(stream.fileno(), 0o600);os.fchown(stream.fileno(), uid, gid)
-        stream.write(raw);stream.flush();os.fsync(stream.fileno())
-    sync_directory(path.parent)
+        if part.is_symlink():
+            raise ValueError('integration paths cannot contain symlinks')
+    raw = content.encode('utf-8')
+    parent_fd = _ensure_parent_nofollow(path.parent, uid, gid)
+    try:
+        try:
+            existing = os.lstat(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode):
+                raise ValueError('existing integration differs; preserve it for review: ' + str(path))
+            rfd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                with os.fdopen(rfd, 'rb', closefd=False) as stream:
+                    current = stream.read(len(raw) + 1)
+            finally:
+                os.close(rfd)
+            if current != raw:
+                raise ValueError('existing integration differs; preserve it for review: ' + str(path))
+            return
+        fd = os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            os.fchown(fd, uid, gid)
+            with os.fdopen(fd, 'wb', closefd=False) as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def prepare(profiles, host, managers, fleet, apply=False, *, _bootstrap=None):
@@ -193,15 +244,45 @@ def prepare(profiles, host, managers, fleet, apply=False, *, _bootstrap=None):
             if not ComponentDeployment(release, 'unified-install').confirmed_service_stopped():
                 raise ValueError('manager and Agent must already be safely stopped')
         ComponentDeployment(agent, 'unified-install').ensure_no_process_images({str(agent.entry), str(lower.entry), str(manager.entry)})
-        if control.is_symlink(): raise ValueError('host control state cannot be a symlink')
-        control.mkdir(mode=0o700, exist_ok=True);os.chown(control, aowner.pw_uid, aowner.pw_gid);os.chmod(control,0o700)
-        lock = shared / '.rcd-host-release.lock'
-        os.chown(lock, aowner.pw_uid, aowner.pw_gid);os.chmod(lock,0o600)
-        for marker in [shared/'.rcd-host-release-active.json', *shared.glob('.*.release-active.json')]:
-            if not marker.exists(): continue
-            read_json(marker,65536)  # Do not chmod an unvalidated link or arbitrary target.
-            if marker.stat().st_nlink != 1: raise ValueError('linked publication marker')
-            os.chown(marker, -1, aowner.pw_gid);os.chmod(marker,0o640)
+        shared_fd = _ensure_parent_nofollow(shared, 0, 0)
+        try:
+            if control.is_symlink():
+                raise ValueError('host control state cannot be a symlink')
+            try:
+                os.mkdir(control.name, 0o700, dir_fd=shared_fd)
+                os.fsync(shared_fd)
+            except FileExistsError:
+                pass
+            cfd = os.open(control.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=shared_fd)
+            try:
+                os.fchown(cfd, aowner.pw_uid, aowner.pw_gid)
+                os.fchmod(cfd, 0o700)
+            finally:
+                os.close(cfd)
+            lfd = os.open('.rcd-host-release.lock', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=shared_fd)
+            try:
+                linfo = os.fstat(lfd)
+                if not stat.S_ISREG(linfo.st_mode) or linfo.st_nlink != 1:
+                    raise ValueError('linked host release lock')
+                os.fchown(lfd, aowner.pw_uid, aowner.pw_gid)
+                os.fchmod(lfd, 0o600)
+            finally:
+                os.close(lfd)
+            for marker in [shared / '.rcd-host-release-active.json', *shared.glob('.*.release-active.json')]:
+                if not (marker.exists() or marker.is_symlink()):
+                    continue
+                read_json(marker, 65536)  # Do not chmod an unvalidated link or arbitrary target.
+                mfd = os.open(marker.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=shared_fd)
+                try:
+                    minfo = os.fstat(mfd)
+                    if not stat.S_ISREG(minfo.st_mode) or minfo.st_nlink != 1:
+                        raise ValueError('linked publication marker')
+                    os.fchown(mfd, -1, aowner.pw_gid)
+                    os.fchmod(mfd, 0o640)
+                finally:
+                    os.close(mfd)
+        finally:
+            os.close(shared_fd)
         safe_write(dropin(agent),agent_text,aowner.pw_uid if agent.p['control']['kind']=='systemd-user' else 0,aowner.pw_gid if agent.p['control']['kind']=='systemd-user' else 0)
         safe_write(dropin(manager),manager_text,mowner.pw_uid if manager.p['control']['kind']=='systemd-user' else 0,mowner.pw_gid if manager.p['control']['kind']=='systemd-user' else 0)
         safe_write(config,json.dumps(fleet,ensure_ascii=False,indent=2)+'\n',mowner.pw_uid,mowner.pw_gid)

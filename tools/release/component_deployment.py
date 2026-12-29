@@ -3,7 +3,7 @@
 The package declares compatibility; the installed profile fixes every path.
 No database/config restoration, remote shell payload, or command replay exists.
 """
-from contextlib import closing, ExitStack
+from contextlib import closing, ExitStack, nullcontext
 import http.client
 import json
 import os
@@ -318,9 +318,9 @@ class ComponentDeployment(Deployment):
         # must never be fed to a prior Agent without explicit compatibility proof.
         if state_versions(r) != self.record['initial_schemas']:
             raise RuntimeError('state format changed; automatic binary recovery refused')
-        lower_already_dead = (self.lower and self.record.get('failed_lower_start_request')
-                              and self.confirmed_lower_start_failed(self.record['failed_lower_start_request']))
-        if self.lower and self.record['lower_was_running'] and r.p['component'] == 'agent':
+        lower_already_dead = bool(self.lower and self.record.get('failed_lower_start_request')
+                                  and self.confirmed_lower_start_failed(self.record['failed_lower_start_request']))
+        if not lower_already_dead and self.lower and self.record['lower_was_running'] and r.p['component'] == 'agent':
             lower_already_dead = self.confirmed_dead_agent_holds_stopped_lower()
         if self.lower and self.record['lower_was_running'] and not lower_already_dead:
             self.lower.drain()
@@ -419,21 +419,30 @@ class ComponentDeployment(Deployment):
         self.ensure_no_process_images(targets)
 
     def ensure_no_process_images(self, targets):
+        expected_comms = {Path(target).name[:15] for target in targets}
         for process in Path('/proc').iterdir():
             if not process.name.isdigit():
                 continue
             try:
                 image = os.readlink(process / 'exe')
-                if image.endswith(' (deleted)'): image = image[:-10]
+                if image.endswith(' (deleted)'):
+                    image = image[:-10]
                 if image in targets:
                     raise ReleaseProblem('orphan_process', '发现仍在运行的 Agent 或下级映像，禁止覆盖程序')
             except (FileNotFoundError, ProcessLookupError):
                 pass
+            except PermissionError:
+                try:
+                    comm = (process / 'comm').read_text().strip()
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+                if comm in expected_comms:
+                    raise ReleaseProblem('orphan_process', '发现可能仍在运行但无权检查的目标映像，禁止覆盖程序')
 
-    def deploy(self, artifact, initiator):
+    def deploy(self, artifact, initiator, *, _locked=False):
         r = self.release
         r.local_host()
-        with target_lock(r), ExitStack() as stack:
+        with (nullcontext() if _locked else target_lock(r)), ExitStack() as stack:
             require_no_unfinished_release(r)
             if self.directory.exists(): raise RuntimeError('operation already recorded; inspect, never replay')
             preflight = r.preflight()

@@ -20,7 +20,7 @@ def _header_value(header, *keys):
     raise KeyError(keys[0])
 
 
-def export_manifest(folder, output):
+def export_manifest(folder, output, max_points_per_csv=None):
     nodes = []
     for path in sorted(folder.glob("rcd*.csv")):
         if not path.is_file():
@@ -30,11 +30,15 @@ def export_manifest(folder, output):
         header = {r[0].strip().lower(): r[1].strip() for r in rows[:7] if len(r) >= 2}
         device_id = int(_header_value(header, "device_id", "deviceid"))
         kks_prefix = _header_value(header, "kks_prefix", "pre")
-        for row in rows[8:11]:
-            if len(row) < 2 or not row[0]:
+        exported_for_file = 0
+        for row in rows[8:]:
+            if len(row) < 2 or not row[0].strip():
                 continue
             nodes.append({"port": header["com"], "device_id": device_id,
-                          "kks": kks_prefix + row[0], "type": row[1]})
+                          "kks": kks_prefix + row[0].strip(), "type": row[1].strip()})
+            exported_for_file += 1
+            if max_points_per_csv is not None and exported_for_file >= max_points_per_csv:
+                break
     with output.open("x", encoding="utf-8") as stream:
         json.dump(nodes, stream, ensure_ascii=False, indent=2)
     print("EXPORTED", len(nodes), "nodes")
@@ -137,9 +141,11 @@ async def observe(args):
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--export-config", type=Path)
+    parser.add_argument("--max-points-per-csv", type=int, default=None,
+                        help="Optional maximum number of data rows exported per CSV file")
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--url", default="opc.tcp://192.168.10.46:4841/")
+    parser.add_argument("--url", default=os.environ.get("RCD_OPC_URL", DEFAULT_OPC_URL))
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--keepalive-count", type=int)
     parser.add_argument("--sampling-ms", type=float, default=0)
@@ -149,8 +155,10 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if args.max_points_per_csv is not None and args.max_points_per_csv < 1:
+        parser.error("--max-points-per-csv must be >= 1")
     if args.export_config:
-        export_manifest(args.export_config, args.manifest)
+        export_manifest(args.export_config, args.manifest, max_points_per_csv=args.max_points_per_csv)
     else:
         if not args.output or not 1 <= args.seconds <= 3600:
             parser.error("output and duration 1..3600 required")
@@ -158,8 +166,9 @@ def main():
             parser.error("keepalive count must be 1..1000")
         if args.sampling_ms not in (-1, 0, 250, 1000):
             parser.error("sampling must be -1, 0, 250, or 1000ms")
-        logging.basicConfig(level=logging.WARNING, filename=str(args.output) + ".client.log",
-                            encoding="utf-8", format="%(asctime)s %(name)s %(levelname)s %(message)s")
+        handler = logging.FileHandler(str(args.output) + ".client.log", encoding="utf-8")
+        logging.basicConfig(level=logging.WARNING, handlers=[handler],
+                            format="%(asctime)s %(name)s %(levelname)s %(message)s")
         asyncio.run(observe(args))
 
 

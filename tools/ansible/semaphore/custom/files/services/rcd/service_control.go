@@ -82,3 +82,15 @@ func (r *Repository) BindControlTemplate(ctx context.Context, project int, id st
 	d.ControlTemplateID = template
 	return r.updateDeviceBinding(ctx, project, d, revision)
 }
+
+func (r *Repository) BindControlTemplateForSetup(ctx context.Context, project int, id string, revision, template int, setupID string) (Device, error) {
+	d, err := r.Device(ctx, project, id)
+	if err != nil {
+		return d, err
+	}
+	if d.Revision != revision || d.ActiveOperationID != "" || template < 1 || d.ControlTemplateID != 0 || setupID == "" {
+		return d, ErrConflict
+	}
+	d.ControlTemplateID = template
+	return r.updateDeviceBindingAllowingSetup(ctx, project, d, revision, setupID)
+}

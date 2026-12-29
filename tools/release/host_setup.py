@@ -25,7 +25,13 @@ import tempfile
 from types import SimpleNamespace
 
 from application_profile import application_slug, component_slug, validate_application_profile, unit_text
-from deployment import durable_json, require_no_unfinished_release, target_lock
+from deployment import (
+    COMPONENT_MARKER_TERMINAL_STATES,
+    HOST_MARKER_TERMINAL_STATES,
+    durable_json,
+    require_no_unfinished_release,
+    target_lock,
+)
 from release_probe import ADAPTER_VERSION
 
 ACCOUNT = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
@@ -415,10 +421,18 @@ def mark_prior_intents(req, context):
         raise ValueError('unsupported component')
     entry = (Path('/opt/rcd/bin') / BUILTIN_ENTRY[component] if component in BUILTIN_ENTRY
              else Path('/opt/rcd/apps') / component / 'bin' / component)
-    markers = ((Path('/opt/rcd/bin/.rcd-host-release-active.json'), ('succeeded', 'recovered', 'failed_before_install')),
-               (entry.parent / ('.' + entry.name + '.release-active.json'), ('succeeded',)),
+    markers = ((Path('/opt/rcd/bin/.rcd-host-release-active.json'), HOST_MARKER_TERMINAL_STATES),
+               (entry.parent / ('.' + entry.name + '.release-active.json'), COMPONENT_MARKER_TERMINAL_STATES),
                (Path('/opt/rcd/bin/.rcd-host-control/lifecycle.json'), ('succeeded', 'failed')))
-    for marker, terminal in markers:
+    all_markers = list(markers)
+    host_dir = Path('/opt/rcd/bin')
+    if not host_dir.is_symlink() and host_dir.is_dir():
+        known = {m for m, _ in all_markers}
+        for item in sorted(host_dir.iterdir()):
+            if (item.name.startswith('.') and item.name.endswith('.release-active.json')
+                    and item not in known):
+                all_markers.append((item, COMPONENT_MARKER_TERMINAL_STATES))
+    for marker, terminal in all_markers:
         if evidence_exists(marker, context):
             try:
                 previous = read_json(marker)
@@ -520,8 +534,11 @@ def _install(req, package, context):
         if any(p.exists() or p.is_symlink() for p in destinations):
             raise RuntimeError('existing program/unit/profile/ownership marker: refusing overwrite or adoption')
         # Business data may belong to another project even without a marker.
-        if plan['runtime'] is not None and plan['runtime'].exists() and any(plan['runtime'].iterdir()):
-            raise RuntimeError('existing application data: refusing adoption')
+        if plan['runtime'] is not None:
+            if plan['runtime'].is_symlink():
+                raise RuntimeError('existing application data path is a symlink; refusing adoption')
+            if plan['runtime'].exists() and any(plan['runtime'].iterdir()):
+                raise RuntimeError('existing application data: refusing adoption')
         if plan['unit'] is not None:
             enabled = plan['unit'].parent / 'default.target.wants' / plan['unit'].name
             if enabled.exists() or enabled.is_symlink():
@@ -584,7 +601,7 @@ def main():
             report = globals()[args.phase](req)
     except InstallNotStarted as error:
         report.update(state='failed_before_install', error=str(error)[:4096])
-    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
         report.update(state='unknown' if args.phase in ('install', 'reconcile') else 'failed', error=str(error)[:4096])
     durable_json(args.report, report)
     print(json.dumps({'state': report['state'], 'phase': args.phase}))

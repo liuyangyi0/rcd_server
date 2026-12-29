@@ -9,27 +9,56 @@
       ansible.builtin.assert:
         that:
           - ansible_limit is defined
-          - ansible_limit | default('') | length > 0
+          - ansible_limit | default('') | trim | length > 0
+          - "'rcd_nodes' in groups"
+          - >-
+            (ansible_limit | default('')).split(',') | map('trim') | list
+            | difference((groups.get('rcd_nodes', []) | list) + (groups.keys() | list | difference(['all', 'ungrouped'])))
+            | length == 0
           - rcd_services is defined
           - rcd_services | length > 0
-        fail_msg: Use --limit with explicit inventory host names and declare rcd_services.
+        fail_msg: Use --limit with comma-separated explicit inventory host names or inventory group names (no all/wildcards) and declare rcd_services.
 
     - name: Inspect fixed software entries and actual process images
-      ansible.builtin.script:
-        cmd: >-
-          ../release/inspect_runtime.py
-          --component {{ item.component | quote }}
-          --instance {{ item.instance | quote }}
-          --scope {{ item.scope | quote }}
-          --unit {{ item.unit | quote }}
-        executable: /usr/bin/python3
-      loop: "{{ rcd_services }}"
-      loop_control:
-        label: "{{ item.component }}/{{ item.instance }}"
-      register: rcd_runtime
-      changed_when: false
-      # Execute read-only probes even with --check; there are no mutations.
-      check_mode: false
+      block:
+        - name: Allocate private inspection scratch directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: rcd-inspect-
+          register: rcd_inspect_scratch
+          check_mode: false
+
+        - name: Transfer only the fixed read-only inspection helpers
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../release/{{ item }}"
+            dest: "{{ rcd_inspect_scratch.path }}/{{ item }}"
+            mode: '0600'
+          loop: [inspect_runtime.py, application_profile.py, host_metrics.py]
+          check_mode: false
+
+        - name: Run read-only inspection probes
+          ansible.builtin.command:
+            argv: >-
+              {{ ['/usr/bin/python3', rcd_inspect_scratch.path ~ '/inspect_runtime.py',
+                  '--component', item.component,
+                  '--instance', item.instance,
+                  '--scope', item.scope,
+                  '--unit', item.unit] }}
+            expand_argument_vars: false
+          loop: "{{ rcd_services }}"
+          loop_control:
+            label: "{{ item.component }}/{{ item.instance }}"
+          register: rcd_runtime
+          changed_when: false
+          # Execute read-only probes even with --check; there are no mutations.
+          check_mode: false
+      always:
+        - name: Remove only this inspection's scratch directory
+          ansible.builtin.file:
+            path: "{{ rcd_inspect_scratch.path }}"
+            state: absent
+          when: rcd_inspect_scratch.path is defined
+          check_mode: false
 
     - name: Show separate running and on-disk identities
       ansible.builtin.debug:

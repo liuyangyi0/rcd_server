@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import types
 import unittest
@@ -13,6 +14,37 @@ from release import Release
 
 
 class CommunicationBindingTests(unittest.TestCase):
+    def test_ensure_owned_directory_chowns_root_owned_dropin_dir_and_rejects_unsafe(self):
+        import local_network_install as installer
+        account = types.SimpleNamespace(pw_uid=1000, pw_gid=1000)
+        dropin = self.base / 'rcd-manager.service.d'
+        dropin.mkdir(mode=0o755)
+        chowns = []
+        chmods = []
+        with mock.patch.object(installer.os, 'fstat',
+                               return_value=types.SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)), \
+                mock.patch.object(installer.os, 'fchown', side_effect=lambda fd, u, g: chowns.append((u, g))), \
+                mock.patch.object(installer.os, 'fchmod', side_effect=lambda fd, m: chmods.append(m)), \
+                mock.patch.object(installer.os, 'fsync'):
+            installer.ensure_owned_directory(dropin, 0o750, account)
+        self.assertEqual(chowns, [(1000, 1000)])
+        self.assertEqual(chmods, [0o750])
+        # Symlink drop-in directory is strictly rejected.
+        link = self.base / 'linked.service.d'
+        link.symlink_to(dropin, target_is_directory=True)
+        with self.assertRaises(OSError):
+            installer.ensure_owned_directory(link, 0o750, account)
+        # World-writable directory is rejected even if root-owned.
+        with mock.patch.object(installer.os, 'fstat',
+                               return_value=types.SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o777)):
+            with self.assertRaisesRegex(RuntimeError, 'world-writable'):
+                installer.ensure_owned_directory(dropin, 0o750, account)
+        # Directory owned by an unrelated non-root user is rejected.
+        with mock.patch.object(installer.os, 'fstat',
+                               return_value=types.SimpleNamespace(st_uid=2000, st_mode=stat.S_IFDIR | 0o750)):
+            with self.assertRaisesRegex(RuntimeError, 'owner mismatch'):
+                installer.ensure_owned_directory(dropin, 0o750, account)
+
     def test_network_install_loads_and_requires_current_target(self):
         import local_network_install as installer
         with mock.patch.object(installer.os, 'geteuid', return_value=0), mock.patch.object(

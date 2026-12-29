@@ -36,7 +36,7 @@ async function until(fn, title, timeout = 90000) {
   const services = [], errors = [], checks = [];
   const run = (name, binary, args) => {
     const log = fs.openSync(path.join(root, name + '.log'), 'w');
-    const child = spawn(binary, args, { cwd: root, env: { ...process.env, RCD_WEB_USERNAME: 'admin', RCD_WEB_PASSWORD: 'admin' }, stdio: ['ignore', log, log] }); fs.closeSync(log); services.push(child); return child;
+    const child = spawn(binary, args, { cwd: root, env: { ...process.env, RCD_WEB_USERNAME: 'admin', RCD_WEB_PASSWORD: 'admin1234' }, stdio: ['ignore', log, log] }); fs.closeSync(log); services.push(child); return child;
   };
   let browser, page;
   try {
@@ -53,7 +53,7 @@ async function until(fn, title, timeout = 90000) {
       assert.ok(response.ok(), `${method} ${url}: ${response.status()} ${await response.text()}`);
       return response.json();
     }
-    await api('POST', '/api/v1/auth/login', { username: 'admin', password: 'admin' }); // public default, disposable database
+    await api('POST', '/api/v1/auth/login', { username: 'admin', password: 'admin1234' }); // public default, disposable database
     await api('POST', '/api/v1/groups', { id: 'sync-isolated', name: '通信配置隔离验收' });
     const sourceValue = await api('POST', '/api/v1/sources', { id: 'communication-isolated', group_id: 'sync-isolated', name: '隔离通信程序', endpoint, security_policy: 'None', security_mode: 'None', enabled: true });
     const sourcePath = '/api/v1/sources/communication-isolated';
@@ -66,6 +66,7 @@ async function until(fn, title, timeout = 90000) {
       return page.items?.some(point => point.node.key.identifier === name && point.node.writable === writable);
     };
     await until(() => pointAccess('DATA.Buildings.91UBH.Fire', false), 'initial receive permission');
+    await until(() => pointAccess('DATA.Buildings.91UBH.Fire_01', false), 'initial receive Fire_01 permission');
     page = await context.newPage(); page.setDefaultTimeout(30000);
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(base + '/index.html#/sources?operations=communication-isolated');
@@ -122,7 +123,9 @@ async function until(fn, title, timeout = 90000) {
     }, 'safe communication restart');
     await until(async () => { const s = await api('GET', sourcePath); return s.catalog_state === 'Ready' && s.connection_state === 'Connected'; }, 'new role rediscovery');
     await until(() => pointAccess('DATA.Buildings.91UBH.Fire', true), 'same-name point becomes writable');
+    await until(() => pointAccess('DATA.Buildings.91UBH.Fire_01', true), 'same-name Fire_01 point becomes writable');
     await until(() => pointAccess('DATA.Buildings.11UBE.Fire', false), 'former transmit point becomes read-only');
+    await until(() => pointAccess('DATA.Buildings.11UBE.Fire_01', false), 'former transmit Fire_01 point becomes read-only');
     await page.getByText(/已保存版本已由下级确认生效/).waitFor();
     await page.getByRole('tab', { name: '配置', exact: true }).click();
     await changeSend.waitFor();
@@ -142,7 +145,7 @@ async function until(fn, title, timeout = 90000) {
     checks.push('real Agent/Rust maintenance drain, guarded restart and active configuration confirmation');
     checks.push('send-on-change and retained-input policy persist through paired save, role switch and isolated safe restart; default fill remains selected');
     const csv = fs.readFileSync(path.join(root, 'unit1-receiver.csv'), 'utf8');
-    assert.match(csv, /DATA.Buildings.11UBE.Fire/); assert.ok(!csv.includes('DATA.Buildings.91UBH.Fire'));
+    assert.match(csv, /DATA\.Buildings\.11UBE\.Fire/); assert.match(csv, /DATA\.Buildings\.11UBE\.Fire_01/); assert.ok(!csv.includes('DATA.Buildings.91UBH.Fire'));
     assert.ok(!serialEnabled(fs.readFileSync(configFile, 'utf8')));
     checks.push('new role receive CSV regenerated; port/task/transmit remain disabled');
     await page.goto(base + '/index.html#/help');

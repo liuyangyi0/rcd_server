@@ -30,7 +30,7 @@ func (s *hostSetupRecoveryStore) GetTemplateTasks(project, template int, params 
 }
 
 func TestRCDHostSetupRecoversOnlyUniqueOriginalNativeTaskWithoutQueueing(t *testing.T) {
-	for _, scenario := range []string{"unique", "ambiguous", "wrong_user", "wrong_phase", "wrong_nonce", "old_task"} {
+	for _, scenario := range []string{"unique", "same_second", "ambiguous", "wrong_user", "wrong_phase", "wrong_nonce", "old_task"} {
 		t.Run(scenario, func(t *testing.T) {
 			store := dbsql.InitConfigCreateTestStore()
 			defer store.Close()
@@ -53,6 +53,12 @@ func TestRCDHostSetupRecoversOnlyUniqueOriginalNativeTaskWithoutQueueing(t *test
 			user := 1
 			task := db.Task{ID: 77, ProjectID: 1, TemplateID: 7, UserID: &user, Created: time.Now().Add(time.Second), Params: db.MapStringAnyField{"rcd_host_setup_id": s.ID}}
 			switch scenario {
+			case "same_second":
+				parsedCreated, parseErr := time.Parse(time.RFC3339Nano, s.CreatedAt)
+				if parseErr != nil {
+					t.Fatal(parseErr)
+				}
+				task.Created = parsedCreated.Truncate(time.Second)
 			case "wrong_user":
 				other := 2
 				task.UserID = &other
@@ -80,7 +86,7 @@ func TestRCDHostSetupRecoversOnlyUniqueOriginalNativeTaskWithoutQueueing(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			if scenario == "unique" {
+			if scenario == "unique" || scenario == "same_second" {
 				if got.TaskID != 77 || got.InstallationTaskID() != 77 || got.State != "unknown" || got.Steps[0].TaskID != 50 {
 					t.Fatal(got)
 				}
@@ -293,5 +299,45 @@ func TestRCDHostSetupInventoryStrictNativeCredentialsOnly(t *testing.T) {
 				t.Fatal("inventory contains unsafe material", word)
 			}
 		}
+	}
+}
+
+func TestRCDPlaybookPathNormalizationBlocksBypass(t *testing.T) {
+	store := dbsql.InitConfigCreateTestStore()
+	defer store.Close()
+	t.Setenv("SEMAPHORE_RCD_PACKAGES_PATH", t.TempDir())
+	repo := store.RCDRepository()
+	uid := 1
+	for _, tc := range []struct {
+		name         string
+		tplPlaybook  string
+		taskPlaybook string
+		hostSetup    bool
+	}{
+		{"dot-slash-legacy", "tools/ansible/inspect.yml", "./tools/ansible/semaphore-release.yml", false},
+		{"double-slash-release", "tools/ansible/inspect.yml", "tools/ansible//release-platform.yml", false},
+		{"dot-control", "./tools/ansible/control-platform.yml", "", false},
+		{"one-off-migration", "tools/ansible/inspect.yml", "./tools/ansible/identity-network.yml", false},
+		{"dot-slash-host-setup", "tools/ansible/inspect.yml", "./tools/ansible/host-setup-platform.yml", true},
+		{"tpl-dot-host-setup", "tools/ansible/./host-setup-platform.yml", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &rcdInspectionStore{Store: store, repo: repo, template: db.Template{ID: 10, Playbook: tc.tplPlaybook}}
+			pool := TaskPool{store: fake}
+			task := db.Task{TemplateID: 10, Playbook: tc.taskPlaybook, Secret: "{}"}
+			var unlock func()
+			var err error
+			if tc.hostSetup {
+				unlock, err = pool.prepareRCDHostSetup(&task, 1, &uid)
+			} else {
+				unlock, err = pool.prepareRCDRelease(&task, 1, &uid)
+			}
+			if unlock != nil {
+				unlock()
+			}
+			if err == nil {
+				t.Fatalf("playbook bypass was admitted for %+v", tc)
+			}
+		})
 	}
 }

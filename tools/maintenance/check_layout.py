@@ -31,9 +31,12 @@ for name in ['src_backup', 'jisuan.txt', 'REFACTORING.md', 'USER_MANUAL.md']:
     if (root / name).exists():
         errors.append('Legacy root path unexpectedly present: ' + name)
 
+SKIP_DIRS = {'.git', 'target', 'node_modules'}
 documents = [root/'AGENTS.md', root/'README.md', root/'manager/README.md', root/'manager/web/README.md', root/'artifacts/README.md']
-for directory in ['docs', 'manager/docs', 'manager/tools', 'tools']:
-    documents.extend((root/directory).rglob('*.md'))
+for directory in ['docs', 'manager/docs', 'manager/tools', 'tools', 'contracts', 'communicate']:
+    for md in (root/directory).rglob('*.md'):
+        if not any(part in SKIP_DIRS for part in md.relative_to(root).parts):
+            documents.append(md)
 links = 0
 for document in documents:
     if not document.is_file():

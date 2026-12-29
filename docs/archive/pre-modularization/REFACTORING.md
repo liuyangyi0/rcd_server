@@ -1,6 +1,6 @@
 # RCD Server 代码重构修改文档
 
-> **文档状态说明**：本文档 §二–§四 记录了 Rust 采集网关的早期架构重构方案（已全部实施完成）。当前代码库已在此基础上进一步演进，最新模块布局、协议位解析语义及 `manager/` / `vendor/async-opcua-server/` 等组件现状请以文末 **§六** 及 [AGENTS.md](AGENTS.md) 为准。
+> **文档状态说明**：本文档 §二–§四 记录了 Rust 采集网关的早期架构重构方案（已全部实施完成）。当前代码库已在此基础上进一步演进，最新模块布局、协议位解析语义及 `manager/` / `vendor/async-opcua-server/` 等组件现状请以文末 **§六** 及 [AGENTS.md](../../../AGENTS.md) 为准。
 
 ## 一、项目概述
 
@@ -358,4 +358,4 @@ pub fn spawn_serial_worker(
 
 ### 6.3 独立聚合管理服务（`manager/`）
 
-仓库现已包含与 Rust 采集网关并列的独立 Go 1.26 模块 `manager/`，负责聚合多台下级 `rcd_server` 并提供按 OPC Session 隔离的选源路由、SQLite WAL 持久化、REST/SSE 接口、内嵌 React/TypeScript/Vite Web 控制台（`manager/web/`），以及本地维护的 Go OPC UA 服务端 fork（`manager/third_party/awcullen-opcua/`）。详见 [manager/README.md](manager/README.md)。
+仓库现已包含与 Rust 采集网关并列的独立 Go 1.26 模块 `manager/`，负责聚合多台下级 `rcd_server` 并提供按 OPC Session 隔离的选源路由、SQLite WAL 持久化、REST/SSE 接口、内嵌 React/TypeScript/Vite Web 控制台（`manager/web/`），以及本地维护的 Go OPC UA 服务端 fork（`manager/third_party/awcullen-opcua/`）。详见 [manager/README.md](../../../manager/README.md)。

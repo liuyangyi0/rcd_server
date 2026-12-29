@@ -331,7 +331,8 @@
     </v-dialog>
     <HostEnrollment
       :key="`enroll:${enrollmentSetupId || (enrollmentDevice ? enrollmentDevice.id : 'new')}`"
-      v-model="enrollmentOpen" :project-id="projectId" :initial-device="enrollmentDevice"
+      v-model="enrollmentOpen" :project-id="projectId" :user-id="user && user.id"
+      :initial-device="enrollmentDevice"
       :initial-component="enrollmentComponent" :initial-setup-id="enrollmentSetupId"
       :allowed="canManage && canInspect" :components="knownComponents({})"
       @changed="enrollmentChanged" />

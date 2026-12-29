@@ -1,13 +1,34 @@
 ---
-- name: Apply the reviewed Semaphore label-edit release
+- name: Apply the reviewed Semaphore label-edit release (one-off; requires explicit --limit rcd46)
   hosts: rcd46
   gather_facts: false
+  serial: 1
+  any_errors_fatal: true
   tasks:
-    - name: Require current maintenance authorization
+    - name: Require explicit host limit, current maintenance authorization and verified inputs
       ansible.builtin.assert:
         that:
-          - rcd_local_network.commands_paused is sameas true
+          - ansible_limit is defined
+          - ansible_limit | default('') == 'rcd46'
+          - inventory_hostname == 'rcd46'
+          - ansible_host is defined
           - ansible_play_hosts_all | length == 1
+          - rcd_local_network is defined
+          - rcd_local_network.commands_paused is sameas true
+          - rcd_local_network.install_platform is defined
+          - rcd_local_network.install_platform is match('^/[A-Za-z0-9_./-]+$')
+          - "'..' not in rcd_local_network.install_platform.split('/')"
+          - rcd_local_network.install_platform_sha256 is match('^[0-9a-f]{64}$')
+          - rcd_local_network.binary is defined
+          - rcd_local_network.binary is match('^/[A-Za-z0-9_./-]+$')
+          - "'..' not in rcd_local_network.binary.split('/')"
+          - rcd_local_network.binary_sha256 is match('^[0-9a-f]{64}$')
+          - rcd_local_network.source is defined
+          - rcd_local_network.source is match('^/[A-Za-z0-9_./-]+$')
+          - "'..' not in rcd_local_network.source.split('/')"
+          - rcd_local_network.source_record is defined
+          - rcd_local_network.source_record is match('^/[A-Za-z0-9_./-]+$')
+          - "'..' not in rcd_local_network.source_record.split('/')"
     - name: Schedule platform update after this native task is recorded
       become: true
       ansible.builtin.command:
@@ -15,6 +36,21 @@
           - systemd-run
           - --unit=rcd-platform-identity-20261110
           - --on-active=10s
+          - --collect
           - /opt/semaphore/venv/bin/python3
           - "{{ playbook_dir }}/../release/identity_platform_install.py"
+          - --host
+          - "{{ ansible_host }}"
+          - --install-platform
+          - "{{ rcd_local_network.install_platform }}"
+          - --install-platform-sha256
+          - "{{ rcd_local_network.install_platform_sha256 }}"
+          - --binary
+          - "{{ rcd_local_network.binary }}"
+          - --binary-sha256
+          - "{{ rcd_local_network.binary_sha256 }}"
+          - --source
+          - "{{ rcd_local_network.source }}"
+          - --source-record
+          - "{{ rcd_local_network.source_record }}"
         expand_argument_vars: false

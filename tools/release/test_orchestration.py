@@ -1,11 +1,15 @@
+import contextlib
+import io
 import json
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import orchestration
 from deployment import fingerprint
 from orchestration import execute_once, stage, perform, staging_paths
 from release import Release, sha
@@ -27,7 +31,10 @@ class OrchestrationTests(unittest.TestCase):
         self.info = {'schema_version': 1, 'component': 'lower', 'version': '1.0.0-test',
                      'source_sha256': 'b' * 64, 'release_id': 'test', 'target': 'linux/' + platform.machine()}
         machine = 183 if platform.machine() == 'aarch64' else 62
-        (self.incoming / 'binary').write_bytes(b'\x7fELF\x02\x01' + b'\0' * 12 + machine.to_bytes(2, 'little'))
+        (self.incoming / 'binary').write_bytes(
+            b'\x7fELF\x02\x01\x01' + b'\0' * 9 + (2).to_bytes(2, 'little')
+            + machine.to_bytes(2, 'little') + b'\0' * 44
+        )
         self.manifest = {'host': '192.0.2.46', 'component': 'lower', 'build_info': self.info,
                          'source': {'sha256': 'b' * 64}, 'binary_sha256': sha(self.incoming / 'binary')}
         (self.incoming / 'manifest.json').write_text(json.dumps(self.manifest))
@@ -63,6 +70,20 @@ class OrchestrationTests(unittest.TestCase):
         self.pin = sha(self.incoming / 'manifest.json')
         with self.assertRaisesRegex(RuntimeError, 'architecture'):
             self.staged()
+
+    def test_stage_refuses_relocatable_or_short_elf_headers(self):
+        machine = 183 if platform.machine() == 'aarch64' else 62
+        bad_headers = (
+            b'\x7fELF\x02\x01' + b'\0' * 12 + machine.to_bytes(2, 'little'),
+            b'\x7fELF\x02\x01\x01' + b'\0' * 9 + (1).to_bytes(2, 'little') + machine.to_bytes(2, 'little') + b'\0' * 44,
+        )
+        for raw in bad_headers:
+            (self.incoming / 'binary').write_bytes(raw)
+            self.manifest['binary_sha256'] = sha(self.incoming / 'binary')
+            (self.incoming / 'manifest.json').write_text(json.dumps(self.manifest))
+            self.pin = sha(self.incoming / 'manifest.json')
+            with self.assertRaisesRegex(RuntimeError, 'ELF architecture'):
+                self.staged()
 
     def test_stage_loader_failure_does_not_publish(self):
         with patch('orchestration.subprocess.run', side_effect=OSError('missing loader')):
@@ -169,6 +190,85 @@ class OrchestrationTests(unittest.TestCase):
         with patch('orchestration.Deployment') as transaction:
             perform(self.release, 'deploy', self.destination, 'maintenance', 'job', 'test', False)
             transaction.return_value.deploy.assert_called_once_with(self.destination, 'test')
+
+    def test_manual_mode_accepted_with_deprecation_warning_for_communicate_and_apps(self):
+        comm_profile = dict(
+            self.profile,
+            component='communicate',
+            executable=str(self.root / 'bin/rcd_communicate'),
+            control={'kind': 'systemd-user', 'run_as': 'lenovo', 'unit': 'rcd-communicate.service'},
+        )
+        comm_release = Release(comm_profile, comm_profile['host'], 'communicate')
+        with patch('component_deployment.ComponentDeployment') as comp_deploy:
+            comp_deploy.return_value.deploy.return_value = {'state': 'succeeded'}
+            self.assertEqual(
+                perform(comm_release, 'deploy', self.destination, 'manual', 'job-comm', 'operator', False),
+                {'state': 'succeeded'},
+            )
+            comp_deploy.assert_called_once_with(comm_release, 'job-comm')
+            comp_deploy.return_value.deploy.assert_called_once_with(self.destination, 'operator')
+        with self.assertRaisesRegex(RuntimeError, 'controlled stopped-service publishing'):
+            perform(comm_release, 'rollback', self.destination, 'manual', 'job-comm', 'operator', False)
+
+        profile_path = self.root / 'comm-profile.json'
+        profile_path.write_text(json.dumps(comm_profile))
+        argv = [
+            'orchestration.py', 'deploy',
+            '--profile', str(profile_path),
+            '--host', comm_profile['host'],
+            '--component', 'communicate',
+            '--artifact', str(self.destination),
+            '--operation-id', 'op-comm-1',
+            '--mode', 'manual',
+            '--initiator', 'operator',
+            '--confirm-live-target', comm_profile['host'] + '/communicate',
+            '--confirm-no-active-commands',
+        ]
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', argv), \
+                patch.object(orchestration.Release, 'local_host'), \
+                patch('component_deployment.ComponentDeployment') as comp_deploy, \
+                contextlib.redirect_stderr(stderr), \
+                contextlib.redirect_stdout(stdout):
+            comp_deploy.return_value.deploy.return_value = {'state': 'succeeded'}
+            orchestration.main()
+        self.assertIn('deprecated', stderr.getvalue())
+        output = json.loads(stdout.getvalue())
+        self.assertTrue(output['changed'])
+        self.assertEqual(output['result'], {'state': 'succeeded'})
+        self.assertEqual(comp_deploy.call_args.args[1], 'op-comm-1')
+
+        app_release = Release(dict(self.profile), self.profile['host'], 'lower')
+        app_release.application = True
+        app_release.p['component'] = 'demo-app'
+        app_profile_path = self.root / 'app-profile.json'
+        app_profile_path.write_text(json.dumps(app_release.p))
+        app_argv = [
+            'orchestration.py', 'deploy',
+            '--profile', str(app_profile_path),
+            '--host', app_release.p['host'],
+            '--component', 'demo-app',
+            '--artifact', str(self.destination),
+            '--operation-id', 'op-app-1',
+            '--deployment-id', 'dep-app-1',
+            '--mode', 'manual',
+            '--initiator', 'operator',
+            '--confirm-live-target', app_release.p['host'] + '/demo-app',
+            '--confirm-no-active-commands',
+        ]
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', app_argv), \
+                patch.object(orchestration, 'Release', return_value=app_release), \
+                patch.object(app_release, 'local_host'), \
+                patch('component_deployment.ComponentDeployment') as comp_deploy, \
+                contextlib.redirect_stderr(stderr), \
+                contextlib.redirect_stdout(stdout):
+            comp_deploy.return_value.deploy.return_value = {'state': 'succeeded'}
+            orchestration.main()
+        self.assertIn('deprecated', stderr.getvalue())
+        output = json.loads(stdout.getvalue())
+        self.assertTrue(output['changed'])
+        self.assertEqual(comp_deploy.call_args.args[1], 'dep-app-1')
 
     def test_deploy_target_needs_no_source_checkout_or_compiler(self):
         (self.root / 'source').rmdir()

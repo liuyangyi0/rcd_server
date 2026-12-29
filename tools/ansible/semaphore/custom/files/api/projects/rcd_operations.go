@@ -180,6 +180,7 @@ func (c *rcdOperationsController) validate(w http.ResponseWriter, r *http.Reques
 	}
 	helpers.WriteJSON(w, 200, o)
 }
+
 // A different tab can replace the shared login cookie while confirmation is
 // open. The UI pins the original actor. Authentication still comes from the
 // session, including for older clients that do not supply the assertion.
@@ -412,14 +413,21 @@ func (c *rcdOperationsController) history(w http.ResponseWriter, r *http.Request
 		operationError(w, e)
 		return
 	}
+	checked := map[string]error{}
 	for _, row := range result {
 		if row["restore_disabled_reason"] == "" {
 			p := row["package"].(rcd.Package)
-			f, e := packages.OpenArchive(rcdProject(r), p)
-			if e != nil {
+			openErr, seen := checked[p.ID]
+			if !seen {
+				f, e := packages.OpenArchive(rcdProject(r), p)
+				if e == nil {
+					f.Close()
+				}
+				openErr = e
+				checked[p.ID] = openErr
+			}
+			if openErr != nil {
 				row["restore_disabled_reason"] = "软件包完整性校验失败，禁止恢复"
-			} else {
-				f.Close()
 			}
 		}
 	}

@@ -9,6 +9,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from deployment import Deployment, durable_json, fingerprint, now, sync_directory
@@ -60,9 +61,13 @@ def validate_build(directory, expected_hash, component):
     go_arch, rust_arch, elf_machine = targets[machine]
     if info.get('target') not in ('linux/' + go_arch, 'linux/' + rust_arch):
         raise RuntimeError('build target architecture mismatch')
-    with (directory / 'binary').open('rb') as stream:
-        header = stream.read(20)
-    if (len(header) != 20 or header[:6] != b'\x7fELF\x02\x01' or
+    binary = directory / 'binary'
+    if binary.is_symlink() or not binary.is_file():
+        raise RuntimeError('regular binary file required')
+    with binary.open('rb') as stream:
+        header = stream.read(64)
+    if (len(header) != 64 or header[:7] != b'\x7fELF\x02\x01\x01' or
+            int.from_bytes(header[16:18], 'little') not in (2, 3) or
             int.from_bytes(header[18:20], 'little') != elf_machine):
         raise RuntimeError('binary ELF architecture mismatch')
     return manifest
@@ -182,7 +187,7 @@ def perform(release, action, artifact, mode, deployment_id, initiator, restore_d
     # All controls, CAS, backups, runtime checks and recovery semantics remain
     # owned by the existing release implementation, not by Ansible handlers.
     if release.p['component'] == 'communicate' or release.application:
-        if action != 'deploy' or mode != 'maintenance':
+        if action != 'deploy' or mode not in ('maintenance', 'manual'):
             raise RuntimeError('communicate supports only controlled stopped-service publishing; use original operation evidence for recovery')
         from component_deployment import ComponentDeployment
         return ComponentDeployment(release, deployment_id).deploy(artifact, initiator)
@@ -268,13 +273,23 @@ def main():
             parser.error('data restore only supported for explicit manual rollback')
         if args.action == 'rollback' and args.mode != 'manual':
             parser.error('backup rollback requires explicit manual mode; fenced jobs use recover.yml')
-        if args.action in RECOVERY or (args.action == 'deploy' and args.mode == 'maintenance'):
-            identifier(args.deployment_id)
+        deployment_id = args.deployment_id
+        if args.action in RECOVERY:
+            identifier(deployment_id)
             if args.component != 'lower' or args.mode != 'maintenance':
-                parser.error('maintenance transactions are lower-only; no automatic manual fallback')
+                parser.error('maintenance recovery is lower-only; no automatic manual fallback')
+        elif args.action == 'deploy' and args.mode == 'maintenance':
+            identifier(deployment_id)
+            if args.component not in ('lower', 'communicate') and not release.application:
+                parser.error('maintenance deployment is only supported for lower, communicate, or registered applications')
+        elif args.action == 'deploy' and args.mode == 'manual' and (args.component == 'communicate' or release.application):
+            print('warning: --mode manual is deprecated for communicate and registered applications; '
+                  'use --mode maintenance instead', file=sys.stderr)
+            deployment_id = deployment_id or args.operation_id
+            identifier(deployment_id)
         request = {'action': args.action, 'host': args.host, 'component': args.component,
                    'artifact': str(args.artifact) if args.artifact else None, 'mode': args.mode,
-                   'deployment_id': args.deployment_id, 'initiator': args.initiator,
+                   'deployment_id': deployment_id, 'initiator': args.initiator,
                    'profile_sha256': fingerprint(release.p), 'restore_data': args.confirm_restore_backup_data,
                    'recover_operation_id': args.recover_operation_id,
                    'tool_sha256': fingerprint({name: sha(Path(__file__).parent / name) for name in
@@ -285,7 +300,7 @@ def main():
             path = args.artifact / name
             request['artifact_manifest_sha256'] = sha(path) if path.is_file() else None
         result = execute_once(release, args.operation_id, request, lambda: perform(
-            release, args.action, args.artifact, args.mode, args.deployment_id,
+            release, args.action, args.artifact, args.mode, deployment_id,
             args.initiator, args.confirm_restore_backup_data))
     print(json.dumps(result, ensure_ascii=False))
 

@@ -393,5 +393,22 @@ class ComponentDeploymentTests(unittest.TestCase):
             absence.assert_called_once()
         self.assertEqual(self.r.entry.read_bytes(),b'old')
 
+    def test_agent_recovery_with_confirmed_failed_lower_start_does_not_overwrite_lower_already_dead(self):
+        d, _ = self.stopped_agent()
+        backup = self.artifact / 'backup'; backup.mkdir(); (backup / 'binary').write_bytes(b'old')
+        d.record = {'backup': str(backup), 'previous_binary_sha256': sha(backup / 'binary'),
+                    'initial_schemas': {'agent_state': 2}, 'lower_was_running': True, 'was_running': True,
+                    'failed_lower_start_request': 'offline.start'}
+        self.r.entry.write_bytes(b'new')
+        with patch.object(d, 'confirmed_lower_start_failed', return_value=True), \
+             patch.object(d, 'confirmed_dead_agent_holds_stopped_lower', return_value=False), \
+             patch.object(d.lower, 'drain', side_effect=AssertionError('must not drain already-dead lower')), \
+             patch.object(d.lower, 'process_action', side_effect=AssertionError('must not stop already-dead lower')), \
+             patch.object(d, 'stopped'), \
+             patch.object(d, 'restore_running', return_value={'binary_sha256': d.record['previous_binary_sha256']}), \
+             patch.object(d, 'complete'), patch.object(d, 'mark'):
+            self.assertEqual(d.recover_binary()['state'], 'recovered')
+        self.assertEqual(self.r.entry.read_bytes(), b'old')
+
 
 if __name__=='__main__':unittest.main()

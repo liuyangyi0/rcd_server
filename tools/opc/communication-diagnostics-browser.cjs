@@ -1,18 +1,21 @@
 // Remote 46 only. Disposable loopback manager and memory-only OPC fixtures.
 // No serial transport, production API, systemd, deployment or hardware writes.
-const fs=require('node:fs'), path=require('node:path'), net=require('node:net');
+const fs=require('node:fs'), os=require('node:os'), path=require('node:path'), net=require('node:net');
 const {spawn}=require('node:child_process');
 const assert=require('node:assert/strict');
 const {chromium}=require(process.env.RCD_PLAYWRIGHT_MODULE||'playwright');
-const [managerBinary,fixtureBinary,parent]=process.argv.slice(2).map(p=>path.resolve(p));
+const [managerArg,fixtureArg,parentArg]=process.argv.slice(2);
+assert.ok(managerArg&&fixtureArg,'usage: node communication-diagnostics-browser.cjs <managerBinary> <fixtureBinary> [parentDir]');
+const managerBinary=path.resolve(managerArg), fixtureBinary=path.resolve(fixtureArg), parent=parentArg?path.resolve(parentArg):os.tmpdir();
 const source=path.resolve(__dirname,'../..');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn,title){let last;for(let i=0;i<180;i++){try{const v=await fn();if(v)return v;}catch(e){last=e;}await wait(350);}throw new Error(title+': '+last);}
 async function freePort(){const s=net.createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p;}
 (async()=>{
  assert.equal(process.platform,'linux');assert.ok(fs.statSync(managerBinary).isFile()&&fs.statSync(fixtureBinary).isFile());
- const root=fs.mkdtempSync('/tmp/rcd-diag-');const children=[],errors=[],checks=[];
- const run=(name,binary,args,cwd)=>{const log=fs.openSync(path.join(root,name+'.log'),'w');const c=spawn(binary,args,{cwd,env:{...process.env,RCD_WEB_USERNAME:'admin',RCD_WEB_PASSWORD:'admin'},stdio:['ignore',log,log]});fs.closeSync(log);children.push(c);return c;};
+ fs.mkdirSync(parent,{recursive:true});
+ const root=fs.mkdtempSync(path.join(parent,'rcd-diag-'));const children=[],errors=[],checks=[];
+ const run=(name,binary,args,cwd)=>{const log=fs.openSync(path.join(root,name+'.log'),'w');const c=spawn(binary,args,{cwd,env:{...process.env,RCD_WEB_USERNAME:'admin',RCD_WEB_PASSWORD:'admin1234'},stdio:['ignore',log,log]});fs.closeSync(log);children.push(c);return c;};
  let browser;
  try {
   const http=await freePort(),opc=await freePort(),base=`http://127.0.0.1:${http}`;
@@ -28,7 +31,7 @@ async function freePort(){const s=net.createServer();await new Promise(r=>s.list
   await until(async()=>(await fetch(base+'/healthz')).ok,'isolated manager ready');
   browser=await chromium.launch({headless:true});const context=await browser.newContext({viewport:{width:1366,height:768},locale:'zh-CN'});
   async function api(method,url,data,expected=200){const r=await context.request.fetch(base+url,{method,data,headers:{Origin:base}});const text=await r.text();assert.equal(r.status(),expected,`${method} ${url}: ${text}`);return expected===405?text:(text?JSON.parse(text):null);}
-  await api('POST','/api/v1/auth/login',{username:'admin',password:'admin'});
+  await api('POST','/api/v1/auth/login',{username:'admin',password:'admin1234'});
   await api('POST','/api/v1/groups',{id:'diagnostics-isolated',name:'串口诊断隔离验收'},201);
   for(const item of lower){
    item.source=await api('POST','/api/v1/sources',{id:item.id,name:item.id==='diag-empty'?'停用空态验收':'真实9→2报文回放验收',group_id:'diagnostics-isolated',endpoint:`opc.tcp://127.0.0.1:${item.port}`,security_policy:'None',security_mode:'None',enabled:true},201);
@@ -36,8 +39,8 @@ async function freePort(){const s=net.createServer();await new Promise(r=>s.list
    const prefix='/api/v1/sources/'+item.id;
    const cap=await api('GET',prefix+'/operations/capabilities');assert.ok(cap.features.includes('communication_diagnostics'));
    const status=await api('GET',prefix+'/communication/status?source_revision='+item.source.revision);assert.equal(status.source_id,item.id);assert.equal(status.ports[0].parity,'space');assert.equal(status.ports[0].enabled,false);assert.equal(status.ports[0].transmit.transmit_enabled,false);
-   const rx=await api('GET',prefix+'/communication/points?port_id=sync&direction=rx&limit=25');assert.equal(rx.total,40);assert.ok(rx.items.every(p=>!p.writable));
-   const tx=await api('GET',prefix+'/communication/points?port_id=sync&direction=tx&limit=25');assert.equal(tx.total,14);assert.ok(tx.items.every(p=>!p.writable));
+   const rx=await api('GET',prefix+'/communication/points?port_id=sync&direction=rx&limit=25');assert.equal(rx.total,75);assert.ok(rx.items.every(p=>!p.writable));
+   const tx=await api('GET',prefix+'/communication/points?port_id=sync&direction=tx&limit=25');assert.equal(tx.total,25);assert.ok(tx.items.every(p=>!p.writable));
    const f=await api('GET',prefix+'/communication/frames?port_id=sync&limit=25');assert.equal(f.total,item.id==='diag-empty'?0:1);
    if(f.total){assert.equal(f.items[0].wire_length,50);assert.equal(f.items[0].payload_length,100);assert.equal(f.items[0].block_id,9);assert.equal(f.items[0].state,'decode_error');assert.equal(f.items[0].wire_hex,fs.readFileSync(path.join(source,'communicate/tests/fixtures/unit9-to2-received-20261030.hex'),'utf8').trim().toUpperCase());assert.ok(rx.items.every(p=>p.quality==='Configuration'));}
    await api('GET',prefix+'/communication/frames?port_id=sync&generation=old-boot',undefined,409);
@@ -52,10 +55,10 @@ async function freePort(){const s=net.createServer();await new Promise(r=>s.list
   await page.getByRole('combobox',{name:'通信来源'}).selectOption('diag-captured');await page.getByRole('heading',{name:'当前运行配置',exact:true}).waitFor();
   assert.match(await page.locator('.communication-overview').innerText(),/S 固定0/);
   await page.screenshot({path:path.join(root,'status-1366.png')});
-  await page.getByRole('tab',{name:'接收点位'}).click();await page.getByText('ns=2;s=DATA.Buildings.11UBE.Fire',{exact:true}).waitFor();
+  await page.getByRole('tab',{name:'接收点位'}).click();await page.getByText('ns=2;s=DATA.Buildings.11UBE.Fire',{exact:true}).waitFor();await page.getByText('ns=2;s=DATA.Buildings.11UBE.Fire_01',{exact:true}).waitFor();
   assert.ok(await page.getByText('只读接收',{exact:true}).count());await page.screenshot({path:path.join(root,'points-1366.png')});
-  await page.getByRole('button',{name:'下一页',exact:true}).click();await page.getByText('2 / 2 页',{exact:false}).waitFor();
-  await page.getByRole('tab',{name:'发送输入'}).click();await page.getByText('ns=2;s=DATA.Buildings.91UBH.Fire',{exact:true}).waitFor();assert.ok(await page.getByText('发送已停用',{exact:true}).count());
+  await page.getByRole('button',{name:'下一页',exact:true}).click();await page.getByText('2 / 3 页',{exact:false}).waitFor();
+  await page.getByRole('tab',{name:'发送输入'}).click();await page.getByText('ns=2;s=DATA.Buildings.91UBH.Fire',{exact:true}).waitFor();await page.getByText('ns=2;s=DATA.Buildings.91UBH.Fire_01',{exact:true}).waitFor();assert.ok(await page.getByText('发送已停用',{exact:true}).count());
   await page.getByRole('tab',{name:'原始收发报文'}).click();await page.getByText('CRC通过，业务解析失败',{exact:true}).waitFor();
   await page.getByRole('button',{name:'查看报文',exact:true}).click();await page.getByText('线上 50 字节；解压载荷 100 字节；机组标识 9',{exact:true}).waitFor();
   const download=page.waitForEvent('download');await page.getByRole('button',{name:'下载报文',exact:true}).click();await (await download).saveAs(path.join(root,'downloaded-frame.txt'));

@@ -18,8 +18,7 @@ parser=argparse.ArgumentParser()
 parser.add_argument('action',choices=['inspector','ui'])
 parser.add_argument('--sha256')
 args=parser.parse_args()
-if args.action == 'ui':
-    parser.error('The custom UI was retired. Use official Semaphore and native Views; see ../README.md.')
+parser.error('Retired installer: both custom UI and inspector overrides are retired. Use the native Semaphore platform snapshot; this file is retained for history only.')
 root=Path('/home/lenovo/code/rcd_semaphore_ui_20260930')
 sys.path.insert(0,'/opt/semaphore/playbooks/tools/ansible/semaphore')
 from connect_release import connection

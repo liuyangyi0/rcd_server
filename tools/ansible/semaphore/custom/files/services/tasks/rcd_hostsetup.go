@@ -329,8 +329,10 @@ func (p *TaskPool) prepareRCDHostSetup(task *db.Task, project int, user *int) (f
 	if e != nil {
 		return nil, e
 	}
-	if template.Playbook != hostSetupPlaybook {
-		if task.Playbook == hostSetupPlaybook {
+	tplPlaybook := normalizePlaybookPath(template.Playbook)
+	taskPlaybook := normalizePlaybookPath(task.Playbook)
+	if tplPlaybook != hostSetupPlaybook {
+		if taskPlaybook == hostSetupPlaybook {
 			return nil, rcd.ErrInvalid
 		}
 		return nil, nil
@@ -402,6 +404,7 @@ func RecoverRCDHostSetupTask(store db.Store, repo *rcd.Repository, project int, 
 	if err != nil {
 		return s, rcd.ErrInvalid
 	}
+	created = created.Truncate(time.Second)
 	matched := 0
 	for _, item := range items {
 		task := item.Task
