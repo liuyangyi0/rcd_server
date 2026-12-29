@@ -23,8 +23,9 @@ pub enum Layout {
 }
 
 impl Layout {
-    /// One original document variable per field. Unit identity is fixed by
-    /// layout; Fire inputs use the same enum published by the receiver.
+    /// One variable per field, splitting each 5-byte building Fire into byte-0
+    /// `.Fire` (`0..=255`) and big-endian bytes 1..5 `.Fire_01`. Unit identity
+    /// is fixed by layout.
     fn transmit_fields(self) -> Vec<Field> {
         self.fields()
             .into_iter()
@@ -37,11 +38,7 @@ impl Layout {
             .map(|f| PointDefinition {
                 name: format!("DATA.{}", f.name),
                 task_id: _port.into(),
-                data_type: if matches!(f.kind, Kind::Unsigned | Kind::Fire) {
-                    DataType::UInt32
-                } else {
-                    DataType::String
-                },
+                data_type: f.data_type(),
                 description: f.description("发送"),
             })
             .collect()
@@ -52,8 +49,9 @@ impl Layout {
         bytes
     }
     /// User-selected fallback for 1->9: the exact historical received payload.
-    /// Preserve opaque structures and unknown Fire bytes; this is not live data.
-    /// 9->1 retains Fire=normal and zero-filled opaque blocks.
+    /// Preserve opaque structures and raw Fire bytes; this is not live data.
+    /// 9->1 retains Fire=normal (`[0x0a, 0x85, 0x00, 0x06, 0x00]`) and
+    /// zero-filled opaque blocks.
     pub fn default_transmit_payload(self) -> Vec<u8> {
         if self == Self::Unit1To9 {
             const RECEIVED_DEFAULT: &[u8; 1156] = include_bytes!("defaults/unit1-to9.bin");
@@ -61,9 +59,13 @@ impl Layout {
         }
         let mut bytes = self.empty_transmit_payload();
         for field in self.transmit_fields() {
-            if matches!(field.kind, Kind::Fire) {
-                bytes[field.offset..field.offset + field.len]
-                    .copy_from_slice(&fire_bytes(1).expect("normal Fire state"));
+            match field.kind {
+                Kind::FireByte => bytes[field.offset] = NORMAL_FIRE_BYTES[0],
+                Kind::FireExtra => {
+                    bytes[field.offset..field.offset + field.len]
+                        .copy_from_slice(&NORMAL_FIRE_BYTES[1..5]);
+                }
+                Kind::Unsigned | Kind::Hex => {}
             }
         }
         bytes
@@ -83,11 +85,13 @@ impl Layout {
             .ok_or_else(|| ProtocolError("unknown transmit input".into()))?;
         let bytes = match (&field.kind, value) {
             (Kind::Unsigned, Value::UInt32(v)) if *v <= 255 => vec![*v as u8],
-            (Kind::Fire, Value::UInt32(v)) => fire_bytes(*v)
-                .ok_or_else(|| {
-                    ProtocolError("Fire 状态必须为 1..8；0 是接收未知状态，不能发送".into())
-                })?
-                .to_vec(),
+            (Kind::FireByte, Value::UInt32(v)) => {
+                if *v > 255 {
+                    return Err(ProtocolError("Fire 首字节取值范围必须为 0..=255".into()));
+                }
+                vec![*v as u8]
+            }
+            (Kind::FireExtra, Value::UInt32(v)) => v.to_be_bytes().to_vec(),
             (Kind::Hex, Value::String(v)) if v.len() == field.len * 2 && v.is_ascii() => (0..v
                 .len())
                 .step_by(2)
@@ -146,8 +150,19 @@ impl Layout {
             }
         };
         for (i, building) in buildings.iter().enumerate() {
-            let base = format!("Buildings.{building}.Fire");
-            fields.push(Field::new(&base, offset + i * 5, 5, Kind::Fire));
+            let base_offset = offset + i * 5;
+            fields.push(Field::new(
+                &format!("Buildings.{building}.Fire"),
+                base_offset,
+                1,
+                Kind::FireByte,
+            ));
+            fields.push(Field::new(
+                &format!("Buildings.{building}.Fire_01"),
+                base_offset + 1,
+                4,
+                Kind::FireExtra,
+            ));
         }
         fields
     }
@@ -157,11 +172,7 @@ impl Layout {
             .map(|f| PointDefinition {
                 name: format!("DATA.{}", f.name),
                 task_id: task_id.into(),
-                data_type: if matches!(f.kind, Kind::Unsigned | Kind::Fire) {
-                    DataType::UInt32
-                } else {
-                    DataType::String
-                },
+                data_type: f.data_type(),
                 description: f.description("接收"),
             })
             .collect()
@@ -204,7 +215,10 @@ impl Layout {
                         bytes[0] as u32
                     }),
                     Kind::Hex => Value::String(hex(bytes)),
-                    Kind::Fire => Value::UInt32(fire_code(bytes)),
+                    Kind::FireByte => Value::UInt32(u32::from(bytes[0])),
+                    Kind::FireExtra => Value::UInt32(u32::from_be_bytes([
+                        bytes[0], bytes[1], bytes[2], bytes[3],
+                    ])),
                 };
                 PointUpdate {
                     name: format!("DATA.{}", f.name),
@@ -226,46 +240,20 @@ pub fn hex(bytes: &[u8]) -> String {
     output
 }
 
-/// Public OPC values; the wire still uses exactly the original five bytes.
-/// GZ/KL/DL/M workbook examples share bytes and cannot identify a unique cause.
-pub const FIRE_DESCRIPTION: &str = "UInt32：0=未知（仅接收）；1=正常；2=红色报警；3=红色报警闪；4=黄色报警；5=黄色报警闪；6=故障报警；7=故障报警闪；8=闭锁。故障细因不能由现有报文区分。发送只接受1..8。";
+/// Default normal 5-byte Fire payload (`Fire = 10`, `Fire_01 = 0x85000600`).
+pub const NORMAL_FIRE_BYTES: [u8; 5] = [0x0a, 0x85, 0x00, 0x06, 0x00];
 
-pub const FIRE_STATES: &[(u32, &str, [u8; 5])] = &[
-    (1, "正常", [0x0a, 0x85, 0, 6, 0]),
-    (2, "红色报警", [1, 0x88, 0, 7, 0]),
-    (3, "红色报警闪", [1, 0xc8, 0, 7, 0]),
-    (4, "黄色报警", [5, 0x86, 0, 0x0c, 0]),
-    (5, "黄色报警闪", [5, 0xa6, 0, 0x0c, 0]),
-    (6, "故障报警（细分原因未定义）", [6, 0x82, 0, 0x12, 0]),
-    (7, "故障报警闪（细分原因未定义）", [6, 0xc2, 0, 0x12, 0]),
-    (8, "闭锁", [9, 0x85, 0, 4, 0]),
-];
+/// Public OPC metadata for byte 0 of a 5-byte building Fire field.
+pub const FIRE_DESCRIPTION: &str = "UInt32（0..255）：楼宇Fire原5字节首字节；参考值：10(0x0A)=正常；1(0x01)=红色报警/闪；5(0x05)=黄色报警/闪；6(0x06)=故障报警/闪；9(0x09)=闭锁。常亮与闪烁及细类需结合同楼宇Fire_01判断。收发均接受0..255。";
 
-pub fn fire_code(bytes: &[u8]) -> u32 {
-    FIRE_STATES
-        .iter()
-        .find(|(_, _, raw)| raw == bytes)
-        .map_or(0, |(code, _, _)| *code)
-}
-
-pub fn fire_bytes(code: u32) -> Option<[u8; 5]> {
-    FIRE_STATES
-        .iter()
-        .find(|(value, _, _)| *value == code)
-        .map(|(_, _, raw)| *raw)
-}
-
-pub fn fire_state(bytes: &[u8]) -> &'static str {
-    FIRE_STATES
-        .iter()
-        .find(|(_, _, raw)| raw == bytes)
-        .map_or("未定义状态", |(_, label, _)| *label)
-}
+/// Public OPC metadata for bytes 1..5 (big-endian UInt32) of a 5-byte building Fire field.
+pub const FIRE_EXTRA_DESCRIPTION: &str = "UInt32（大端）：楼宇Fire原5字节后4字节（字节1..5大端整数）；参考值：正常=0x85000600(2231371264)；红色报警=0x88000700(2281703168)；红色报警闪=0xC8000700(3355444992)；黄色报警=0x86000C00(2248150016)；黄色报警闪=0xA6000C00(2785020928)；故障报警=0x82001200(2181042688)；故障报警闪=0xC2001200(3254784512)；闭锁=0x85000400(2231370752)。";
 
 enum Kind {
     Unsigned,
     Hex,
-    Fire,
+    FireByte,
+    FireExtra,
 }
 struct Field {
     name: String,
@@ -274,9 +262,16 @@ struct Field {
     kind: Kind,
 }
 impl Field {
+    fn data_type(&self) -> DataType {
+        match self.kind {
+            Kind::Unsigned | Kind::FireByte | Kind::FireExtra => DataType::UInt32,
+            Kind::Hex => DataType::String,
+        }
+    }
     fn description(&self, direction: &str) -> String {
         let meaning = match self.kind {
-            Kind::Fire => FIRE_DESCRIPTION,
+            Kind::FireByte => FIRE_DESCRIPTION,
+            Kind::FireExtra => FIRE_EXTRA_DESCRIPTION,
             Kind::Hex => "String：原始字节的定长十六进制字符串，不加空格",
             Kind::Unsigned => "UInt32：协议原始整数；机组身份由通信方向固定",
         };

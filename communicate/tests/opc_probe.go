@@ -83,7 +83,7 @@ func main() {
 	expectedIdentity := "communicate-example"
 	pointCount := 2
 	if mode == "report" {
-		expectedIdentity, pointCount = "unit1-receiver", 58
+		expectedIdentity, pointCount = "unit1-receiver", 104
 	}
 	must(identity.Status == ua.StatusOK && identity.Value.Value() == expectedIdentity, "not the isolated example server")
 	browse, err := client.Browse(ctx, &ua.BrowseRequest{NodesToBrowse: []*ua.BrowseDescription{{NodeID: ua.NewStringNodeID(business, "Devices"), BrowseDirection: ua.BrowseDirectionForward,
@@ -105,9 +105,13 @@ func main() {
 		request, _ := json.Marshal(map[string]any{"revision": revision, "payload_hex": fmt.Sprintf("%X", payload)})
 		inputNode := ua.NewStringNodeID(business, "DATA.Header.detectorTemp3")
 		fireInput := ua.NewStringNodeID(business, "DATA.Buildings.11UBE.Fire")
+		fireExtraInput := ua.NewStringNodeID(business, "DATA.Buildings.11UBE.Fire_01")
 		description := read(fireInput, ua.AttributeIDDescription)
-		must(description.Status == ua.StatusOK && description.Value != nil, "enum description missing")
+		must(description.Status == ua.StatusOK && description.Value != nil, "fire description missing")
+		extraDescription := read(fireExtraInput, ua.AttributeIDDescription)
+		must(extraDescription.Status == ua.StatusOK && extraDescription.Value != nil, "fire_01 description missing")
 		must(read(inputNode, ua.AttributeIDAccessLevel).Value.Value() == byte(3), "TX input is not writable")
+		must(read(fireExtraInput, ua.AttributeIDAccessLevel).Value.Value() == byte(3), "TX fire_01 is not writable")
 		for _, v := range []any{uint32(7), uint32(7), uint32(256), "7"} {
 			response, e := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: inputNode, AttributeID: ua.AttributeIDValue,
 				Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(v)}}}})
@@ -117,11 +121,32 @@ func main() {
 		}
 		must(read(inputNode, ua.AttributeIDValue).Value.Value() == uint32(7), "TX readback")
 		must(json.Unmarshal([]byte(read(statusNode, ua.AttributeIDValue).Value.Value().(string)), &status) == nil && status["snapshot_fresh"] == false, "partial input must not be transmitted")
-		for _, v := range []any{uint32(2), uint32(0), uint32(9), "2"} {
-			response, e := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: fireInput, AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(v)}}}})
-			must(e == nil && len(response.Results) == 1 && (response.Results[0] == ua.StatusOK) == (v == uint32(2)), "enum write: %v %v %v", v, response, e)
+		for _, tc := range []struct {
+			v    any
+			want bool
+		}{
+			{uint32(0), true},
+			{uint32(10), true},
+			{uint32(255), true},
+			{uint32(256), false},
+			{"10", false},
+		} {
+			response, e := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: fireInput, AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(tc.v)}}}})
+			must(e == nil && len(response.Results) == 1 && (response.Results[0] == ua.StatusOK) == tc.want, "fire write: %v %v %v", tc.v, response, e)
 		}
-		must(read(fireInput, ua.AttributeIDValue).Value.Value() == uint32(2), "invalid enum changed last accepted value")
+		must(read(fireInput, ua.AttributeIDValue).Value.Value() == uint32(255), "invalid fire write changed last accepted value")
+		for _, tc := range []struct {
+			v    any
+			want bool
+		}{
+			{uint32(0x85000600), true},
+			{uint32(0xC8000700), true},
+			{"85000600", false},
+		} {
+			response, e := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: fireExtraInput, AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(tc.v)}}}})
+			must(e == nil && len(response.Results) == 1 && (response.Results[0] == ua.StatusOK) == tc.want, "fire_01 write: %v %v %v", tc.v, response, e)
+		}
+		must(read(fireExtraInput, ua.AttributeIDValue).Value.Value() == uint32(0xC8000700), "invalid fire_01 write changed last accepted value")
 		// A complete raw diagnostic snapshot enters atomic mode. Test after
 		// individual writes; later field writes must then be rejected.
 		must(json.Unmarshal([]byte(read(statusNode, ua.AttributeIDValue).Value.Value().(string)), &status) == nil, "current revision")
@@ -132,8 +157,16 @@ func main() {
 			var result map[string]any
 			must(json.Unmarshal([]byte(response.OutputArguments[0].Value().(string)), &result) == nil && result["ok"] == (attempt == 0), "snapshot CAS")
 		}
-		response, e := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: fireInput, AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(uint32(1))}}}})
-		must(e == nil && response.Results[0] != ua.StatusOK, "atomic mode permitted mixed field write")
+		for _, target := range []*ua.NodeID{fireInput, fireExtraInput} {
+			response, e := client.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: target, AttributeID: ua.AttributeIDValue, Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(uint32(1))}}}})
+			must(e == nil && response.Results[0] != ua.StatusOK, "atomic mode permitted mixed field write")
+		}
+		fireExtraRx := ua.NewStringNodeID(business, "DATA.Buildings.91UBH.Fire_01")
+		must(read(fireExtraRx, ua.AttributeIDDataType).Value.Value().(*ua.NodeID).IntID() == id.UInt32, "wrong rx fire_01 type")
+		must(read(fireExtraRx, ua.AttributeIDValueRank).Value.Value() == int32(-1), "rx fire_01 not scalar")
+		must(read(fireExtraRx, ua.AttributeIDAccessLevel).Value.Value() == byte(1), "rx fire_01 not read-only")
+		rxExtraDesc := read(fireExtraRx, ua.AttributeIDDescription)
+		must(rxExtraDesc.Status == ua.StatusOK && rxExtraDesc.Value != nil, "rx fire_01 description missing")
 	}
 	must(read(node, ua.AttributeIDDataType).Value.Value().(*ua.NodeID).IntID() == expectedType, "wrong type")
 	must(read(node, ua.AttributeIDValueRank).Value.Value() == int32(-1), "not scalar")
@@ -150,12 +183,20 @@ func main() {
 	sub, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 100 * time.Millisecond}, updates)
 	must(err == nil, "subscribe: %v", err)
 	defer sub.Cancel(context.Background())
-	monitored, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, opcua.NewMonitoredItemCreateRequestWithDefaults(node, ua.AttributeIDValue, 1))
-	must(err == nil && monitored != nil && len(monitored.Results) == 1 && monitored.Results[0].StatusCode == ua.StatusOK, "monitor: %v", err)
+	monItems := []*ua.MonitoredItemCreateRequest{opcua.NewMonitoredItemCreateRequestWithDefaults(node, ua.AttributeIDValue, 1)}
+	if mode == "report" {
+		monItems = append(monItems, opcua.NewMonitoredItemCreateRequestWithDefaults(ua.NewStringNodeID(business, "DATA.Buildings.91UBH.Fire_01"), ua.AttributeIDValue, 2))
+	}
+	monitored, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, monItems...)
+	must(err == nil && monitored != nil && len(monitored.Results) == len(monItems), "monitor: %v", err)
+	for _, r := range monitored.Results {
+		must(r.StatusCode == ua.StatusOK, "monitor status: %v", r.StatusCode)
+	}
 	seenGood, seenBad, complete := false, false, false
+	seenExtraGood, seenExtraBad := mode != "report", mode != "report"
 	var sourceTime time.Time
 	notifications := 0
-	for !complete {
+	for !(complete && seenExtraGood && seenExtraBad) {
 		select {
 		case <-ctx.Done():
 			panic("notification sequence timed out")
@@ -168,14 +209,28 @@ func main() {
 			for _, item := range change.MonitoredItems {
 				value := item.Value
 				if mode == "report" {
-					fmt.Fprintf(os.Stderr, "notification status=%s value=%v source=%s\n", value.Status, value.Value.Value(), value.SourceTimestamp)
+					fmt.Fprintf(os.Stderr, "notification handle=%d status=%s value=%v source=%s\n", item.ClientHandle, value.Status, value.Value.Value(), value.SourceTimestamp)
 				}
 				notifications++
+				if item.ClientHandle == 2 {
+					expectedExtra := uint32(0)
+					if value.Status == ua.StatusOK {
+						expectedExtra = uint32(0xC8000700)
+					}
+					must(value.Value.Value() == expectedExtra && !value.ServerTimestamp.IsZero(), "wrong fire_01 value/server timestamp: %+v", value)
+					if value.Status == ua.StatusOK {
+						must(!value.SourceTimestamp.IsZero(), "good fire_01 response lost source timestamp")
+						seenExtraGood = true
+					} else if value.Status == ua.StatusBadNoCommunication && seenExtraGood {
+						seenExtraBad = true
+					}
+					continue
+				}
 				expectedValue := any(float64(0))
 				if mode == "report" {
 					expectedValue = uint32(0)
 					if value.Status == ua.StatusOK {
-						expectedValue = uint32(3)
+						expectedValue = uint32(1)
 					}
 				}
 				must(value.Value.Value() == expectedValue && !value.ServerTimestamp.IsZero(), "wrong value/server timestamp")

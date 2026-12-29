@@ -645,4 +645,22 @@ mod tests {
             false,
         ));
     }
+
+    #[test]
+    fn logging_config_tolerates_legacy_unknown_fields() {
+        let parsed: LoggingFileConfig = toml::from_str(
+            r#"
+[logging]
+level = "debug"
+legacy_flag = true
+
+[logging.http_push]
+enabled = false
+flush_interval_ms = 500
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.logging.level, "debug");
+        assert!(!parsed.logging.http_push.enabled);
+    }
 }

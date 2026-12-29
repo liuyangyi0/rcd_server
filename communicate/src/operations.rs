@@ -16,6 +16,9 @@ use std::{
 };
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONFIG_FILE_BYTES: usize = config::MAX_CONFIG_BYTES as usize;
+const MAX_POINTS_FILE_BYTES: usize = config::MAX_POINTS_BYTES as usize;
+const MAX_BACKUPS_PER_FILE: usize = 30;
 pub const URI: &str = "urn:SerialServer:operations";
 
 #[derive(Debug, Serialize, thiserror::Error)]
@@ -42,6 +45,11 @@ impl From<io::Error> for Error {
             },
             error.to_string(),
         )
+    }
+}
+impl From<crate::maintenance::MaintenanceError> for Error {
+    fn from(error: crate::maintenance::MaintenanceError) -> Self {
+        Self::new(error.code, error.message)
     }
 }
 type Result<T> = std::result::Result<T, Error>;
@@ -78,7 +86,7 @@ fn regular(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn read(path: &Path) -> Result<String> {
+fn read_bounded(path: &Path, max_bytes: usize, limit_message: &str) -> Result<String> {
     regular(path)?;
     if path.canonicalize()?.parent() != path.parent() {
         return Err(Error::new("invalid_request", "配置目录发生替换"));
@@ -87,11 +95,11 @@ fn read(path: &Path) -> Result<String> {
     let file = File::open(path)?;
     let opened = file.metadata()?;
     let mut value = String::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_string(&mut value)?;
+    file.take(max_bytes as u64 + 1).read_to_string(&mut value)?;
     regular(path)?;
     let after = fs::symlink_metadata(path)?;
-    if value.len() > MAX_BYTES {
-        return Err(Error::new("too_large", "配置文件最大 2 MiB"));
+    if value.len() > max_bytes {
+        return Err(Error::new("too_large", limit_message));
     }
     #[cfg(unix)]
     {
@@ -111,6 +119,9 @@ fn read(path: &Path) -> Result<String> {
         return Err(Error::new("conflict", "读取期间配置已变化"));
     }
     Ok(value)
+}
+fn read_web(path: &Path) -> Result<String> {
+    read_bounded(path, MAX_BYTES, "配置文件最大 2 MiB")
 }
 fn directory(path: &Path) -> Result<PathBuf> {
     fs::create_dir_all(path)?;
@@ -249,45 +260,39 @@ impl Operations {
         match request["action"].as_str() {
             Some("maintenance_identity") => return Ok(self.1.identity()),
             Some("maintenance_status") => return Ok(self.1.snapshot()),
-            Some("enter_maintenance") => {
-                return self
-                    .1
-                    .change(request, true)
-                    .map_err(|e| Error::new("busy", e))
-            }
-            Some("leave_maintenance") => {
-                return self
-                    .1
-                    .change(request, false)
-                    .map_err(|e| Error::new("conflict", e))
-            }
+            Some("enter_maintenance") => return self.1.change(request, true).map_err(Into::into),
+            Some("leave_maintenance") => return self.1.change(request, false).map_err(Into::into),
             Some("validate_maintenance_configs") => {
-                self.1
-                    .check_owner(request)
-                    .map_err(|e| Error::new("conflict", e))?;
+                self.1.check_owner(request)?;
                 let expected = request["expected_config_revisions"]
                     .as_object()
                     .filter(|v| !v.is_empty() && v.len() <= 3)
                     .ok_or_else(|| Error::new("invalid_request", "需要保存后的配置版本"))?;
-                let repo = self
-                    .0
-                    .lock()
-                    .map_err(|_| Error::new("unavailable", "配置锁不可用"))?;
-                // A durable pending intent can change the files during startup.
-                // Never approve today's hash while recovery will load another set.
-                ensure_configuration_complete(&repo.files["config.toml"])?;
-                for (name, revision) in expected {
-                    if !repo.files.contains_key(name.as_str()) && name != config_set::NAME {
-                        return Err(Error::new("invalid_request", "未公布的配置文件"));
+                {
+                    let repo = self
+                        .0
+                        .lock()
+                        .map_err(|_| Error::new("unavailable", "配置锁不可用"))?;
+                    // A durable pending intent can change the files during startup.
+                    // Never approve today's hash while recovery will load another set.
+                    ensure_configuration_complete(&repo.files["config.toml"])?;
+                    let contents = repo.contents()?;
+                    for (name, revision) in expected {
+                        let actual = match name.as_str() {
+                            "config.toml" => digest(contents.config_toml.as_bytes()),
+                            "points.csv" => digest(contents.points_csv.as_bytes()),
+                            config_set::NAME => digest(contents.render()?.as_bytes()),
+                            _ => return Err(Error::new("invalid_request", "未公布的配置文件")),
+                        };
+                        if revision.as_str() != Some(actual.as_str()) {
+                            return Err(Error::new("conflict", "保存后配置已变化，未重启程序"));
+                        }
                     }
-                    if revision.as_str() != Some(digest(repo.current(name)?.as_bytes()).as_str()) {
-                        return Err(Error::new("conflict", "保存后配置已变化，未重启程序"));
-                    }
+                    config::parse(&contents.config_toml, &contents.points_csv)
+                        .and_then(|c| repo.validate_bindings(&c.config))
+                        .map_err(|e| Error::new("invalid_request", e.to_string()))?;
                 }
-                let set = config_set::Contents::parse(&repo.current(config_set::NAME)?)?;
-                config::parse(&set.config_toml, &set.points_csv)
-                    .and_then(|c| repo.validate_bindings(&c.config))
-                    .map_err(|e| Error::new("invalid_request", e.to_string()))?;
+                self.1.check_owner(request)?;
                 return Ok(self.1.snapshot());
             }
             _ => {}
@@ -358,7 +363,7 @@ impl Operations {
                 .and_then(Value::as_str)
                 .is_some_and(|v| !v.is_empty() && v != store.diagnostics.generation)
             {
-                return Err(Error::new("unavailable", "通信程序已重启，请刷新状态"));
+                return Err(Error::new("conflict", "通信程序已重启，请刷新状态"));
             }
             let query = request.get("query").and_then(Value::as_str).unwrap_or("");
             if query.len() > 256 {
@@ -393,17 +398,36 @@ impl Operations {
 }
 
 impl Repository {
+    fn read_internal_file(&self, name: &str) -> Result<String> {
+        let path = self
+            .files
+            .get(name)
+            .ok_or_else(|| Error::new("not_found", "只能访问公布的配置文件"))?;
+        match name {
+            "config.toml" => read_bounded(path, MAX_CONFIG_FILE_BYTES, "主配置最大 1 MiB"),
+            "points.csv" => read_bounded(path, MAX_POINTS_FILE_BYTES, "点表最大 8 MiB"),
+            _ => read_web(path),
+        }
+    }
     fn contents(&self) -> Result<config_set::Contents> {
         Ok(config_set::Contents {
-            config_toml: read(&self.files["config.toml"])?,
-            points_csv: read(&self.files["points.csv"])?,
+            config_toml: self.read_internal_file("config.toml")?,
+            points_csv: self.read_internal_file("points.csv")?,
         })
     }
     fn current(&self, name: &str) -> Result<String> {
         if name == config_set::NAME {
-            self.contents()?.render()
+            let rendered = self.contents()?.render()?;
+            if rendered.len() > MAX_BYTES {
+                return Err(Error::new("too_large", "成套配置最大 2 MiB"));
+            }
+            Ok(rendered)
         } else {
-            read(&self.files[name])
+            let path = self
+                .files
+                .get(name)
+                .ok_or_else(|| Error::new("not_found", "只能访问公布的配置文件"))?;
+            read_web(path)
         }
     }
     fn metadata(&self, name: &str, content: &str) -> Value {
@@ -414,6 +438,61 @@ impl Repository {
     fn backup_dir(&self, name: &str) -> Result<PathBuf> {
         directory(&self.backups.join(name))
     }
+    fn prune_backups(&self, name: &str, keep: usize, protect_id: &str) {
+        let Ok(dir) = self.backup_dir(name) else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            if id == protect_id {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            candidates.push((modified, id, entry.path()));
+        }
+        let protected_present = !protect_id.is_empty()
+            && fs::symlink_metadata(dir.join(protect_id)).is_ok_and(|m| m.file_type().is_file());
+        let keep_others = if protected_present {
+            keep.saturating_sub(1)
+        } else {
+            keep
+        };
+        if candidates.len() <= keep_others {
+            return;
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut removed = false;
+        for (_, _, path) in candidates.into_iter().skip(keep_others) {
+            match fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(error) => {
+                    log::warn!("failed to prune old config backup {}: {error}", path.display());
+                }
+            }
+        }
+        if !removed {
+            return;
+        }
+        if let Err(error) = sync_dir(&dir) {
+            log::warn!(
+                "failed to sync backup directory {}: {error}",
+                dir.display()
+            );
+        }
+    }
     fn document(&self, name: &str, backup: Option<&str>) -> Result<Value> {
         let current = self.current(name)?;
         let mut result = self.metadata(name, &current);
@@ -422,7 +501,7 @@ impl Repository {
             if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(Error::new("invalid_request", "无效备份编号"));
             }
-            let bytes = read(&dir.join(id))?;
+            let bytes = read_web(&dir.join(id))?;
             if digest(bytes.as_bytes()) != id {
                 return Err(Error::new("invalid_request", "备份摘要不符"));
             }
@@ -466,7 +545,7 @@ impl Repository {
         } else {
             "config.toml"
         };
-        let other = read(&self.files[other_name])?;
+        let other = self.read_internal_file(other_name)?;
         let (config_text, points_text) = if name == "config.toml" {
             (content, other.as_str())
         } else {
@@ -504,15 +583,33 @@ impl Repository {
         ensure_configuration_complete(&self.files["config.toml"])?;
         let action = text(request, "action")?;
         if action == "list_configs" {
+            let contents = self.contents()?;
             let mut items = Vec::new();
-            for (name, path) in &self.files {
-                items.push(self.metadata(name, &read(path)?));
+            let mut readonly_items = Vec::new();
+            for (name, content) in [
+                ("config.toml", contents.config_toml.as_str()),
+                ("points.csv", contents.points_csv.as_str()),
+            ] {
+                let mut entry = self.metadata(name, content);
+                if content.len() <= MAX_BYTES {
+                    items.push(entry);
+                } else {
+                    entry["readonly"] = json!(true);
+                    entry["reason"] = json!("exceeds_web_limit");
+                    readonly_items.push(entry);
+                }
             }
-            let set = self.current(config_set::NAME)?;
-            if set.len() <= MAX_BYTES {
-                items.push(self.metadata(config_set::NAME, &set));
+            if contents.config_toml.len() <= MAX_BYTES && contents.points_csv.len() <= MAX_BYTES {
+                let set = contents.render()?;
+                if set.len() <= MAX_BYTES {
+                    items.push(self.metadata(config_set::NAME, &set));
+                }
             }
-            return Ok(json!({"items":items}));
+            let mut response = json!({"items": items});
+            if !readonly_items.is_empty() {
+                response["readonly_items"] = json!(readonly_items);
+            }
+            return Ok(response);
         }
         let name = text(request, "name")?;
         if name == config_set::NAME {
@@ -565,7 +662,7 @@ impl Repository {
                     .parent()
                     .ok_or_else(|| Error::new("invalid_request", "配置路径无效"))?;
                 let _lock = write_lock(&self.backups)?;
-                let old = read(&path)?;
+                let old = read_web(&path)?;
                 if digest(old.as_bytes()) != expected {
                     return Err(Error::new("conflict", "配置版本已变化，请核对最新文件"));
                 }
@@ -574,7 +671,7 @@ impl Repository {
                 } else {
                     "config.toml"
                 };
-                let sibling_before = read(&self.files[sibling])?;
+                let sibling_before = self.read_internal_file(sibling)?;
                 if self.validate(name, content)?["valid"] != true {
                     return Err(Error::new(
                         "invalid_request",
@@ -586,7 +683,7 @@ impl Repository {
                 }
                 let backup_path = self.backup_dir(name)?.join(expected);
                 if backup_path.exists() {
-                    if read(&backup_path)? != old {
+                    if read_web(&backup_path)? != old {
                         return Err(Error::new("conflict", "已有备份内容不符"));
                     }
                 } else {
@@ -605,11 +702,12 @@ impl Repository {
                     .set_permissions(fs::metadata(&path)?.permissions())?;
                 temporary.write_all(content.as_bytes())?;
                 temporary.as_file().sync_all()?;
-                if read(&path)? != old || read(&self.files[sibling])? != sibling_before {
+                if read_web(&path)? != old || self.read_internal_file(sibling)? != sibling_before {
                     return Err(Error::new("conflict", "保存期间配置集被外部修改"));
                 }
                 temporary.persist(&path).map_err(|e| Error::from(e.error))?;
                 sync_dir(parent)?;
+                self.prune_backups(name, MAX_BACKUPS_PER_FILE, expected);
                 self.document(name, None)
             }
             _ => Err(Error::new("unsupported", "未提供此运维功能")),
@@ -620,6 +718,9 @@ impl Repository {
         ensure_configuration_complete(&self.files["config.toml"])?;
         let before = self.contents()?;
         let old = before.render()?;
+        if old.len() > MAX_BYTES {
+            return Err(Error::new("too_large", "成套配置最大 2 MiB"));
+        }
         if digest(old.as_bytes()) != expected {
             return Err(Error::new(
                 "conflict",
@@ -641,7 +742,7 @@ impl Repository {
         }
         let backup = self.backup_dir(config_set::NAME)?.join(expected);
         if backup.exists() {
-            if read(&backup)? != old {
+            if read_web(&backup)? != old {
                 return Err(Error::new("conflict", "已有成套备份内容不符"));
             }
         } else {
@@ -661,6 +762,7 @@ impl Repository {
             before,
             after,
         )?;
+        self.prune_backups(config_set::NAME, MAX_BACKUPS_PER_FILE, expected);
         self.set_receipt(content)
     }
     fn set_receipt(&self, submitted: &str) -> Result<Value> {
@@ -890,5 +992,228 @@ mod tests {
         assert!(ops
             .execute(&json!({"action":"read_config","name":"config.toml"}))
             .is_err());
+    }
+
+    fn large_points_csv(rows: usize) -> String {
+        use std::fmt::Write as _;
+        let desc = "d".repeat(900);
+        let mut csv = String::from("name,task_id,data_type,description\n");
+        for i in 0..rows {
+            let _ = writeln!(csv, "P_{i:05},example-task,UInt32,{desc}");
+        }
+        csv
+    }
+
+    #[test]
+    fn large_points_csv_allows_listing_config_editing_and_maintenance_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_text = include_str!("../examples/config.toml");
+        let points_text = large_points_csv(2500);
+        assert!(points_text.len() > MAX_BYTES);
+        assert!(points_text.len() <= MAX_POINTS_FILE_BYTES);
+        fs::write(dir.path().join("config.toml"), config_text).unwrap();
+        fs::write(dir.path().join("points.csv"), &points_text).unwrap();
+        let loaded = config::load(&dir.path().join("config.toml")).unwrap();
+        let ops = Operations::open(
+            &dir.path().join("config.toml"),
+            &dir.path().join("state"),
+            &loaded,
+        )
+        .unwrap();
+
+        let listed = ops.execute(&json!({"action":"list_configs"})).unwrap();
+        let items = listed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "config.toml");
+        let readonly = listed["readonly_items"].as_array().unwrap();
+        assert_eq!(readonly.len(), 1);
+        assert_eq!(readonly[0]["name"], "points.csv");
+        assert_eq!(readonly[0]["readonly"], true);
+
+        assert_eq!(
+            ops.execute(&json!({"action":"read_config","name":"points.csv"}))
+                .unwrap_err()
+                .code,
+            "too_large"
+        );
+        assert_eq!(
+            ops.execute(&json!({"action":"read_config","name":config_set::NAME}))
+                .unwrap_err()
+                .code,
+            "too_large"
+        );
+
+        let initial = ops
+            .execute(&json!({"action":"read_config","name":"config.toml"}))
+            .unwrap();
+        let updated = format!("{}\n# edited with large points\n", initial["content"].as_str().unwrap());
+        assert_eq!(
+            ops.execute(&json!({"action":"validate_config","name":"config.toml","content":updated}))
+                .unwrap()["valid"],
+            true
+        );
+        let saved = ops
+            .execute(&json!({"action":"write_config","name":"config.toml","content":updated,"expected_revision":initial["revision"]}))
+            .unwrap();
+        assert_eq!(saved["restart_required"], true);
+
+        let identity = ops
+            .execute(&json!({"action":"maintenance_identity"}))
+            .unwrap();
+        let mut req = json!({
+            "schema_version": 1,
+            "action": "enter_maintenance",
+            "expected_gateway_instance_id": identity["gateway_instance_id"],
+            "expected_boot_id": identity["boot_id"],
+            "deployment_id": "large-points-test",
+            "fencing_token": "1"
+        });
+        ops.execute(&req).unwrap();
+        req["action"] = json!("validate_maintenance_configs");
+        req["expected_config_revisions"] = json!({"config.toml": saved["revision"]});
+        ops.execute(&req).unwrap();
+    }
+
+    #[test]
+    fn combined_configs_over_web_limit_still_pass_maintenance_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_text = format!(
+            "{}\n#{}\n",
+            include_str!("../examples/config.toml"),
+            "c".repeat(200_000)
+        );
+        let points_text = large_points_csv(2100);
+        assert!(config_text.len() <= MAX_CONFIG_FILE_BYTES);
+        assert!(points_text.len() <= MAX_BYTES);
+        assert!(config_text.len() + points_text.len() > MAX_BYTES);
+        fs::write(dir.path().join("config.toml"), &config_text).unwrap();
+        fs::write(dir.path().join("points.csv"), &points_text).unwrap();
+        let loaded = config::load(&dir.path().join("config.toml")).unwrap();
+        let ops = Operations::open(
+            &dir.path().join("config.toml"),
+            &dir.path().join("state"),
+            &loaded,
+        )
+        .unwrap();
+
+        let listed = ops.execute(&json!({"action":"list_configs"})).unwrap();
+        let names: Vec<_> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["config.toml", "points.csv"]);
+        assert_eq!(
+            ops.execute(&json!({"action":"read_config","name":config_set::NAME}))
+                .unwrap_err()
+                .code,
+            "too_large"
+        );
+
+        let identity = ops
+            .execute(&json!({"action":"maintenance_identity"}))
+            .unwrap();
+        let mut req = json!({
+            "schema_version": 1,
+            "action": "enter_maintenance",
+            "expected_gateway_instance_id": identity["gateway_instance_id"],
+            "expected_boot_id": identity["boot_id"],
+            "deployment_id": "combined-limit-test",
+            "fencing_token": "1"
+        });
+        ops.execute(&req).unwrap();
+        req["action"] = json!("validate_maintenance_configs");
+        req["expected_config_revisions"] = json!({
+            "config.toml": digest(config_text.as_bytes()),
+            "points.csv": digest(points_text.as_bytes())
+        });
+        ops.execute(&req).unwrap();
+    }
+
+    #[test]
+    fn operations_maps_maintenance_error_codes_accurately() {
+        let (dir, ops) = fixture();
+        let identity = ops
+            .execute(&json!({"action":"maintenance_identity"}))
+            .unwrap();
+        let unsupported_schema = json!({
+            "schema_version": 2,
+            "action": "enter_maintenance",
+            "expected_gateway_instance_id": identity["gateway_instance_id"],
+            "expected_boot_id": identity["boot_id"],
+            "deployment_id": "op-test",
+            "fencing_token": "1"
+        });
+        assert_eq!(
+            ops.execute(&unsupported_schema).unwrap_err().code,
+            "invalid_request"
+        );
+
+        let state_file = dir.path().join("state").join("maintenance.json");
+        fs::remove_file(&state_file).unwrap();
+        fs::create_dir(&state_file).unwrap();
+        let enter = json!({
+            "schema_version": 1,
+            "action": "enter_maintenance",
+            "expected_gateway_instance_id": identity["gateway_instance_id"],
+            "expected_boot_id": identity["boot_id"],
+            "deployment_id": "op-test",
+            "fencing_token": "1"
+        });
+        assert_eq!(
+            ops.execute(&enter).unwrap_err().code,
+            "persistence_failed"
+        );
+        let mut other_owner = enter.clone();
+        other_owner["deployment_id"] = json!("other-owner");
+        assert_eq!(ops.execute(&other_owner).unwrap_err().code, "conflict");
+
+        fs::remove_dir(&state_file).unwrap();
+        ops.execute(&enter).unwrap();
+        let mut leave = enter.clone();
+        leave["action"] = json!("leave_maintenance");
+        ops.execute(&leave).unwrap();
+    }
+
+    #[test]
+    fn backup_retention_prunes_old_files_after_save() {
+        let (dir, ops) = fixture();
+        let mut current = ops
+            .execute(&json!({"action":"read_config","name":"config.toml"}))
+            .unwrap();
+        let base = current["content"].as_str().unwrap().to_owned();
+        let mut last_expected = String::new();
+        for i in 0..(MAX_BACKUPS_PER_FILE + 5) {
+            let expected = current["revision"].as_str().unwrap().to_owned();
+            let draft = format!("{base}\n# save-{i}\n");
+            current = ops
+                .execute(&json!({
+                    "action": "write_config",
+                    "name": "config.toml",
+                    "content": draft,
+                    "expected_revision": expected
+                }))
+                .unwrap();
+            last_expected = expected;
+        }
+        let backup_dir = dir
+            .path()
+            .join("state")
+            .join("config-backups")
+            .join("config.toml");
+        let count = fs::read_dir(&backup_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
+            .count();
+        assert_eq!(count, MAX_BACKUPS_PER_FILE);
+        assert!(ops
+            .execute(&json!({
+                "action": "read_config",
+                "name": "config.toml",
+                "backup_id": last_expected
+            }))
+            .is_ok());
     }
 }

@@ -204,7 +204,28 @@ fn bad_quality_payload_is_zero_and_other_tasks_are_unchanged() {
     let mut bad = update("OTHER", Value::UInt32(99));
     bad.quality = Quality::Configuration;
     store.publish("other", &[bad], Utc::now()).unwrap();
-    assert_eq!(store.sample("OTHER").unwrap().value, Value::UInt32(0));
+    let initial_bad = store.sample("OTHER").unwrap();
+    assert_eq!(initial_bad.value, Value::UInt32(0));
+    assert_eq!(initial_bad.source_timestamp, None);
+
+    let good_at = Utc::now();
+    store
+        .publish("other", &[update("OTHER", Value::UInt32(7))], good_at)
+        .unwrap();
+    let mut later_bad = update("OTHER", Value::UInt32(88));
+    later_bad.quality = Quality::Configuration;
+    store
+        .publish(
+            "other",
+            &[later_bad],
+            good_at + chrono::Duration::seconds(10),
+        )
+        .unwrap();
+    let preserved = store.sample("OTHER").unwrap();
+    assert_eq!(preserved.value, Value::UInt32(0));
+    assert_eq!(preserved.quality, Quality::Configuration);
+    assert_eq!(preserved.source_timestamp, Some(good_at));
+
     store
         .fail("example-task", Quality::NoCommunication, "timeout")
         .unwrap();

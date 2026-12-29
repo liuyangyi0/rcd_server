@@ -39,39 +39,50 @@ pub(super) fn read_before_deadline(
 }
 
 /// 在统一截止时间内写完一段数据，避免 `write_all` 的逐次超时被零星写入反复续期。
+/// 返回 `Ok(total_written)` 或 `Err((bytes_written, error))`，其中 `bytes_written > 0`
+/// 表示已有字节写入物理串口线。
 pub(super) fn write_all_before_deadline(
     port: &mut dyn SerialPort,
     mut data: &[u8],
     deadline: Instant,
-) -> io::Result<()> {
+) -> Result<usize, (usize, io::Error)> {
+    let mut total_written = 0usize;
     while !data.is_empty() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "serial write deadline elapsed",
+            return Err((
+                total_written,
+                io::Error::new(ErrorKind::TimedOut, "serial write deadline elapsed"),
             ));
         }
 
         let original_timeout = port.timeout();
-        port.set_timeout(remaining).map_err(serial_error_to_io)?;
+        if let Err(error) = port.set_timeout(remaining).map_err(serial_error_to_io) {
+            return Err((total_written, error));
+        }
         let result = port.write(data);
         let restore_result = port
             .set_timeout(original_timeout)
             .map_err(serial_error_to_io);
         let written = match (result, restore_result) {
-            (_, Err(error)) => return Err(error),
-            (result, Ok(())) => result?,
+            (Ok(n), Err(error)) => {
+                total_written = total_written.saturating_add(n);
+                return Err((total_written, error));
+            }
+            (Err(_), Err(error)) => return Err((total_written, error)),
+            (Err(error), Ok(())) => return Err((total_written, error)),
+            (Ok(n), Ok(())) => n,
         };
         if written == 0 {
-            return Err(io::Error::new(
-                ErrorKind::WriteZero,
-                "serial write returned zero bytes",
+            return Err((
+                total_written,
+                io::Error::new(ErrorKind::WriteZero, "serial write returned zero bytes"),
             ));
         }
+        total_written = total_written.saturating_add(written);
         data = &data[written..];
     }
-    Ok(())
+    Ok(total_written)
 }
 
 pub(super) fn wire_duration(byte_count: usize, baud_rate: u32) -> Duration {

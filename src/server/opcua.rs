@@ -60,7 +60,7 @@ use super::topology::{
 use crate::broadcast::Broadcaster;
 use crate::calc_engine::config::{normalize_data_type, CalcDataType};
 use crate::calc_engine::engine::CalcEngine;
-use crate::calc_engine::runner::CalcRunner;
+use crate::calc_engine::runner::{CalcQuality, CalcRunner};
 use crate::model::command::CommandDeadline;
 use crate::model::{
     get_sum, Command, CommandAckStatus, CommandAckUpdate, CommandType, DeviceStatus, SendData,
@@ -288,23 +288,25 @@ fn collect_device_updates<'a>(
     }
 }
 
+fn calc_quality_status(quality: CalcQuality) -> StatusCode {
+    match quality {
+        CalcQuality::Good => StatusCode::Good,
+        CalcQuality::WaitingForInitialData => StatusCode::BadWaitingForInitialData,
+        CalcQuality::NoCommunication => StatusCode::BadNoCommunication,
+    }
+}
+
 fn collect_calc_updates<'a>(
-    calc_results: Vec<(String, Value, bool)>,
+    calc_results: Vec<(String, Value, CalcQuality)>,
     kks_node_map: &'a HashMap<String, NodeId>,
     updates: &mut Vec<OpcuaValueUpdate<'a>>,
-    unavailable_status: StatusCode,
 ) {
-    for (kks_calc, val, valid) in calc_results {
+    for (kks_calc, val, quality) in calc_results {
         if let Some(node_id) = kks_node_map.get(&kks_calc) {
-            let status = if valid {
-                StatusCode::Good
-            } else {
-                unavailable_status
-            };
             updates.push((
                 node_id,
                 None,
-                pushed_data_value(value_to_variant(&val), status),
+                pushed_data_value(value_to_variant(&val), calc_quality_status(quality)),
             ));
         }
     }
@@ -322,12 +324,7 @@ fn build_incremental_updates<'a>(
         &mut updates,
         StatusCode::BadNoCommunication,
     );
-    collect_calc_updates(
-        calc_runner.on_update_with_quality(status),
-        kks_node_map,
-        &mut updates,
-        StatusCode::BadNoCommunication,
-    );
+    collect_calc_updates(calc_runner.on_update_delta(status), kks_node_map, &mut updates);
     updates
 }
 
@@ -388,16 +385,10 @@ fn build_initial_sync_updates<'a>(
         collect_device_updates(status, kks_node_map, &mut updates, unavailable_status);
     }
 
-    let calc_unavailable_status = if cached_keys.len() < statuses.len() {
-        StatusCode::BadWaitingForInitialData
-    } else {
-        StatusCode::BadNoCommunication
-    };
     collect_calc_updates(
-        calc_runner.rebuild_from_statuses_with_quality(statuses),
+        calc_runner.rebuild_from_initial_statuses(statuses, cached_keys),
         kks_node_map,
         &mut updates,
-        calc_unavailable_status,
     );
     updates
 }
@@ -800,6 +791,8 @@ pub async fn run_opcua_server(
     let command_tracker = operations.command_tracker();
     let nm_command_operations = operations_manager.clone();
 
+    let command_revision_id = NodeId::new(operations_ns, "Operations/CommandRevision");
+    let mut last_command_revision = command_tracker.revision();
     let task_ack = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -831,18 +824,24 @@ pub async fn run_opcua_server(
                     &send_node_ids,
                 );
             }
-            let command_revision_id = NodeId::new(operations_ns, "Operations/CommandRevision");
-            let _ = nm_command_operations.set_values(
-                &subs_ack,
-                std::iter::once((
-                    &command_revision_id,
-                    None,
-                    pushed_data_value(
-                        Variant::String(command_tracker.revision().into()),
-                        StatusCode::Good,
-                    ),
-                )),
-            );
+            let current_command_revision = command_tracker.revision();
+            if current_command_revision != last_command_revision
+                && nm_command_operations
+                    .set_values(
+                        &subs_ack,
+                        std::iter::once((
+                            &command_revision_id,
+                            None,
+                            pushed_data_value(
+                                Variant::String(current_command_revision.clone().into()),
+                                StatusCode::Good,
+                            ),
+                        )),
+                    )
+                    .is_ok()
+            {
+                last_command_revision = current_command_revision;
+            }
         }
     });
 
@@ -2129,14 +2128,19 @@ fn drain_command_ack_updates_with(
     pending_commands: &Arc<Mutex<HashMap<String, PendingCommand>>>,
     mut on_update: impl FnMut(&CommandAckUpdate),
 ) {
-    let mut pending = pending_commands.lock().unwrap_or_else(|e| e.into_inner());
-    for update in local_ack_status_rx
-        .try_iter()
-        .chain(ack_status_rx.try_iter())
-    {
-        if apply_ack_pending_state(&mut pending, &update) {
-            on_update(&update);
-        }
+    // Collect accepted updates under pending_commands lock and release the lock
+    // BEFORE invoking on_update (which acquires OPC UA address_space write lock),
+    // preventing AB-BA deadlock with <COM>_Send write callbacks.
+    let accepted: Vec<CommandAckUpdate> = {
+        let mut pending = pending_commands.lock().unwrap_or_else(|e| e.into_inner());
+        local_ack_status_rx
+            .try_iter()
+            .chain(ack_status_rx.try_iter())
+            .filter(|update| apply_ack_pending_state(&mut pending, update))
+            .collect()
+    };
+    for update in &accepted {
+        on_update(update);
     }
 }
 
@@ -2147,13 +2151,16 @@ fn process_command_ack_update(
     subscriptions: &Arc<SubscriptionCache>,
     send_node_ids: &[(String, NodeId)],
 ) {
-    // Keep ACK identity validation and node update atomic with admission. An
-    // old ACK must never overwrite a newer command after its ID was checked.
-    let mut pending = pending_commands.lock().unwrap_or_else(|e| {
-        warn!("命令 pending 状态锁中毒，恢复: {}", e);
-        e.into_inner()
-    });
-    let should_write = apply_ack_pending_state(&mut pending, &update);
+    // Validate ACK identity and update pending_commands under lock, then release
+    // pending_commands BEFORE writing to OPC UA address_space to avoid AB-BA deadlock.
+    // All write_send_status calls execute serially on the single task_ack task.
+    let should_write = {
+        let mut pending = pending_commands.lock().unwrap_or_else(|e| {
+            warn!("命令 pending 状态锁中毒，恢复: {}", e);
+            e.into_inner()
+        });
+        apply_ack_pending_state(&mut pending, &update)
+    };
 
     if should_write {
         write_send_status(node_manager, subscriptions, send_node_ids, &update);
@@ -3818,5 +3825,97 @@ mod tests {
         );
         let huge_spaces = " ".repeat(MAX_HEX_INPUT_CHARS + 16);
         assert!(build_hex_command(&huge_spaces, "COM1", false, None).is_err());
+    }
+
+    #[test]
+    fn drain_command_ack_updates_releases_pending_lock_before_callback() {
+        let pending_commands = Arc::new(Mutex::new(HashMap::from([(
+            "COM1".to_string(),
+            PendingCommand {
+                ack_id: 7,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )])));
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let (local_tx, local_rx) = mpsc::channel();
+        local_tx
+            .send(CommandAckUpdate {
+                com: "COM1".to_string(),
+                ack_id: Some(7),
+                status: CommandAckStatus::Waiting,
+            })
+            .unwrap();
+        ack_tx
+            .send(CommandAckUpdate {
+                com: "COM1".to_string(),
+                ack_id: Some(7),
+                status: CommandAckStatus::Received,
+            })
+            .unwrap();
+
+        let mut seen = Vec::new();
+        drain_command_ack_updates_with(&ack_rx, &local_rx, &pending_commands, |update| {
+            // Must be able to acquire pending_commands without deadlocking while writing OPC values.
+            assert!(
+                pending_commands.try_lock().is_ok(),
+                "pending_commands lock must be released before OPC UA write callback"
+            );
+            seen.push(update.status);
+        });
+        assert_eq!(seen, vec![CommandAckStatus::Waiting, CommandAckStatus::Received]);
+        assert!(pending_commands.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn incremental_updates_skip_unchanged_calc_and_keep_waiting_quality_for_unpolled_deps() {
+        let port = make_port(
+            "ttyAP0",
+            vec![make_device(11, &["a"]), make_device(12, &["b"])],
+        );
+        let (statuses, cached_keys) = merge_initial_statuses(std::slice::from_ref(&port), vec![]);
+        let engine = Arc::new(make_calc_engine(vec![
+            ("out_a", "uint", "a + 1"),
+            ("out_b", "uint", "b + 1"),
+        ]));
+        let mut runner = CalcRunner::new(engine);
+        let kks_node_map = HashMap::from([
+            ("a".to_string(), NodeId::new(1, "a")),
+            ("b".to_string(), NodeId::new(1, "b")),
+            ("out_a".to_string(), NodeId::new(1, "out_a")),
+            ("out_b".to_string(), NodeId::new(1, "out_b")),
+        ]);
+
+        let initial =
+            build_initial_sync_updates(&statuses, &cached_keys, &kks_node_map, &mut runner);
+        let out_a_init = initial
+            .iter()
+            .find(|(id, _, _)| **id == NodeId::new(1, "out_a"))
+            .unwrap();
+        assert_eq!(
+            out_a_init.2.status,
+            Some(StatusCode::BadWaitingForInitialData)
+        );
+
+        // Device 12 reports its first valid frame: out_b updates to Good, out_a is NOT rewritten as BadNoCommunication!
+        let dev12_ok = DeviceStatus {
+            id: 0,
+            device_id: 12,
+            com: "ttyAP0".to_string(),
+            com_status: true,
+            device_status: true,
+            value: HashMap::from([("b".to_string(), Value::UInt(10))]),
+            raw_data: vec![10],
+        };
+        let inc = build_incremental_updates(&dev12_ok, &kks_node_map, &mut runner);
+        assert!(
+            !inc.iter().any(|(id, _, _)| **id == NodeId::new(1, "out_a")),
+            "unrelated device frame must not rewrite out_a or flip it to BadNoCommunication"
+        );
+        let out_b = inc
+            .iter()
+            .find(|(id, _, _)| **id == NodeId::new(1, "out_b"))
+            .unwrap();
+        assert_eq!(out_b.2.value, Some(Variant::UInt32(11)));
+        assert_eq!(out_b.2.status, Some(StatusCode::Good));
     }
 }

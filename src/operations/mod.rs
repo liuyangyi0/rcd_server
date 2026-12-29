@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ pub const MAX_REQUEST_BYTES: usize = 13 * 1024 * 1024;
 const MAX_STATE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_STATION_STATE_BYTES: u64 = 8 * 1024 * 1024;
 const CONTROL_WAIT: Duration = Duration::from_secs(2);
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OperationError {
@@ -144,6 +146,16 @@ struct State {
     station_saved: StoredStationState,
     ports: BTreeMap<String, PortSnapshot>,
     pending: BTreeMap<String, u64>,
+    next_control_token: u64,
+}
+
+fn allocate_control_token(state: &mut State) -> Result<u64, OperationError> {
+    let token = state
+        .next_control_token
+        .checked_add(1)
+        .ok_or_else(|| OperationError::new("operation_failed", "control token exhausted"))?;
+    state.next_control_token = token;
+    Ok(token)
 }
 
 struct Inner {
@@ -313,6 +325,9 @@ impl Operations {
                     "duplicate operations port",
                 ));
             }
+            configured_station_keys
+                .entry(port.port_number.clone())
+                .or_default();
             let desired = saved
                 .ports
                 .entry(port.port_number.clone())
@@ -431,6 +446,7 @@ impl Operations {
                     station_saved,
                     ports: snapshots,
                     pending: BTreeMap::new(),
+                    next_control_token: 0,
                 }),
                 senders: Mutex::new(HashMap::new()),
                 files: Mutex::new(repository),
@@ -1013,6 +1029,7 @@ impl Operations {
                 )
             })?;
             state.station_saved = next;
+            let control_token = allocate_control_token(&mut state)?;
             let port = state.ports.get_mut(port_id).unwrap();
             port.devices
                 .iter_mut()
@@ -1022,7 +1039,7 @@ impl Operations {
                 .reset_for_configured_type(module_type);
             port.control_pending = true;
             port.last_control_error = None;
-            state.pending.insert(port_id.into(), station_revision);
+            state.pending.insert(port_id.into(), control_token);
             if sender
                 .send(Command {
                     com: port_id.into(),
@@ -1033,7 +1050,7 @@ impl Operations {
                     ack_id: None,
                     expires_at: None,
                     control_receipt: Some(ControlReceipt {
-                        revision: station_revision,
+                        revision: control_token,
                         reply,
                     }),
                     permit: None,
@@ -1093,10 +1110,11 @@ impl Operations {
                 port_id,
                 device_id_text,
             )?;
+            let control_token = allocate_control_token(&mut state)?;
             let port = state.ports.get_mut(port_id).unwrap();
             port.control_pending = true;
             port.last_control_error = None;
-            state.pending.insert(port_id.into(), station_revision);
+            state.pending.insert(port_id.into(), control_token);
             if sender
                 .send(Command {
                     com: port_id.into(),
@@ -1104,7 +1122,7 @@ impl Operations {
                     ack_id: None,
                     expires_at: None,
                     control_receipt: Some(ControlReceipt {
-                        revision: station_revision,
+                        revision: control_token,
                         reply,
                     }),
                     permit: None,
@@ -1406,6 +1424,7 @@ impl Operations {
                 )
             })?;
             state.saved = next;
+            let control_token = allocate_control_token(&mut state)?;
             let port = state.ports.get_mut(port_id).unwrap();
             if let Some(device_id) = device_id {
                 port.devices
@@ -1418,14 +1437,17 @@ impl Operations {
             }
             port.control_pending = true;
             port.last_control_error = None;
-            state.pending.insert(port_id.into(), revision);
+            state.pending.insert(port_id.into(), control_token);
             if sender
                 .send(Command {
                     com: port_id.into(),
                     command,
                     ack_id: None,
                     expires_at: None,
-                    control_receipt: Some(ControlReceipt { revision, reply }),
+                    control_receipt: Some(ControlReceipt {
+                        revision: control_token,
+                        reply,
+                    }),
                     permit: None,
                 })
                 .is_err()
@@ -1868,10 +1890,12 @@ fn persist_state(path: &Path, state: &StoredState) -> io::Result<()> {
             "operations state exceeds size limit",
         ));
     }
+    let nonce = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(
-        ".operations-{}-{}.tmp",
+        ".operations-{}-{}-{}.tmp",
         std::process::id(),
-        state.revision
+        state.revision,
+        nonce
     ));
     let mut file = OpenOptions::new()
         .write(true)
@@ -1905,10 +1929,12 @@ fn persist_station_state(path: &Path, state: &StoredStationState) -> io::Result<
             "station version state exceeds size limit",
         ));
     }
+    let nonce = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(
-        ".station-versions-{}-{}.tmp",
+        ".station-versions-{}-{}-{}.tmp",
         std::process::id(),
-        state.revision
+        state.revision,
+        nonce
     ));
     let mut file = OpenOptions::new()
         .write(true)
@@ -2760,7 +2786,7 @@ mode = "local"
                 read_enabled: false
             })
         ));
-        assert_eq!(command.control_receipt.as_ref().unwrap().revision, 2);
+        assert_eq!(command.control_receipt.as_ref().unwrap().revision, 1);
         let restarted = Operations::new(
             root.path().join("config"),
             root.path().join("logs"),
@@ -2891,6 +2917,62 @@ mode = "local"
     }
 
     #[test]
+    fn cross_domain_control_tokens_do_not_collide_after_worker_panic() {
+        let (_root, operations, ports, rx) = fixture();
+        // Bump saved.revision 1 -> 2 -> 3 so its numeric revision matches the next station_revision ("3").
+        operations
+            .set_control(&stop_read("1"), "set_device_read_enabled", Duration::ZERO)
+            .unwrap();
+        let first = rx.recv().unwrap().control_receipt.unwrap();
+        operations.complete_control(&ports[0].port_number, first.revision, &Ok(()));
+        let mut second = stop_read("2");
+        second["enabled"] = json!(true);
+        operations
+            .set_control(&second, "set_device_read_enabled", Duration::ZERO)
+            .unwrap();
+        let old_acq = rx.recv().unwrap().control_receipt.unwrap();
+        assert_eq!(operations.status()["revision"], "3");
+
+        // Simulate worker panic clearing pending controls while stale receipt remains.
+        operations.fail_pending_controls(&ports[0].port_number, "simulated worker panic");
+
+        // Station control bumps station_saved.revision to "3" (same numeric revision as saved.revision!).
+        let cur_station_rev = operations.status()["station_revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut station_req = set_module("domestic", &cur_station_rev);
+        station_req["expected_revision"] = json!("3");
+        operations
+            .set_device_module_type(&station_req, Duration::ZERO)
+            .unwrap();
+        let new_station = rx.recv().unwrap().control_receipt.unwrap();
+        assert_eq!(operations.status()["station_revision"], "3");
+        assert_ne!(
+            old_acq.revision, new_station.revision,
+            "control tokens across saved and station_saved domains must never collide"
+        );
+        assert!(!operations.control_is_current(&ports[0].port_number, old_acq.revision));
+        assert!(operations.control_is_current(&ports[0].port_number, new_station.revision));
+    }
+
+    #[test]
+    fn persist_state_uses_unique_temp_file_when_stale_tmp_exists() {
+        let (root, operations, _ports, _rx) = fixture();
+        // Pre-create a stale deterministic temp file from an interrupted attempt.
+        fs::write(
+            root.path()
+                .join(format!("config/.operations-{}-2.tmp", std::process::id())),
+            "stale",
+        )
+        .unwrap();
+        operations
+            .set_control(&stop_read("1"), "set_device_read_enabled", Duration::ZERO)
+            .unwrap();
+        assert_eq!(operations.status()["revision"], "2");
+    }
+
+    #[test]
     fn acquisition_failed_persistence_does_not_change_runtime_or_enqueue() {
         let (root, operations, _, rx) = fixture();
         fs::create_dir(root.path().join("config/operations.json")).unwrap();
@@ -2976,5 +3058,122 @@ mode = "local"
         )
         .is_err());
         assert_eq!(fs::read_to_string(outside).unwrap(), contents);
+    }
+
+    #[test]
+    fn acquisition_startup_preserves_operations_file_and_filters_orphans_in_runtime() {
+        let (root, _operations, ports, _rx) = fixture();
+        let path = root.path().join("config/operations.json");
+        let port_id = &ports[0].port_number;
+        assert_eq!(port_id, "TEST-NOT-A-SERIAL-DEVICE");
+        let with_orphans = json!({
+            "schema_version": 1,
+            "revision": "2",
+            "ports": {
+                "TEST-NOT-A-SERIAL-DEVICE": {
+                    "enabled": false,
+                    "device_read_enabled": {
+                        "0": false,
+                        "99": false,
+                        "255": true
+                    }
+                },
+                "REMOVED-PORT": {
+                    "enabled": false,
+                    "device_read_enabled": {
+                        "1": false
+                    }
+                }
+            }
+        });
+        let original_bytes = serde_json::to_vec_pretty(&with_orphans).unwrap();
+        fs::write(&path, &original_bytes).unwrap();
+
+        let reconciled = Operations::new(
+            root.path().join("config"),
+            root.path().join("logs"),
+            "test".into(),
+            &ports,
+        )
+        .unwrap();
+        assert_eq!(reconciled.status()["revision"], "2");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original_bytes,
+            "startup must never destructively rewrite operations.json"
+        );
+        assert!(!reconciled.initial_port_enabled(port_id));
+        assert!(!reconciled.initial_device_read_enabled(port_id, 0));
+        assert!(reconciled.initial_device_read_enabled(port_id, 255));
+
+        let status = reconciled.status();
+        let status_ports = status["ports"].as_array().unwrap();
+        assert_eq!(status_ports.len(), 1);
+        assert_eq!(status_ports[0]["port_id"], port_id.as_str());
+        let status_devices: Vec<&str> = status_ports[0]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["device_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(status_devices, vec!["0", "255"]);
+
+        // When temporarily removed CSVs return, their persisted disabled states survive.
+        let mut restored_ports = ports.clone();
+        restored_ports[0].devices.push(DeviceConfig::new(
+            Config {
+                com: port_id.clone(),
+                baud_rate: 9600,
+                is_special: false,
+                com_index: 0,
+                device_id: 99,
+                data_len: 1,
+                kks_prefix: String::new(),
+            },
+            Vec::new(),
+        ));
+        restored_ports.push(SerialPortConfig::new(
+            "REMOVED-PORT".into(),
+            9600,
+            false,
+            vec![DeviceConfig::new(
+                Config {
+                    com: "REMOVED-PORT".into(),
+                    baud_rate: 9600,
+                    is_special: false,
+                    com_index: 1,
+                    device_id: 1,
+                    data_len: 1,
+                    kks_prefix: String::new(),
+                },
+                Vec::new(),
+            )],
+        ));
+        let restored = Operations::new(
+            root.path().join("config"),
+            root.path().join("logs"),
+            "test".into(),
+            &restored_ports,
+        )
+        .unwrap();
+        assert!(!restored.initial_port_enabled("REMOVED-PORT"));
+        assert!(!restored.initial_device_read_enabled("REMOVED-PORT", 1));
+        assert!(!restored.initial_device_read_enabled(port_id, 99));
+
+        // Explicit control action persists operations.json and bumps revision.
+        let (tx, _rx) = mpsc::channel();
+        reconciled.register_worker(port_id, tx);
+        let mut enable_device = stop_read("2");
+        enable_device["enabled"] = json!(true);
+        let updated = reconciled
+            .set_control(&enable_device, "set_device_read_enabled", Duration::ZERO)
+            .unwrap();
+        assert_eq!(updated["revision"], "3");
+        let persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["revision"], "3");
+        assert_eq!(
+            persisted["ports"][port_id]["device_read_enabled"]["0"],
+            true
+        );
     }
 }

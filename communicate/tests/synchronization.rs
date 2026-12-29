@@ -282,9 +282,14 @@ fn run_mode(
 fn continuous_receive_keeps_both_frames_sends_one_snapshot_and_times_out() {
     let (store, wire) = run(false, false);
     assert_eq!(store.port("sync").unwrap().successes, 2);
+    let fire = store.sample("DATA.Buildings.91UBH.Fire").unwrap();
+    assert_eq!(fire.quality, Quality::Good);
+    assert_eq!(fire.value, rcd_communicate::points::Value::UInt32(1));
+    let fire_extra = store.sample("DATA.Buildings.91UBH.Fire_01").unwrap();
+    assert_eq!(fire_extra.quality, Quality::Good);
     assert_eq!(
-        store.sample("DATA.Buildings.91UBH.Fire").unwrap().quality,
-        Quality::Good
+        fire_extra.value,
+        rcd_communicate::points::Value::UInt32(0xC800_0700)
     );
     let payload = frame::decode(
         &wire,
@@ -342,6 +347,24 @@ fn transmit_only_keeps_disabled_rx_out_of_service() {
         store.sample("DATA.Buildings.91UBH.Fire").unwrap().quality,
         Quality::OutOfService
     );
+    // Decoded RX frames still appear in diagnostics in TX-only mode.
+    assert_eq!(store.diagnostics.traffic("sync").decoded_frames, 2);
+    let mut decoded_count = 0usize;
+    let mut offset = 0usize;
+    loop {
+        let page = store
+            .diagnostics
+            .frames("sync", "rx", offset, 50, 0, "")
+            .unwrap();
+        let items = page["items"].as_array().unwrap();
+        decoded_count += items.iter().filter(|f| f["state"] == "decoded").count();
+        offset += items.len();
+        let total = page["total"].as_u64().unwrap() as usize;
+        if items.is_empty() || offset >= total {
+            break;
+        }
+    }
+    assert_eq!(decoded_count, 2);
 }
 
 #[test]
@@ -532,6 +555,7 @@ fn scheduled_config_run(
 fn peer_frame() -> Vec<u8> {
     let mut payload = vec![0; 105];
     payload[0] = 9;
+    payload[50..55].copy_from_slice(&[1, 0xc8, 0, 7, 0]);
     frame::encode(
         &payload,
         frame::Limits {
@@ -554,9 +578,14 @@ fn stream_recovers_hidden_frame_and_records_crc_without_expiring_slow_prefixes()
     assert!(port.rejected_frames >= 1);
     assert!(port.discarded_bytes >= 6);
     assert_eq!(port.partial_timeouts, 0);
+    let fire = store.sample("DATA.Buildings.91UBH.Fire").unwrap();
+    assert_eq!(fire.quality, Quality::Good);
+    assert_eq!(fire.value, rcd_communicate::points::Value::UInt32(1));
+    let fire_extra = store.sample("DATA.Buildings.91UBH.Fire_01").unwrap();
+    assert_eq!(fire_extra.quality, Quality::Good);
     assert_eq!(
-        store.sample("DATA.Buildings.91UBH.Fire").unwrap().quality,
-        Quality::Good
+        fire_extra.value,
+        rcd_communicate::points::Value::UInt32(0xC800_0700)
     );
 }
 #[test]
@@ -623,9 +652,14 @@ fn stream_recovery_clears_timeout_warning_but_keeps_failure_history() {
     assert_eq!(port.successes, 2);
     assert_eq!(port.failures, 1);
     assert!(port.last_error.is_empty());
+    let fire = store.sample("DATA.Buildings.91UBH.Fire").unwrap();
+    assert_eq!(fire.quality, Quality::Good);
+    assert_eq!(fire.value, rcd_communicate::points::Value::UInt32(1));
+    let fire_extra = store.sample("DATA.Buildings.91UBH.Fire_01").unwrap();
+    assert_eq!(fire_extra.quality, Quality::Good);
     assert_eq!(
-        store.sample("DATA.Buildings.91UBH.Fire").unwrap().quality,
-        Quality::Good
+        fire_extra.value,
+        rcd_communicate::points::Value::UInt32(0xC800_0700)
     );
 }
 
@@ -1030,6 +1064,7 @@ impl QueuedStream {
     }
     fn maintenance_request(&self) -> serde_json::Value {
         serde_json::json!({
+            "schema_version": 1,
             "expected_gateway_instance_id":self.gate.identity()["gateway_instance_id"],
             "expected_boot_id":self.gate.identity()["boot_id"],
             "deployment_id":"queued-tx-test", "fencing_token":"1",

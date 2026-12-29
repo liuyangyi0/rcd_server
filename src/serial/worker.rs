@@ -166,8 +166,14 @@ pub fn spawn_serial_worker(
                         "station version query interrupted by serial worker panic",
                     );
                     reject_queued_commands(&mut manager, None, &ack_status_tx, "worker_panic");
+                    reject_incoming_commands(
+                        &manager,
+                        &rx,
+                        &ack_status_tx,
+                        "worker_panic_before_send",
+                        "serial worker panicked before applying control",
+                    );
                     if cancel.is_cancelled() {
-                        reject_incoming_commands(&manager, &rx, &ack_status_tx);
                         break;
                     }
                     manager.reconnect();
@@ -211,7 +217,13 @@ fn run_worker_loop(
         if cancel.is_cancelled() {
             info!("串口 {} worker 收到取消信号，退出", port_name);
             reject_queued_commands(manager, None, ack_status_tx, "worker_shutdown");
-            reject_incoming_commands(manager, rx, ack_status_tx);
+            reject_incoming_commands(
+                manager,
+                rx,
+                ack_status_tx,
+                "worker_shutdown_before_send",
+                "serial worker shut down before applying control",
+            );
             return;
         }
 
@@ -226,6 +238,14 @@ fn run_worker_loop(
             );
             if sleep_with_cancel(Duration::from_millis(100), cancel) {
                 info!("串口 {} worker 收到取消信号，退出", port_name);
+                reject_queued_commands(manager, None, ack_status_tx, "worker_shutdown");
+                reject_incoming_commands(
+                    manager,
+                    rx,
+                    ack_status_tx,
+                    "worker_shutdown_before_send",
+                    "serial worker shut down before applying control",
+                );
                 return;
             }
             continue;
@@ -235,6 +255,14 @@ fn run_worker_loop(
             log_idle_reason(port_name, &mut last_idle_log, "没有设备配置，暂停轮询发送");
             if sleep_with_cancel(Duration::from_millis(100), cancel) {
                 info!("串口 {} worker 收到取消信号，退出", port_name);
+                reject_queued_commands(manager, None, ack_status_tx, "worker_shutdown");
+                reject_incoming_commands(
+                    manager,
+                    rx,
+                    ack_status_tx,
+                    "worker_shutdown_before_send",
+                    "serial worker shut down before applying control",
+                );
                 return;
             }
             continue;
@@ -318,7 +346,7 @@ fn run_worker_loop(
             }
         }
         manager.refresh_operations_state();
-        std::thread::sleep(poll_interval);
+        let _ = sleep_with_cancel(poll_interval, cancel);
     }
 }
 
@@ -377,12 +405,14 @@ fn log_worker_heartbeat(manager: &SerialManager, port_name: &str, last_log: &mut
 }
 
 /// Accepted commands may still be in the ingress channel rather than the
-/// pacing FIFO when cancellation arrives. Reject them without applying port
-/// settings or performing any serial I/O, and release their admission permits.
+/// pacing FIFO when cancellation or panic recovery arrives. Reject them without
+/// applying port settings or performing any serial I/O, and release their admission permits.
 fn reject_incoming_commands(
     manager: &SerialManager,
     rx: &Receiver<Command>,
     ack_status_tx: &Sender<CommandAckUpdate>,
+    command_error: &str,
+    control_error: &str,
 ) {
     while let Ok(command) = rx.try_recv() {
         drop(command.permit);
@@ -398,7 +428,7 @@ fn reject_incoming_commands(
                     |v| {
                         if !v.terminal() {
                             v.phase = "Failed".into();
-                            v.error = "worker_shutdown_before_send".into();
+                            v.error = command_error.into();
                         }
                     },
                 );
@@ -413,7 +443,7 @@ fn reject_incoming_commands(
             }
         }
         if let Some(receipt) = command.control_receipt {
-            let outcome = Err("serial worker shut down before applying control".into());
+            let outcome = Err(control_error.into());
             if let Some(operations) = &manager.operations {
                 operations.complete_control(
                     &manager.port_config.port_number,
@@ -488,6 +518,7 @@ fn process_incoming_commands(
                 control_outcome = manager.set_port_enabled(status.device_status);
                 if previous != status.device_status {
                     if status.device_status {
+                        manager.on_port_enabled();
                         manager.schedule_configured_domestic_version_queries();
                         info!(
                             "[串口已启用] port={} action=wait_for_valid_device_frames",
@@ -521,6 +552,7 @@ fn process_incoming_commands(
                     manager.device_states[index].is_enabled = setting.device_status;
                     if previous != setting.device_status {
                         if setting.device_status {
+                            manager.on_device_enabled(index);
                             if manager.operations.as_ref().is_some_and(|operations| {
                                 operations.initial_module_type(
                                     &manager.port_config.port_number,
@@ -776,7 +808,7 @@ fn run_primary_cycle(
     }
 
     if !manager.device_states[idx].is_enabled || !manager.device_states[idx].read_enabled {
-        std::thread::sleep(Duration::from_millis(20));
+        let _ = sleep_with_cancel(Duration::from_millis(20), cancel);
         return CycleResult::Idle;
     }
 
@@ -1447,6 +1479,54 @@ mod tests {
         );
         let update = ack_rx.try_recv().expect("队列满时应立即回报 Failed");
         assert_eq!(update.ack_id, Some(999));
+        assert_eq!(update.status, CommandAckStatus::Failed);
+    }
+
+    #[test]
+    fn disabled_port_exit_rejects_incoming_commands_on_cancel() {
+        let mut manager = SerialManager::new_for_test(RunLocation::Primary, RunLocation::Primary);
+        manager.port_config.status = false;
+        let state = SystemState::new();
+        let (tx, rx) = mpsc::channel();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let tx_trigger = tx.clone();
+        let port_name = manager.port_config.port_number.clone();
+
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = tx_trigger.send(Command {
+                com: port_name,
+                command: CommandType::SendDataWithAck(SendData {
+                    device_id: 1,
+                    command: vec![0x01, 0x02, 0x03],
+                }),
+                ack_id: Some(404),
+                expires_at: None,
+                control_receipt: None,
+                permit: None,
+            });
+            cancel_trigger.cancel();
+        });
+
+        run_worker_loop(
+            &mut manager,
+            "COM1",
+            &rx,
+            &ack_tx,
+            &state,
+            &cancel,
+            Duration::from_millis(10),
+            1,
+            0,
+        );
+        trigger.join().unwrap();
+
+        let update = ack_rx
+            .try_recv()
+            .expect("disabled-port shutdown must reject newly arrived incoming command");
+        assert_eq!(update.ack_id, Some(404));
         assert_eq!(update.status, CommandAckStatus::Failed);
     }
 }

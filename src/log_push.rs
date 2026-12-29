@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
@@ -30,6 +31,20 @@ const HIGH_PRIORITY_CAPACITY: usize = 512;
 // The manager limits an uncompressed request to 1 MiB. Reserve room for
 // the envelope, including the two escaped identifiers (128 bytes each).
 const MAX_BATCH_EVENT_BYTES: u64 = (1 << 20) - 2048;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+static BOOT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static SPOOL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const MIN_BATCH_INTERVAL_MS: u64 = 50;
+const MAX_BATCH_INTERVAL_MS: u64 = 60_000;
+const MIN_BATCH_SIZE: usize = 1;
+const MAX_BATCH_SIZE: usize = 500;
+const MIN_QUEUE_CAPACITY: usize = 100;
+const MAX_QUEUE_CAPACITY: usize = 100_000;
+const MIN_SPOOL_MAX_BYTES: u64 = 1024 * 1024;
+const MAX_SPOOL_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const MIN_REQUEST_TIMEOUT_MS: u64 = 250;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(default)]
@@ -66,7 +81,90 @@ impl Default for HttpLogPushConfig {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct HttpLogPushValidation {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 impl HttpLogPushConfig {
+    /// Validate persisted `logging.http_push` settings before saving so broken
+    /// configs fail `validate_config` instead of silently disabling after restart,
+    /// while respecting env-injected URL/source_id and warning on clamped bounds.
+    pub(crate) fn validate_config(&self) -> HttpLogPushValidation {
+        let env_url = std::env::var(PUSH_URL_ENV).ok();
+        let env_source_id = std::env::var(PUSH_SOURCE_ENV).ok();
+        self.validate_config_with_env(env_url.as_deref(), env_source_id.as_deref())
+    }
+
+    pub(crate) fn validate_config_with_env(
+        &self,
+        env_url: Option<&str>,
+        env_source_id: Option<&str>,
+    ) -> HttpLogPushValidation {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        if let Some(dir) = &self.spool_directory {
+            if dir.chars().any(char::is_control) {
+                errors.push("logging.http_push.spool_directory 不能包含控制字符".to_string());
+            }
+        }
+        if !self.enabled {
+            return HttpLogPushValidation { errors, warnings };
+        }
+        let env_url = env_url.map(str::trim).filter(|value| !value.is_empty());
+        let env_source_id = env_source_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let effective_url = env_url.unwrap_or_else(|| self.url.trim());
+        match HttpEndpoint::parse(effective_url) {
+            Ok(endpoint) => {
+                if endpoint.port == 0 {
+                    errors.push("logging.http_push.url 端口必须为 1–65535".to_string());
+                }
+                if matches!(endpoint.host.as_str(), "0.0.0.0" | "::") {
+                    errors.push(format!(
+                        "logging.http_push.url 不能使用通配主机地址: {}",
+                        endpoint.host
+                    ));
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+        let source_id = env_source_id.unwrap_or_else(|| self.source_id.trim());
+        if source_id.is_empty() || source_id.len() > 128 {
+            errors.push("logging.http_push.source_id 必须包含 1–128 个非空字符".to_string());
+        } else if source_id.chars().any(char::is_control) {
+            errors.push("logging.http_push.source_id 不能包含控制字符".to_string());
+        }
+        if !(MIN_BATCH_INTERVAL_MS..=MAX_BATCH_INTERVAL_MS).contains(&self.batch_interval_ms) {
+            warnings.push(format!(
+                "logging.http_push.batch_interval_ms 超出推荐范围 {MIN_BATCH_INTERVAL_MS}–{MAX_BATCH_INTERVAL_MS} 毫秒，运行期将自动钳制"
+            ));
+        }
+        if !(MIN_BATCH_SIZE..=MAX_BATCH_SIZE).contains(&self.batch_size) {
+            warnings.push(format!(
+                "logging.http_push.batch_size 超出推荐范围 {MIN_BATCH_SIZE}–{MAX_BATCH_SIZE}，运行期将自动钳制"
+            ));
+        }
+        if !(MIN_QUEUE_CAPACITY..=MAX_QUEUE_CAPACITY).contains(&self.queue_capacity) {
+            warnings.push(format!(
+                "logging.http_push.queue_capacity 超出推荐范围 {MIN_QUEUE_CAPACITY}–{MAX_QUEUE_CAPACITY}，运行期将自动钳制"
+            ));
+        }
+        if !(MIN_SPOOL_MAX_BYTES..=MAX_SPOOL_MAX_BYTES).contains(&self.spool_max_bytes) {
+            warnings.push(format!(
+                "logging.http_push.spool_max_bytes 超出推荐范围 {MIN_SPOOL_MAX_BYTES}–{MAX_SPOOL_MAX_BYTES} 字节，运行期将自动钳制"
+            ));
+        }
+        if !(MIN_REQUEST_TIMEOUT_MS..=MAX_REQUEST_TIMEOUT_MS).contains(&self.request_timeout_ms) {
+            warnings.push(format!(
+                "logging.http_push.request_timeout_ms 超出推荐范围 {MIN_REQUEST_TIMEOUT_MS}–{MAX_REQUEST_TIMEOUT_MS} 毫秒，运行期将自动钳制"
+            ));
+        }
+        HttpLogPushValidation { errors, warnings }
+    }
+
     fn resolved(mut self, log_dir: &Path) -> Result<ResolvedConfig, String> {
         if let Ok(value) = std::env::var(PUSH_URL_ENV) {
             if !value.trim().is_empty() {
@@ -109,12 +207,22 @@ impl HttpLogPushConfig {
                 .map(|path| LogSigner::load(Path::new(&path)))
                 .transpose()?,
             source_id,
-            batch_interval: Duration::from_millis(self.batch_interval_ms.clamp(50, 60_000)),
-            batch_size: self.batch_size.clamp(1, 500),
-            queue_capacity: self.queue_capacity.clamp(100, 100_000),
+            batch_interval: Duration::from_millis(
+                self.batch_interval_ms
+                    .clamp(MIN_BATCH_INTERVAL_MS, MAX_BATCH_INTERVAL_MS),
+            ),
+            batch_size: self.batch_size.clamp(MIN_BATCH_SIZE, MAX_BATCH_SIZE),
+            queue_capacity: self
+                .queue_capacity
+                .clamp(MIN_QUEUE_CAPACITY, MAX_QUEUE_CAPACITY),
             spool_path: spool_dir.join(SPOOL_FILE),
-            spool_max_bytes: self.spool_max_bytes.clamp(1024 * 1024, 512 * 1024 * 1024),
-            request_timeout: Duration::from_millis(self.request_timeout_ms.clamp(250, 30_000)),
+            spool_max_bytes: self
+                .spool_max_bytes
+                .clamp(MIN_SPOOL_MAX_BYTES, MAX_SPOOL_MAX_BYTES),
+            request_timeout: Duration::from_millis(
+                self.request_timeout_ms
+                    .clamp(MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS),
+            ),
         })
     }
 }
@@ -690,11 +798,45 @@ fn acknowledged_count(
     Ok(events.partition_point(|event| event.sequence <= ack.accepted_through))
 }
 
+#[cfg(windows)]
+fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+
+    let from_wide: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_wide: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
 fn save_spool(path: &Path, events: &VecDeque<StoredLogEvent>) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
+    let seq = SPOOL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let write_result = (|| -> io::Result<()> {
         let mut file = BufWriter::new(File::create(&temporary)?);
         for event in events {
             serde_json::to_writer(&mut file, event).map_err(io::Error::other)?;
@@ -702,11 +844,17 @@ fn save_spool(path: &Path, events: &VecDeque<StoredLogEvent>) -> io::Result<()> 
         }
         file.flush()?;
         file.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
-    if cfg!(windows) && path.exists() {
-        fs::remove_file(path)?;
+    if let Err(error) = replace_file_atomic(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
-    fs::rename(temporary, path)
+    Ok(())
 }
 
 fn bound_field(value: &mut String, max: usize) {
@@ -716,11 +864,12 @@ fn bound_field(value: &mut String, max: usize) {
 }
 
 fn new_boot_id() -> String {
+    let seq = BOOT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{:x}-{:x}", nanos, std::process::id())
+    format!("{:x}-{:x}-{:x}", nanos, std::process::id(), seq)
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> String {
@@ -807,11 +956,15 @@ impl HttpEndpoint {
                 .ok_or_else(|| "invalid IPv6 log push URL".to_string())?;
             let host = &bracketed[..end];
             let suffix = &bracketed[end + 1..];
-            let port = suffix
-                .strip_prefix(':')
-                .unwrap_or("80")
-                .parse::<u16>()
-                .map_err(|_| "invalid log push URL port".to_string())?;
+            let port = if suffix.is_empty() {
+                80
+            } else if let Some(port_str) = suffix.strip_prefix(':') {
+                port_str
+                    .parse::<u16>()
+                    .map_err(|_| "invalid log push URL port".to_string())?
+            } else {
+                return Err("invalid IPv6 log push URL port".to_string());
+            };
             (host.to_string(), port)
         } else if let Some((host, port)) = authority.rsplit_once(':') {
             (
@@ -867,10 +1020,21 @@ fn http_post_json(config: &ResolvedConfig, body: &[u8]) -> Result<(u16, Vec<u8>)
         .and_then(|_| stream.write_all(body))
         .and_then(|_| stream.flush())
         .map_err(|error| format!("write manager request: {error}"))?;
+    read_bounded_http_response(stream)
+}
+
+fn read_bounded_http_response<R: Read>(reader: R) -> Result<(u16, Vec<u8>), String> {
     let mut response = Vec::new();
-    stream
+    reader
+        .take((MAX_RESPONSE_BYTES + 1) as u64)
         .read_to_end(&mut response)
         .map_err(|error| format!("read manager response: {error}"))?;
+    if response.len() > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "manager response exceeded {} bytes limit",
+            MAX_RESPONSE_BYTES
+        ));
+    }
     parse_http_response(&response)
 }
 
@@ -917,11 +1081,26 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(result);
         }
-        if offset + size + 2 > body.len() {
+        let chunk_end = offset
+            .checked_add(size)
+            .ok_or_else(|| "chunk size overflow".to_string())?;
+        let next_offset = chunk_end
+            .checked_add(2)
+            .ok_or_else(|| "chunk size overflow".to_string())?;
+        if next_offset > body.len() {
             return Err("truncated chunked response".to_string());
         }
-        result.extend_from_slice(&body[offset..offset + size]);
-        offset += size + 2;
+        if &body[chunk_end..next_offset] != b"\r\n" {
+            return Err("invalid chunk terminator".to_string());
+        }
+        if result.len().saturating_add(size) > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "chunked response exceeded {} bytes limit",
+                MAX_RESPONSE_BYTES
+            ));
+        }
+        result.extend_from_slice(&body[offset..chunk_end]);
+        offset = next_offset;
     }
 }
 
@@ -1303,5 +1482,77 @@ mod tests {
         }
         assert!(high_rx.try_recv().is_ok());
         assert!(normal_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn http_response_bounds_chunked_overflow_boot_id_and_ipv6_url_validation() {
+        // Bounded HTTP response rejects oversized payloads.
+        let mut oversized = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        oversized.resize(MAX_RESPONSE_BYTES + 16, b'a');
+        assert!(read_bounded_http_response(&oversized[..]).is_err());
+
+        // Chunked decoder rejects usize-overflowing chunk sizes without panicking.
+        let overflow_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(parse_http_response(overflow_chunk).is_err());
+
+        // Consecutive new_boot_id calls are always distinct even on coarse clocks.
+        let id1 = new_boot_id();
+        let id2 = new_boot_id();
+        assert_ne!(id1, id2);
+
+        // IPv6 URL port validation accepts empty or :port and rejects trailing garbage.
+        let v6_default = HttpEndpoint::parse("http://[::1]/logs").unwrap();
+        assert_eq!(v6_default.host, "::1");
+        assert_eq!(v6_default.port, 80);
+        let v6_port = HttpEndpoint::parse("http://[::1]:8087/logs").unwrap();
+        assert_eq!(v6_port.host, "::1");
+        assert_eq!(v6_port.port, 8087);
+        assert!(HttpEndpoint::parse("http://[::1]garbage/logs").is_err());
+        assert!(HttpEndpoint::parse("http://[::1]:/logs").is_err());
+        assert!(HttpEndpoint::parse("http://[::1]:abc/logs").is_err());
+    }
+
+    #[test]
+    fn validate_config_merges_env_vars_and_warns_on_clamped_numeric_bounds() {
+        let env_backed = HttpLogPushConfig {
+            enabled: true,
+            url: String::new(),
+            source_id: String::new(),
+            ..HttpLogPushConfig::default()
+        };
+        let without_env = env_backed.validate_config_with_env(None, None);
+        assert_eq!(without_env.errors.len(), 2);
+        assert!(without_env.warnings.is_empty());
+
+        let with_env = env_backed.validate_config_with_env(
+            Some("http://192.168.10.46:8087/api/v1/lower-ingest/logs"),
+            Some("lower-a"),
+        );
+        assert!(
+            with_env.errors.is_empty(),
+            "env-injected url/source_id must pass validation: {:?}",
+            with_env.errors
+        );
+        assert!(with_env.warnings.is_empty());
+
+        let out_of_range = HttpLogPushConfig {
+            enabled: true,
+            url: "http://192.168.10.46:8087/api/v1/lower-ingest/logs".to_string(),
+            source_id: "lower-a".to_string(),
+            batch_interval_ms: 10,
+            batch_size: 1000,
+            queue_capacity: 10,
+            spool_directory: None,
+            spool_max_bytes: 1024,
+            request_timeout_ms: 60_000,
+        };
+        let clamped = out_of_range.validate_config_with_env(None, None);
+        assert!(
+            clamped.errors.is_empty(),
+            "clamped numeric values must not be hard errors: {:?}",
+            clamped.errors
+        );
+        assert_eq!(clamped.warnings.len(), 5);
     }
 }

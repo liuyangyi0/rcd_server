@@ -35,8 +35,9 @@ pub enum CsvParseError {
     #[error("CSV 头缺少必填字段 '{field}' (第 {row} 行第 2 列)")]
     MissingHeader { field: &'static str, row: usize },
 
-    #[error("CSV 头字段 '{field}' 解析失败 (值=\"{value}\"): {reason}")]
+    #[error("CSV 第 {row} 行头字段 '{field}' 解析失败 (值=\"{value}\"): {reason}")]
     BadHeaderValue {
+        row: usize,
         field: &'static str,
         value: String,
         reason: String,
@@ -69,6 +70,7 @@ where
             row: idx + 1,
         })?;
     raw.parse::<T>().map_err(|e| CsvParseError::BadHeaderValue {
+        row: idx + 1,
         field,
         value: raw.to_string(),
         reason: e.to_string(),
@@ -291,7 +293,7 @@ fn validate_csv_content_inner(
         let row = rows
             .next()
             .ok_or_else(|| format!("第 {} 行缺少配置字段 {field}", index + 1))?
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("第 {} 行: {error}", index + 1))?;
         if !row
             .get(0)
             .is_some_and(|actual| csv_label_matches(actual, field))
@@ -302,10 +304,10 @@ fn validate_csv_content_inner(
     }
     let com = headers[0].trim().to_string();
     if com.is_empty() || com.chars().any(char::is_control) {
-        return Err("com 必须为非空串口名且不含控制字符".to_string());
+        return Err("第 1 行 com 必须为非空串口名且不含控制字符".to_string());
     }
     if headers[6].chars().any(char::is_control) {
-        return Err("kks_prefix 不能包含控制字符".to_string());
+        return Err("第 7 行 kks_prefix 不能包含控制字符".to_string());
     }
     // FALSE is the deployed spelling of the runtime's existing false value.
     // Do not case-fold TRUE: the old startup parser treats it as false, so
@@ -325,12 +327,12 @@ fn validate_csv_content_inner(
         kks_prefix: headers[6].clone(),
     };
     if config.baud_rate == 0 {
-        return Err("baud_rate 必须大于 0".to_string());
+        return Err("第 2 行 baud_rate 必须大于 0".to_string());
     }
     let columns = rows
         .next()
         .ok_or_else(|| "第 8 行缺少点表列头".to_string())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("第 8 行: {error}"))?;
     let expected_columns: Vec<_> = RECORD_CSV_HEADER.split(',').collect();
     if columns.len() != expected_columns.len()
         || !columns
@@ -355,12 +357,14 @@ fn validate_csv_content_inner(
         if !names.insert(record.kks.clone()) {
             return Err(format!("第 {row_number} 行 KKS 重复: {}", record.kks));
         }
-        if !matches!(record.type_.as_str(), "uint" | "bool" | "float") {
+        let trimmed_type = record.type_.trim();
+        if normalize_data_type(trimmed_type).is_none() {
             return Err(format!(
-                "第 {row_number} 行 {}: type_ 仅支持 uint/bool/float",
+                "第 {row_number} 行 {}: type_ 仅支持 uint/u32/uint32、bool/boolean、float/f32、double/f64",
                 record.kks
             ));
         }
+        record.type_ = trimmed_type.to_string();
         if record.byte_order > 1 {
             return Err(format!(
                 "第 {row_number} 行 {}: lh 必须为 0 或 1",
@@ -425,6 +429,7 @@ pub fn parse_csv<P: AsRef<Path>>(file_path: P) -> Result<(Config, Vec<Record>), 
     let baud_rate: u32 = parse_required(&headers, 1, "baud_rate")?;
     if baud_rate == 0 {
         return Err(CsvParseError::BadHeaderValue {
+            row: 2,
             field: "baud_rate",
             value: "0".to_string(),
             reason: "波特率必须大于 0".to_string(),
@@ -456,9 +461,10 @@ pub fn parse_csv<P: AsRef<Path>>(file_path: P) -> Result<(Config, Vec<Record>), 
     let first_col = column_header.get(0).map(|s| s.trim()).unwrap_or("");
     if !first_col.eq_ignore_ascii_case("kks") {
         return Err(CsvParseError::BadHeaderValue {
+            row: 8,
             field: "record_header",
             value: first_col.to_string(),
-            reason: "第 8 行数据表头首列应为 KKS".to_string(),
+            reason: "数据表头首列应为 KKS".to_string(),
         });
     }
 
@@ -574,11 +580,22 @@ kks,type_,f_type,byte_index,bit_index,def,max,min,lh
             matches!(
                 err,
                 CsvParseError::BadHeaderValue {
+                    row: 2,
                     field: "baud_rate",
                     ..
                 }
             ),
             "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("第 2 行"),
+            "missing 1-based line number: {err}"
+        );
+        let strict_err = validate_csv_content(&strict_fixture(8, 1, "0.7").replace("baud_rate,9600", "baud_rate,abc"))
+            .unwrap_err();
+        assert!(
+            strict_err.contains("第 2 行"),
+            "missing 1-based line number in strict validation: {strict_err}"
         );
     }
 
@@ -882,5 +899,22 @@ kks,type_,f_type,byte_index,bit_index,def,max,min,lh
         assert!(validate_csv_content(&zero_baud).is_err());
         let too_long = strict_fixture(255, 256, "0.7").replace("data_len,255", "data_len,256");
         assert!(validate_csv_content(&too_long).is_err());
+    }
+
+    #[test]
+    fn strict_csv_accepts_all_runtime_supported_data_type_aliases() {
+        for ty in [
+            "uint", "u32", "uint32", "bool", "boolean", "float", "f32", "double", "f64", "FLOAT",
+            " double ",
+        ] {
+            let content = strict_fixture(8, 1, "0.7").replace("VALUE,uint,", &format!("VALUE,{ty},"));
+            let (_dir, path) = write_tmp(&content);
+            let (_, runtime_records) = parse_csv(&path).unwrap();
+            let (_, validated_records) = validate_csv_content(&content)
+                .unwrap_or_else(|e| panic!("validate_csv_content rejected supported type {ty:?}: {e}"));
+            assert_eq!(validated_records[0].type_, runtime_records[0].type_);
+        }
+        let bad = strict_fixture(8, 1, "0.7").replace("VALUE,uint,", "VALUE,int64,");
+        assert!(validate_csv_content(&bad).is_err());
     }
 }

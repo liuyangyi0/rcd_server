@@ -317,6 +317,10 @@ impl PointStore {
         }
         let mut state = self.state.write().map_err(|_| StoreError::Poisoned)?;
         for update in updates {
+            let previous_timestamp = state
+                .samples
+                .get(&update.name)
+                .and_then(|sample| sample.source_timestamp);
             state.samples.insert(
                 update.name.clone(),
                 Sample {
@@ -326,7 +330,11 @@ impl PointStore {
                         update.value.data_type().zero()
                     },
                     quality: update.quality,
-                    source_timestamp: Some(source_time),
+                    source_timestamp: if update.quality == Quality::Good {
+                        Some(source_time)
+                    } else {
+                        previous_timestamp
+                    },
                     error: short_error(&update.error),
                 },
             );

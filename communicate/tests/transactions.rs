@@ -124,6 +124,22 @@ fn fragmented_response_matches_only_the_protocol_identity() {
 }
 
 #[test]
+fn timeout_recovers_valid_frame_hidden_behind_plausible_noise_header() {
+    // 6-byte plausible incomplete header claiming total=4096 precedes a complete reply.
+    let hidden = [&[0x00, 0x10, 0x69, 0x00, 0xf6, 0x0f][..], &encoded(b"expected")].concat();
+    let mut transport = FakeTransport::new(hidden);
+    let result = poller::exchange(
+        &mut transport,
+        &port(),
+        &mut task(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(result[0].value, Value::UInt32(42));
+    assert_eq!(transport.writes.len(), 1);
+}
+
+#[test]
 fn unmatched_and_missing_replies_time_out_without_resending() {
     for bytes in [Vec::new(), encoded(b"wrong")] {
         let mut transport = FakeTransport::new(bytes);

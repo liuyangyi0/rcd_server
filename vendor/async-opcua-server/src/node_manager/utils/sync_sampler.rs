@@ -165,7 +165,26 @@ impl SyncSampler {
         sampler.items.remove(&handle);
         if sampler.items.is_empty() {
             samplers.remove(&id);
+        } else {
+            sampler.refresh_values();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_now(&self, subscriptions: &SubscriptionCache) {
+        let now = Instant::now();
+        let mut samplers = self.samplers.lock();
+        let values = samplers
+            .iter_mut()
+            .filter_map(|((node_id, attribute), sampler)| {
+                if !sampler.enabled {
+                    return None;
+                }
+                let value = (sampler.sampler)()?;
+                sampler.last_sample = now;
+                Some((value, node_id, *attribute))
+            });
+        subscriptions.notify_data_change(values);
     }
 
     async fn run_internal(

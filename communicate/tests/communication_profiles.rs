@@ -103,7 +103,7 @@ fn diagnostics_capability_is_declared_only_with_runtime_store_and_requests_are_r
         enabled
             .execute(&json!({"action":"communication_points","port_id":"sync","direction":"rx"}))
             .unwrap()["total"],
-        15
+        26
     );
     for request in [
         json!({"action":"communication_frames","port_id":"sync","limit":10000}),
@@ -114,6 +114,20 @@ fn diagnostics_capability_is_declared_only_with_runtime_store_and_requests_are_r
     ] {
         assert!(enabled.execute(&request).is_err(), "accepted {request}");
     }
+    assert_eq!(
+        enabled
+            .execute(&json!({"action":"communication_points","port_id":"sync","generation":"old-boot"}))
+            .unwrap_err()
+            .code,
+        "conflict"
+    );
+    assert_eq!(
+        enabled
+            .execute(&json!({"action":"communication_frames","port_id":"sync","generation":"old-boot"}))
+            .unwrap_err()
+            .code,
+        "conflict"
+    );
     assert_eq!(std::fs::read(t.path().join("config.toml")).unwrap(), before);
 }
 #[test]
@@ -132,7 +146,7 @@ fn role_preparation_regenerates_points_preserves_paths_and_does_not_save() {
         set["points_csv"].as_str().unwrap(),
     )
     .unwrap();
-    assert_eq!(c.points.len(), 40);
+    assert_eq!(c.points.len(), 75);
     assert_eq!(c.config.ports[0].baud_rate, 28800);
     assert!(c.config.ports[0].enabled);
     assert!(c.config.ports[0].tasks[0].enabled);
@@ -190,7 +204,7 @@ fn configuration_guard_blocks_restart_after_external_change() {
     let identity = o
         .execute(&json!({"action":"maintenance_identity"}))
         .unwrap();
-    let mut request = json!({"action":"enter_maintenance","expected_gateway_instance_id":identity["gateway_instance_id"],"expected_boot_id":identity["boot_id"],"deployment_id":"restart-test","fencing_token":"1"});
+    let mut request = json!({"schema_version":1,"action":"enter_maintenance","expected_gateway_instance_id":identity["gateway_instance_id"],"expected_boot_id":identity["boot_id"],"deployment_id":"restart-test","fencing_token":"1"});
     o.execute(&request).unwrap();
     request["action"] = json!("validate_maintenance_configs");
     request["fencing_token"] = json!("1");
@@ -233,7 +247,7 @@ fn unconfirmed_role_and_invalid_serial_parameters_never_save() {
         .unwrap()
         .points
         .len(),
-        15
+        26
     );
 }
 
@@ -282,7 +296,7 @@ fn fixed_opc_binding_is_readonly_and_cannot_be_changed_by_raw_save_or_restart() 
         let identity = ops
             .execute(&json!({"action":"maintenance_identity"}))
             .unwrap();
-        let mut req = json!({"action":"enter_maintenance","expected_gateway_instance_id":identity["gateway_instance_id"],"expected_boot_id":identity["boot_id"],"deployment_id":"binding-test","fencing_token":"1"});
+        let mut req = json!({"schema_version":1,"action":"enter_maintenance","expected_gateway_instance_id":identity["gateway_instance_id"],"expected_boot_id":identity["boot_id"],"deployment_id":"binding-test","fencing_token":"1"});
         ops.execute(&req).unwrap();
         req["action"] = json!("validate_maintenance_configs");
         req["expected_config_revisions"] = json!({"config.toml":current["revision"]});
@@ -317,7 +331,7 @@ fn pending_configuration_intent_blocks_guard_even_when_old_hash_still_matches() 
         serde_json::to_vec(&json!({"version":1,"before":before,"after":after})).unwrap(),
     )
     .unwrap();
-    let mut req = json!({"action":"enter_maintenance","expected_gateway_instance_id":identity["gateway_instance_id"],"expected_boot_id":identity["boot_id"],"deployment_id":"pending-test","fencing_token":"1"});
+    let mut req = json!({"schema_version":1,"action":"enter_maintenance","expected_gateway_instance_id":identity["gateway_instance_id"],"expected_boot_id":identity["boot_id"],"deployment_id":"pending-test","fencing_token":"1"});
     ops.execute(&req).unwrap();
     req["action"] = json!("validate_maintenance_configs");
     req["expected_config_revisions"] = json!({"configuration-set.toml":original["revision"]});

@@ -59,7 +59,7 @@ impl SerialPortConfig {
 
         PortRuntimeState {
             port_number: self.port_number.clone(),
-            status: true,
+            status: self.status,
             device_status,
         }
     }

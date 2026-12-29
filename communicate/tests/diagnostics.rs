@@ -74,8 +74,8 @@ fn runtime_status_and_point_pages_are_physical_read_only_and_keep_bad_quality() 
     assert_eq!(status["ports"][0]["receive_state"], "Disabled");
     let rx = diagnostics::points(&loaded.config, &store, "sync", "rx", "", 0, 25).unwrap();
     let tx = diagnostics::points(&loaded.config, &store, "sync", "tx", "", 0, 25).unwrap();
-    assert_eq!(rx["total"], 15);
-    assert_eq!(tx["total"], 39);
+    assert_eq!(rx["total"], 26);
+    assert_eq!(tx["total"], 74);
     assert!(rx["items"]
         .as_array()
         .unwrap()
@@ -107,12 +107,19 @@ fn point_access_follows_snapshot_mode_and_search_accepts_both_names() {
     let find =
         |query| diagnostics::points(&loaded.config, &store, "sync", "tx", query, 0, 25).unwrap();
     let name = "DATA.Buildings.11UBE.Fire";
+    let extra_name = "DATA.Buildings.11UBE.Fire_01";
     let row = find(name)["items"][0].clone();
+    assert_eq!(row["name"], name);
     assert_eq!(row["writable"], true);
     assert_eq!(find("DATA_Buildings_11UBE_Fire")["items"][0], row);
+    let extra_row = find(extra_name)["items"][0].clone();
+    assert_eq!(extra_row["name"], extra_name);
+    assert_eq!(extra_row["writable"], true);
+    assert_eq!(find("DATA_Buildings_11UBE_Fire_01")["items"][0], extra_row);
     let payload = rcd_communicate::unit_report::Layout::Unit1To9.default_transmit_payload();
     store.synchronization.submit("sync", 0, &payload).unwrap();
     assert_eq!(find(name)["items"][0]["writable"], false);
+    assert_eq!(find(extra_name)["items"][0]["writable"], false);
     let status = diagnostics::status(&loaded.config, &store).unwrap();
     let tx = &status["ports"][0]["transmit"];
     assert_eq!(tx["single_write_allowed"], false);
@@ -132,6 +139,7 @@ fn maintenance_blocks_diagnostic_write_access_without_consuming_admissions() {
     let gate = rcd_communicate::maintenance::Gate::open(path.clone(), "sync").unwrap();
     store.synchronization.set_maintenance(gate.clone());
     let mut request = serde_json::json!({
+        "schema_version": 1,
         "expected_gateway_instance_id": "sync",
         "expected_boot_id": gate.identity()["boot_id"],
         "deployment_id": "test", "fencing_token": "1"
@@ -165,13 +173,17 @@ fn maintenance_blocks_diagnostic_write_access_without_consuming_admissions() {
     gate.change(&request, false).unwrap();
     check(true);
 
-    // Failed persistence also blocks new I/O even if the active bit is false.
+    // Failed persistence records the in-memory owner and blocks new I/O until recovered.
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     request["fencing_token"] = serde_json::json!("2");
-    assert!(gate.change(&request, true).is_err());
-    assert_eq!(gate.snapshot()["active"], false);
+    assert_eq!(
+        gate.change(&request, true).unwrap_err().code,
+        "persistence_failed"
+    );
+    assert_eq!(gate.snapshot()["active"], true);
     assert_eq!(gate.snapshot()["durable"], false);
+    assert_eq!(gate.snapshot()["drained"], false);
     check(false);
 }
 

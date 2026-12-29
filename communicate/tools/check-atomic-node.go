@@ -56,7 +56,7 @@ func check(endpoint, fixtures string) (map[string]any, error) {
 	if ns == 0 {
 		return nil, fmt.Errorf("business namespace missing")
 	}
-	// Compare every original receive/transmit name, not merely a few examples.
+	// Compare every original receive/transmit name, expanding each .Fire into .Fire + .Fire_01.
 	expected := map[string]byte{}
 	for _, f := range []struct {
 		file   string
@@ -68,9 +68,12 @@ func check(endpoint, fixtures string) (map[string]any, error) {
 		}
 		for _, name := range strings.Fields(string(body)) {
 			expected[name] = f.access
+			if strings.HasSuffix(name, ".Fire") {
+				expected[name+"_01"] = f.access
+			}
 		}
 	}
-	if len(expected) != 54 {
+	if len(expected) != 100 {
 		return nil, fmt.Errorf("unexpected golden point count: %d", len(expected))
 	}
 	verified := make([]map[string]any, 0, len(expected))
@@ -98,7 +101,7 @@ func check(endpoint, fixtures string) (map[string]any, error) {
 		}
 		typeID, ok := r.Results[1].Value.Value().(*ua.NodeID)
 		wantType := uint32(id.String)
-		if strings.HasSuffix(name, ".Fire") || strings.HasPrefix(name, "DATA.Header.") {
+		if strings.HasSuffix(name, ".Fire") || strings.HasSuffix(name, ".Fire_01") || strings.HasPrefix(name, "DATA.Header.") {
 			wantType = id.UInt32
 		}
 		if !ok || typeID.Namespace() != 0 || typeID.IntID() != wantType {
@@ -113,8 +116,14 @@ func check(endpoint, fixtures string) (map[string]any, error) {
 		}
 		if strings.HasSuffix(name, ".Fire") {
 			description, ok := r.Results[4].Value.Value().(*ua.LocalizedText)
-			if !ok || !strings.Contains(description.Text, "2") || !strings.Contains(description.Text, "红色报警") || !strings.Contains(description.Text, "闭锁") {
-				return nil, fmt.Errorf("Fire enum description missing: %s", name)
+			if !ok || !strings.Contains(description.Text, "0..255") || !strings.Contains(description.Text, "红色报警") || !strings.Contains(description.Text, "闭锁") {
+				return nil, fmt.Errorf("Fire byte0 description missing: %s", name)
+			}
+		}
+		if strings.HasSuffix(name, ".Fire_01") {
+			description, ok := r.Results[4].Value.Value().(*ua.LocalizedText)
+			if !ok || !strings.Contains(description.Text, "0x85000600") || !strings.Contains(description.Text, "大端") {
+				return nil, fmt.Errorf("Fire_01 description missing: %s", name)
 			}
 		}
 		verified = append(verified, map[string]any{"name": name, "type_id": wantType, "access": wantedAccess, "status": uint32(value.Status)})
@@ -157,7 +166,7 @@ func check(endpoint, fixtures string) (map[string]any, error) {
 	if err = json.Unmarshal([]byte(value.Value.Value().(string)), &state); err != nil {
 		return nil, err
 	}
-	if state["transmit_enabled"] != false || state["complete_writes"] != float64(0) || state["received_inputs"] != float64(0) {
+	if state["transmit_enabled"] != false || state["complete_writes"] != float64(0) || state["received_inputs"] != float64(0) || state["required_inputs"] != float64(74) {
 		return nil, fmt.Errorf("unexpected enabled/filled mailbox: %v", state)
 	}
 	notifications := make(chan *opcua.PublishNotificationData, 8)

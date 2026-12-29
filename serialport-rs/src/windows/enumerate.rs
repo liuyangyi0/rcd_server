@@ -50,6 +50,10 @@ fn get_ports_guids() -> Result<Vec<GUID>> {
                 )
             };
             if res == FALSE {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_INSUFFICIENT_BUFFER && (num_guids as usize) > guid_buffer.len() {
+                    continue; // retry with resized buffer
+                }
                 return Err(Error::new(
                     ErrorKind::Unknown,
                     "Unable to determine number of Ports GUIDs",

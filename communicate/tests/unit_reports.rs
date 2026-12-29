@@ -1,7 +1,7 @@
 use rcd_communicate::{
     config,
     frame::{self, FrameDecoder, Limits},
-    points::{PointStore, Quality, Value},
+    points::{DataType, PointStore, Quality, Value},
     protocol::{DeviceProtocol, Response},
     unit_report::{Layout, ReportProtocol},
 };
@@ -31,7 +31,16 @@ fn unit1_default_preserves_the_entire_received_payload_and_reencodes_crc() {
         .write_transmit_field(
             "sync",
             "DATA.Buildings.11UBE.Fire",
-            &Value::UInt32(1),
+            &Value::UInt32(10),
+            &mut modified,
+        )
+        .unwrap();
+    assert_eq!(&modified[981..986], &[10, 0x82, 0, 0x12, 0]);
+    Layout::Unit1To9
+        .write_transmit_field(
+            "sync",
+            "DATA.Buildings.11UBE.Fire_01",
+            &Value::UInt32(0x8500_0600),
             &mut modified,
         )
         .unwrap();
@@ -43,90 +52,162 @@ fn unit1_default_preserves_the_entire_received_payload_and_reencodes_crc() {
 
 #[test]
 fn original_document_names_are_exact_for_receive_and_transmit() {
-    for (layout, document) in [
+    for (layout, document, rx_count, tx_count) in [
         (
             Layout::Unit1To9,
             include_str!("../test_data/FromUnit1ToUnit9.Txt"),
+            75,
+            74,
         ),
         (
             Layout::Unit9To1,
             include_str!("../test_data/FromUnit9ToUnit1.Txt"),
+            26,
+            25,
         ),
     ] {
-        let names: Vec<_> = document
+        let names: Vec<String> = document
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .flat_map(|name| {
+                if name.ends_with(".Fire") {
+                    vec![name.to_string(), format!("{name}_01")]
+                } else {
+                    vec![name.to_string()]
+                }
+            })
             .collect();
+        assert_eq!(names.len(), rx_count);
         let receive = layout.definitions("any-internal-task-name");
+        assert_eq!(receive.len(), rx_count);
         assert_eq!(
             receive.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            names
+            names.iter().map(String::as_str).collect::<Vec<_>>()
         );
         let transmit = layout.transmit_definitions("any-internal-port-name");
+        assert_eq!(transmit.len(), tx_count);
         assert_eq!(
             transmit.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            names[1..]
+            names[1..].iter().map(String::as_str).collect::<Vec<_>>()
         );
         assert!(receive
             .iter()
             .filter(|p| p.name.ends_with(".Fire"))
-            .all(|p| p.data_type == rcd_communicate::points::DataType::UInt32
-                && p.description.contains("8=闭锁")));
+            .all(|p| p.data_type == DataType::UInt32
+                && p.description.contains("0..255")
+                && p.description.contains("10(0x0A)=正常")));
+        assert!(receive
+            .iter()
+            .filter(|p| p.name.ends_with(".Fire_01"))
+            .all(|p| p.data_type == DataType::UInt32
+                && p.description.contains("0x85000600")
+                && p.description.contains("大端")));
     }
+    let unit9 = Layout::Unit9To1.definitions("rx9");
+    let sgc = unit9
+        .iter()
+        .find(|p| p.name == "DATA.AES.SGC85.State")
+        .unwrap();
+    assert_eq!(sgc.data_type, DataType::String);
+    assert!(!unit9
+        .iter()
+        .any(|p| p.name == "DATA.AES.SGC85.State_01"));
     // The supplied 9->2 list has different fields. It must never be silently
     // interpreted using 9->1 byte offsets while its full layout is unavailable.
     assert!(Layout::from_protocol("unit9-to2-v1").is_none());
 }
 
 #[test]
-fn fire_enumeration_encodes_exact_workbook_bytes_and_rejects_unknown() {
-    use rcd_communicate::unit_report::{fire_bytes, fire_code};
+fn fire_split_encodes_and_decodes_byte0_and_big_endian_extra_bytes() {
     let cases = [
-        (1, [10, 133, 0, 6, 0]),
-        (2, [1, 136, 0, 7, 0]),
-        (3, [1, 200, 0, 7, 0]),
-        (4, [5, 134, 0, 12, 0]),
-        (5, [5, 166, 0, 12, 0]),
-        (6, [6, 130, 0, 18, 0]),
-        (7, [6, 194, 0, 18, 0]),
-        (8, [9, 133, 0, 4, 0]),
+        ([0x0a, 0x85, 0x00, 0x06, 0x00], 10u32, 0x8500_0600u32),
+        ([0x01, 0x88, 0x00, 0x07, 0x00], 1, 0x8800_0700),
+        ([0x01, 0xc8, 0x00, 0x07, 0x00], 1, 0xC800_0700),
+        ([0x05, 0x86, 0x00, 0x0c, 0x00], 5, 0x8600_0C00),
+        ([0x05, 0xa6, 0x00, 0x0c, 0x00], 5, 0xA600_0C00),
+        ([0x06, 0x82, 0x00, 0x12, 0x00], 6, 0x8200_1200),
+        ([0x06, 0xc2, 0x00, 0x12, 0x00], 6, 0xC200_1200),
+        ([0x09, 0x85, 0x00, 0x04, 0x00], 9, 0x8500_0400),
+        ([0x00, 0x85, 0x00, 0x03, 0x00], 0, 0x8500_0300),
+        ([0x00, 0x00, 0x00, 0x00, 0x00], 0, 0),
+        ([0xff, 0xff, 0xff, 0xff, 0xff], 255, u32::MAX),
+        ([0xab, 0x12, 0x34, 0x56, 0x78], 0xab, 0x1234_5678),
     ];
-    for (code, bytes) in cases {
-        assert_eq!(fire_code(&bytes), code);
-        assert_eq!(fire_bytes(code), Some(bytes));
-        for (layout, name, offset) in [
+    for (bytes, fire_byte, fire_extra) in cases {
+        for (layout, base_name, offset) in [
             (Layout::Unit1To9, "DATA.Buildings.11UBE.Fire", 981),
             (Layout::Unit9To1, "DATA.Buildings.91UBH.Fire", 50),
         ] {
+            let extra_name = format!("{base_name}_01");
             let mut payload = layout.empty_transmit_payload();
             layout
-                .write_transmit_field("sync", name, &Value::UInt32(code), &mut payload)
+                .write_transmit_field("sync", base_name, &Value::UInt32(fire_byte), &mut payload)
+                .unwrap();
+            assert_eq!(payload[offset], bytes[0]);
+            assert_eq!(&payload[offset + 1..offset + 5], &[0, 0, 0, 0]);
+            layout
+                .write_transmit_field(
+                    "sync",
+                    &extra_name,
+                    &Value::UInt32(fire_extra),
+                    &mut payload,
+                )
                 .unwrap();
             assert_eq!(payload[offset..offset + 5], bytes);
+            let decoded = layout.decode("rx", &payload).unwrap();
             assert_eq!(
-                layout
-                    .decode("rx", &payload)
-                    .unwrap()
-                    .iter()
-                    .find(|p| p.name == name)
-                    .unwrap()
-                    .value,
-                Value::UInt32(code)
+                decoded.iter().find(|p| p.name == base_name).unwrap().value,
+                Value::UInt32(fire_byte)
+            );
+            assert_eq!(
+                decoded.iter().find(|p| p.name == extra_name).unwrap().value,
+                Value::UInt32(fire_extra)
             );
             let accepted = payload.clone();
-            for bad in [0, 9, u32::MAX] {
+            for bad in [256, 512, u32::MAX] {
                 assert!(layout
-                    .write_transmit_field("sync", name, &Value::UInt32(bad), &mut payload)
+                    .write_transmit_field("sync", base_name, &Value::UInt32(bad), &mut payload)
                     .is_err());
                 assert_eq!(payload, accepted);
             }
             assert!(layout
-                .write_transmit_field("sync", name, &Value::String("1".into()), &mut payload)
+                .write_transmit_field("sync", base_name, &Value::String("10".into()), &mut payload)
                 .is_err());
+            assert!(layout
+                .write_transmit_field(
+                    "sync",
+                    &extra_name,
+                    &Value::String("85000600".into()),
+                    &mut payload
+                )
+                .is_err());
+            assert_eq!(payload, accepted);
         }
     }
-    assert_eq!(fire_code(&[0xff; 5]), 0);
+    let mut unit9 = Layout::Unit9To1.empty_transmit_payload();
+    Layout::Unit9To1
+        .write_transmit_field(
+            "sync",
+            "DATA.AES.SGC85.State",
+            &Value::String("0285000000".into()),
+            &mut unit9,
+        )
+        .unwrap();
+    assert_eq!(&unit9[2..7], &[0x02, 0x85, 0x00, 0x00, 0x00]);
+    assert!(Layout::Unit9To1
+        .write_transmit_field("sync", "DATA.AES.SGC85.State", &Value::UInt32(2), &mut unit9)
+        .is_err());
+    assert_eq!(
+        Layout::Unit9To1
+            .decode("rx", &unit9)
+            .unwrap()
+            .iter()
+            .find(|p| p.name == "DATA.AES.SGC85.State")
+            .unwrap()
+            .value,
+        Value::String("0285000000".into())
+    );
 }
 
 #[test]
@@ -144,11 +225,11 @@ fn client_document_complete_json_example_encodes_original_fields() {
         .unwrap();
     let request: serde_json::Value = serde_json::from_str(json).unwrap();
     let fields = request["fields"].as_object().unwrap();
-    assert_eq!(fields.len(), 14);
+    assert_eq!(fields.len(), 25);
     let mut payload = Layout::Unit9To1.empty_transmit_payload();
     for field in Layout::Unit9To1.transmit_definitions("sync") {
         let raw = &fields[&field.name];
-        let value = if field.data_type == rcd_communicate::points::DataType::UInt32 {
+        let value = if field.data_type == DataType::UInt32 {
             Value::UInt32(raw.as_u64().unwrap().try_into().unwrap())
         } else {
             Value::String(raw.as_str().unwrap().into())
@@ -157,12 +238,13 @@ fn client_document_complete_json_example_encodes_original_fields() {
             .write_transmit_field("sync", &field.name, &value, &mut payload)
             .unwrap();
     }
+    assert_eq!(payload[2..7], [0x02, 0x85, 0x00, 0x00, 0x00]);
     assert_eq!(payload[50..55], [1, 0x88, 0, 7, 0]);
     assert_eq!(payload[55..60], [0x0a, 0x85, 0, 6, 0]);
 }
 
 #[test]
-fn client_document_unit1_complete_json_example_encodes_all_39_inputs() {
+fn client_document_unit1_complete_json_example_encodes_all_74_inputs() {
     let document = include_str!("../docs/opc-client-guide.md").replace("\r\n", "\n");
     let json = document
         .split("<!-- example: unit1-to9 -->")
@@ -176,12 +258,12 @@ fn client_document_unit1_complete_json_example_encodes_all_39_inputs() {
         .unwrap();
     let request: serde_json::Value = serde_json::from_str(json).unwrap();
     let fields = request["fields"].as_object().unwrap();
-    assert_eq!(fields.len(), 39);
+    assert_eq!(fields.len(), 74);
     assert!(!fields.contains_key("DATA.Header.nBlock.z"));
     let mut payload = Layout::Unit1To9.empty_transmit_payload();
     for field in Layout::Unit1To9.transmit_definitions("sync") {
         let raw = &fields[&field.name];
-        let value = if field.data_type == rcd_communicate::points::DataType::UInt32 {
+        let value = if field.data_type == DataType::UInt32 {
             Value::UInt32(raw.as_u64().unwrap().try_into().unwrap())
         } else {
             Value::String(raw.as_str().unwrap().into())
@@ -218,30 +300,60 @@ const UNIT1: &str="5e0084045400785e6364606038c9ccc5c0c7f0929d1dc86666e0626067e06
 
 #[test]
 fn workbook_golden_frames_decode_all_alarm_states_and_offsets() {
-    for (index, (hex, state)) in UNIT9.iter().enumerate() {
+    let expected_91ubh = [
+        (10u32, 0x8500_0600u32),
+        (1, 0x8800_0700),
+        (1, 0xC800_0700),
+        (5, 0x8600_0C00),
+        (5, 0xA600_0C00),
+        (6, 0xC200_1200),
+        (6, 0x8200_1200),
+        (9, 0x8500_0400),
+    ];
+    for (index, (hex, _state)) in UNIT9.iter().enumerate() {
         let raw = frame::decode(&bytes(hex), LIMITS).unwrap();
         let values = Layout::Unit9To1.decode("rx9", &raw).unwrap();
-        assert_eq!(values.len(), 15);
+        assert_eq!(values.len(), 26);
         assert_eq!(
-            rcd_communicate::unit_report::fire_state(&raw[50..55]),
-            *state
+            values
+                .iter()
+                .find(|p| p.name == "DATA.Buildings.91UBH.Fire")
+                .unwrap()
+                .value,
+            Value::UInt32(expected_91ubh[index].0)
         );
         assert_eq!(
             values
                 .iter()
-                .find(|p| p.name.ends_with("91UBH.Fire"))
+                .find(|p| p.name == "DATA.Buildings.91UBH.Fire_01")
                 .unwrap()
                 .value,
-            Value::UInt32([1, 2, 3, 4, 5, 7, 6, 8][index])
+            Value::UInt32(expected_91ubh[index].1)
         );
         assert_eq!(
             values
                 .iter()
-                .find(|p| p.name.ends_with("91UGM.Fire"))
+                .find(|p| p.name == "DATA.Buildings.91UGM.Fire")
                 .unwrap()
                 .value,
-            Value::UInt32(1)
+            Value::UInt32(10)
         );
+        assert_eq!(
+            values
+                .iter()
+                .find(|p| p.name == "DATA.Buildings.91UGM.Fire_01")
+                .unwrap()
+                .value,
+            Value::UInt32(0x8500_0600)
+        );
+        assert!(matches!(
+            &values
+                .iter()
+                .find(|p| p.name == "DATA.AES.SGC85.State")
+                .unwrap()
+                .value,
+            Value::String(s) if s.len() == 10
+        ));
         assert_eq!(
             frame::decode(&Layout::Unit9To1.encode(&raw, LIMITS).unwrap(), LIMITS).unwrap(),
             raw
@@ -249,22 +361,38 @@ fn workbook_golden_frames_decode_all_alarm_states_and_offsets() {
     }
     let raw = frame::decode(&bytes(UNIT1), LIMITS).unwrap();
     let values = Layout::Unit1To9.decode("rx1", &raw).unwrap();
-    assert_eq!(values.len(), 40);
+    assert_eq!(values.len(), 75);
     assert_eq!(
         values
             .iter()
-            .find(|p| p.name.ends_with("11UBE.Fire"))
+            .find(|p| p.name == "DATA.Buildings.11UBE.Fire")
             .unwrap()
             .value,
-        Value::UInt32(3)
+        Value::UInt32(1)
     );
     assert_eq!(
         values
             .iter()
-            .find(|p| p.name.ends_with("1JMF34.Fire"))
+            .find(|p| p.name == "DATA.Buildings.11UBE.Fire_01")
+            .unwrap()
+            .value,
+        Value::UInt32(0xC800_0700)
+    );
+    assert_eq!(
+        values
+            .iter()
+            .find(|p| p.name == "DATA.Buildings.1JMF34.Fire")
             .unwrap()
             .value,
         Value::UInt32(0)
+    );
+    assert_eq!(
+        values
+            .iter()
+            .find(|p| p.name == "DATA.Buildings.1JMF34.Fire_01")
+            .unwrap()
+            .value,
+        Value::UInt32(0x8500_0300)
     );
 }
 
@@ -321,14 +449,20 @@ fn identity_length_unknown_state_and_point_table_are_strict() {
     raw[0] = 1;
     assert!(Layout::Unit9To1.decode("rx9", &raw).is_err());
     raw[0] = 9;
-    raw[50] = 0xff;
+    raw[50..55].copy_from_slice(&[0xff, 0x12, 0x34, 0x56, 0x78]);
     let values = Layout::Unit9To1.decode("rx9", &raw).unwrap();
     let state = values
         .iter()
-        .find(|p| p.name.ends_with("91UBH.Fire"))
+        .find(|p| p.name == "DATA.Buildings.91UBH.Fire")
         .unwrap();
     assert_eq!(state.quality, Quality::Good);
-    assert_eq!(state.value, Value::UInt32(0));
+    assert_eq!(state.value, Value::UInt32(0xff));
+    let extra = values
+        .iter()
+        .find(|p| p.name == "DATA.Buildings.91UBH.Fire_01")
+        .unwrap();
+    assert_eq!(extra.quality, Quality::Good);
+    assert_eq!(extra.value, Value::UInt32(0x1234_5678));
     for name in ["unit1-receiver", "unit9-receiver"] {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("examples/{name}.toml"));
@@ -362,9 +496,13 @@ fn unsolicited_protocol_has_no_query_and_opc_preserves_alarm_vs_quality() {
         .publish(&task.id, &values, chrono::Utc::now())
         .unwrap();
     let name = "DATA.Buildings.91UBH.Fire";
+    let extra_name = "DATA.Buildings.91UBH.Fire_01";
     let sample = store.sample(name).unwrap();
-    assert_eq!(sample.value, Value::UInt32(3));
+    assert_eq!(sample.value, Value::UInt32(1));
     assert_eq!(sample.quality, Quality::Good);
+    let extra_sample = store.sample(extra_name).unwrap();
+    assert_eq!(extra_sample.value, Value::UInt32(0xC800_0700));
+    assert_eq!(extra_sample.quality, Quality::Good);
     assert_eq!(
         rcd_communicate::opc::data_value(&sample).status,
         Some(opcua::types::StatusCode::Good)
@@ -375,4 +513,7 @@ fn unsolicited_protocol_has_no_query_and_opc_preserves_alarm_vs_quality() {
     let failed = store.sample(name).unwrap();
     assert_eq!(failed.value, Value::UInt32(0));
     assert_eq!(failed.source_timestamp, sample.source_timestamp);
+    let failed_extra = store.sample(extra_name).unwrap();
+    assert_eq!(failed_extra.value, Value::UInt32(0));
+    assert_eq!(failed_extra.source_timestamp, extra_sample.source_timestamp);
 }

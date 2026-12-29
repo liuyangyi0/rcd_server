@@ -211,6 +211,7 @@ impl Subscription {
     }
 
     pub(super) fn remove(&mut self, id: &u32) -> Option<MonitoredItem> {
+        self.notified_monitored_items.remove(id);
         self.monitored_items.remove(id)
     }
 
@@ -221,8 +222,18 @@ impl Subscription {
 
     /// Notify the given monitored item of a new data value.
     pub fn notify_data_value(&mut self, id: &u32, value: DataValue, now: &DateTime) {
+        self.notify_data_value_at(id, value, now, Instant::now());
+    }
+
+    pub(super) fn notify_data_value_at(
+        &mut self,
+        id: &u32,
+        value: DataValue,
+        now: &DateTime,
+        now_instant: Instant,
+    ) {
         if let Some(item) = self.monitored_items.get_mut(id) {
-            if item.notify_data_value(value, now, false) {
+            if item.notify_data_value_at(value, now, now_instant, false) {
                 self.notified_monitored_items.insert(*id);
             }
         }
@@ -455,8 +466,18 @@ impl Subscription {
         }
     }
 
-    fn notifications_available(&self, resend_data: bool) -> bool {
-        if !self.notified_monitored_items.is_empty() {
+    fn notifications_available(
+        &self,
+        resend_data: bool,
+        now: &DateTimeUtc,
+        now_instant: Instant,
+    ) -> bool {
+        let now_dt = DateTime::from(*now);
+        if self.notified_monitored_items.iter().any(|id| {
+            self.monitored_items.get(id).is_some_and(|item| {
+                item.has_notifications() || item.skipped_value_due(&now_dt, now_instant)
+            })
+        }) {
             true
         } else if resend_data {
             self.monitored_items.iter().any(|it| it.1.has_last_value())
@@ -491,7 +512,11 @@ impl Subscription {
         let transition = self.get_state_transition(
             tick_reason,
             SubscriptionStateParams {
-                notifications_available: self.notifications_available(self.resend_data),
+                notifications_available: self.notifications_available(
+                    self.resend_data,
+                    now,
+                    now_instant,
+                ),
                 more_notifications: !self.notifications.is_empty(),
                 publishing_req_queued,
             },
@@ -514,7 +539,7 @@ impl Subscription {
             }
             UpdateStateAction::ReturnNotifications => {
                 let resend_data = std::mem::take(&mut self.resend_data);
-                let messages = self.tick_monitored_items(now, resend_data);
+                let messages = self.tick_monitored_items(now, now_instant, resend_data);
                 for msg in messages {
                     self.enqueue_notification(msg);
                 }
@@ -618,6 +643,7 @@ impl Subscription {
     fn tick_monitored_item(
         monitored_item: &mut MonitoredItem,
         now: &DateTimeUtc,
+        now_instant: Instant,
         resend_data: bool,
         max_notifications: usize,
         triggers: &mut Vec<(u32, u32)>,
@@ -625,7 +651,7 @@ impl Subscription {
         messages: &mut Vec<NotificationMessage>,
         sequence_numbers: &mut Handle,
     ) {
-        monitored_item.maybe_enqueue_skipped_value(&(*now).into());
+        monitored_item.maybe_enqueue_skipped_value_at(&(*now).into(), now_instant);
 
         if monitored_item.is_sampling() && monitored_item.has_new_notifications() {
             triggers.extend(
@@ -659,6 +685,7 @@ impl Subscription {
     fn tick_monitored_items(
         &mut self,
         now: &DateTimeUtc,
+        now_instant: Instant,
         resend_data: bool,
     ) -> Vec<NotificationMessage> {
         let mut notifications = Vec::new();
@@ -671,6 +698,7 @@ impl Subscription {
                 Self::tick_monitored_item(
                     monitored_item,
                     now,
+                    now_instant,
                     resend_data,
                     self.max_notifications_per_publish,
                     &mut triggers,
@@ -679,7 +707,13 @@ impl Subscription {
                     &mut self.sequence_number,
                 );
             }
+            self.notified_monitored_items.retain(|item_id| {
+                self.monitored_items
+                    .get(item_id)
+                    .is_some_and(MonitoredItem::has_skipped_value)
+            });
         } else {
+            let mut deferred_items = Vec::new();
             for item_id in self.notified_monitored_items.drain() {
                 let Some(monitored_item) = self.monitored_items.get_mut(&item_id) else {
                     continue;
@@ -687,6 +721,7 @@ impl Subscription {
                 Self::tick_monitored_item(
                     monitored_item,
                     now,
+                    now_instant,
                     resend_data,
                     self.max_notifications_per_publish,
                     &mut triggers,
@@ -694,7 +729,11 @@ impl Subscription {
                     &mut messages,
                     &mut self.sequence_number,
                 );
+                if monitored_item.has_skipped_value() {
+                    deferred_items.push(item_id);
+                }
             }
+            self.notified_monitored_items.extend(deferred_items);
         }
 
         self.handle_triggers(now, triggers, &mut notifications, &mut messages);
@@ -978,10 +1017,8 @@ mod tests {
     #[test]
     fn monitored_item_triggers() {
         let mut sub = Subscription::new(1, true, Duration::from_millis(100), 100, 20, 1, 100, 1000);
-        let start = Instant::now();
         let start_dt = Utc::now();
 
-        sub.last_time_publishing_interval_elapsed = start;
         for i in 0..4 {
             sub.insert(
                 i + 1,
@@ -1006,20 +1043,22 @@ mod tests {
                 ),
             );
         }
+        let start = Instant::now();
+        sub.last_time_publishing_interval_elapsed = start;
         sub.get_mut(&1).unwrap().set_triggering(&[1, 2, 3, 4], &[]);
         // Notify the two sampling items and the disabled item
         let (otime, time_inst) = offset(start_dt, start, 100);
         let time = otime.into();
-        sub.notify_data_value(&2, DataValue::new_at(1, time), &time);
-        sub.notify_data_value(&3, DataValue::new_at(1, time), &time);
-        sub.notify_data_value(&4, DataValue::new_at(1, time), &time);
+        sub.notify_data_value_at(&2, DataValue::new_at(1, time), &time, time_inst);
+        sub.notify_data_value_at(&3, DataValue::new_at(1, time), &time, time_inst);
+        sub.notify_data_value_at(&4, DataValue::new_at(1, time), &time, time_inst);
 
         // Should not cause a notification
         sub.tick(&otime, time_inst, TickReason::TickTimerFired, true);
         assert!(sub.take_notification().is_none());
 
         // Notify the first item
-        sub.notify_data_value(&1, DataValue::new_at(1, time), &time);
+        sub.notify_data_value_at(&1, DataValue::new_at(1, time), &time, time_inst);
         let (time, time_inst) = offset(start_dt, start, 200);
         sub.tick(&time, time_inst, TickReason::TickTimerFired, true);
         let notif = sub.take_notification().unwrap();
@@ -1030,6 +1069,99 @@ mod tests {
                 panic!("Wrong notification type");
             };
         }
+    }
+
+    #[test]
+    fn delayed_sampling_retains_skipped_item_across_shorter_publishing_intervals() {
+        // Publishing interval 50ms < sampling interval 100ms.
+        let mut sub = Subscription::new(1, true, Duration::from_millis(50), 100, 20, 1, 100, 1000);
+        let start_dt = Utc::now();
+        sub.insert(
+            1,
+            new_monitored_item(
+                1,
+                ReadValueId {
+                    node_id: NodeId::new(2, "slow_sample"),
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                MonitoringMode::Reporting,
+                FilterType::None,
+                SamplingInterval::NonZero(TimeDelta::milliseconds(100)),
+                true,
+                Some(DataValue::new_at(10, start_dt.into())),
+            ),
+        );
+        sub.insert(
+            2,
+            new_monitored_item(
+                2,
+                ReadValueId {
+                    node_id: NodeId::new(2, "fast_sample"),
+                    attribute_id: AttributeId::Value as u32,
+                    ..Default::default()
+                },
+                MonitoringMode::Reporting,
+                FilterType::None,
+                SamplingInterval::Zero,
+                true,
+                Some(DataValue::new_at(100, start_dt.into())),
+            ),
+        );
+        let start = Instant::now();
+        sub.last_time_publishing_interval_elapsed = start;
+
+        // Creating -> Normal, then flush initial values at t=50ms.
+        sub.tick(&start_dt, start, TickReason::TickTimerFired, true);
+        let (t50_dt, t50_inst) = offset(start_dt, start, 50);
+        sub.tick(&t50_dt, t50_inst, TickReason::TickTimerFired, true);
+        let initial = sub.take_notification().expect("initial notification");
+        assert_eq!(get_notifications(&initial).len(), 2);
+
+        // At t=75ms: item 1 changes (delayed until >=100ms), item 2 changes immediately.
+        let (t75_dt, t75_inst) = offset(start_dt, start, 75);
+        let mut offline = DataValue::new_at(0, t75_dt.into());
+        offline.status = Some(StatusCode::BadNoCommunication);
+        sub.notify_data_value_at(&1, offline, &t75_dt.into(), t75_inst);
+        sub.notify_data_value_at(&2, DataValue::new_at(101, t75_dt.into()), &t75_dt.into(), t75_inst);
+
+        // At t=100ms: item 1 is now due (100ms since start); wait — test first with an earlier tick at t=90ms
+        // by using publishing_interval=50ms? Start at t=50ms after initial, so next publishing tick is t=100ms.
+        // Push another change at t=125ms (only 25ms after t=100ms) and verify t=150ms keeps item 1 deferred!
+        let (t100_dt, t100_inst) = offset(start_dt, start, 100);
+        sub.tick(&t100_dt, t100_inst, TickReason::TickTimerFired, true);
+        let msg100 = sub.take_notification().expect("t=100ms notifications");
+        assert_eq!(get_notifications(&msg100).len(), 2);
+
+        // Now item 1 last sampled at t=100ms. At t=125ms: item 1 changes again (due at t=200ms),
+        // and item 2 also changes so tick_monitored_items actually runs at t=150ms!
+        let (t125_dt, t125_inst) = offset(start_dt, start, 125);
+        sub.notify_data_value_at(&1, DataValue::new_at(20, t125_dt.into()), &t125_dt.into(), t125_inst);
+        sub.notify_data_value_at(&2, DataValue::new_at(102, t125_dt.into()), &t125_dt.into(), t125_inst);
+
+        // At t=150ms: item 2 publishes, item 1 is NOT due yet and MUST remain deferred in notified_monitored_items.
+        let (t150_dt, t150_inst) = offset(start_dt, start, 150);
+        sub.tick(&t150_dt, t150_inst, TickReason::TickTimerFired, true);
+        let msg150 = sub.take_notification().expect("t=150ms item 2 notification");
+        let notifs150 = get_notifications(&msg150);
+        assert_eq!(notifs150.len(), 1);
+        let Notification::MonitoredItemNotification(m2) = &notifs150[0] else {
+            panic!("expected data change");
+        };
+        assert_eq!(m2.value.value, Some(Variant::Int32(102)));
+
+        // At t=200ms: without any further notifications, item 1's deferred update MUST now be emitted!
+        let (t200_dt, t200_inst) = offset(start_dt, start, 200);
+        sub.tick(&t200_dt, t200_inst, TickReason::TickTimerFired, true);
+        let msg200 = sub
+            .take_notification()
+            .expect("t=200ms deferred item 1 notification must not be lost");
+        let notifs200 = get_notifications(&msg200);
+        assert_eq!(notifs200.len(), 1);
+        let Notification::MonitoredItemNotification(m1) = &notifs200[0] else {
+            panic!("expected data change");
+        };
+        assert_eq!(m1.value.value, Some(Variant::Int32(20)));
     }
 
     #[test]

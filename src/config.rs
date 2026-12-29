@@ -2,7 +2,7 @@
 //!
 //! 从 `config/config.toml` 文件中加载串口参数、服务器参数和全局设置。
 
-use log::info;
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use serialport::{DataBits, Parity, StopBits};
 use std::net::SocketAddr;
@@ -10,7 +10,10 @@ use std::net::SocketAddr;
 use crate::logging::LoggingConfig;
 
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1;
+pub const MAX_SERIAL_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_POLL_INTERVAL_MS: u64 = 3_600_000;
 pub const DEFAULT_COMMAND_RETRY_COUNT: u32 = 3;
+pub const MAX_COMMAND_RETRY_COUNT: u32 = 20;
 pub const DEFAULT_COMMAND_INTERVAL_MS: u64 = 0;
 pub const MAX_COMMAND_INTERVAL_MS: u64 = 60_000;
 pub const DEFAULT_QUERY_RETRY_COUNT: u32 = 0;
@@ -85,7 +88,7 @@ impl CalculationMode {
 
 /// 下级是否执行并发布 calc.toml 中的计算点。
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Calculation {
     pub mode: CalculationMode,
 }
@@ -255,6 +258,101 @@ pub fn config_dir() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     Ok(crate::runtime_paths::current()?.config)
 }
 
+/// 检测 `config.toml` 中未被当前版本识别的根级或节级配置项。
+///
+/// 未知字段不会阻断启动或配置保存（保持向后兼容），但会在启动日志和配置校验中发出警告。
+pub fn find_unknown_config_keys(content: &str) -> Vec<String> {
+    let Ok(value) = toml::from_str::<toml::Value>(content) else {
+        return Vec::new();
+    };
+    let Some(root) = value.as_table() else {
+        return Vec::new();
+    };
+
+    const KNOWN_ROOT: &[&str] = &["server", "serial", "settings", "logging", "calculation"];
+    const KNOWN_SERVER: &[&str] = &["primary_ip", "secondary_ip", "run_on", "current_run"];
+    const KNOWN_SERIAL: &[&str] = &[
+        "baud_rate",
+        "data_bits",
+        "parity",
+        "stop_bits",
+        "flow_control",
+    ];
+    const KNOWN_SETTINGS: &[&str] = &[
+        "timeout",
+        "poll_interval_ms",
+        "command_retry_count",
+        "command_interval_ms",
+        "query_retry_count",
+        "parity_switch_delay_ms",
+        "transmit_settle_guard_ms",
+    ];
+    const KNOWN_LOGGING: &[&str] = &[
+        "level",
+        "directory",
+        "basename",
+        "duplicate_to_stderr",
+        "rotate_age",
+        "rotate_size_bytes",
+        "keep_files",
+        "write_mode",
+        "serial_frame_logs",
+        "opcua_transport_errors",
+        "http_push",
+    ];
+    const KNOWN_HTTP_PUSH: &[&str] = &[
+        "enabled",
+        "url",
+        "source_id",
+        "batch_interval_ms",
+        "batch_size",
+        "queue_capacity",
+        "spool_directory",
+        "spool_max_bytes",
+        "request_timeout_ms",
+    ];
+    const KNOWN_CALCULATION: &[&str] = &["mode"];
+
+    let mut unknown = Vec::new();
+    for key in root.keys() {
+        if !KNOWN_ROOT.contains(&key.as_str()) {
+            unknown.push(key.clone());
+        }
+    }
+
+    for (section, known) in [
+        ("server", KNOWN_SERVER),
+        ("serial", KNOWN_SERIAL),
+        ("settings", KNOWN_SETTINGS),
+        ("logging", KNOWN_LOGGING),
+        ("calculation", KNOWN_CALCULATION),
+    ] {
+        if let Some(table) = root.get(section).and_then(toml::Value::as_table) {
+            for key in table.keys() {
+                if !known.contains(&key.as_str()) {
+                    unknown.push(format!("{section}.{key}"));
+                }
+            }
+        }
+    }
+
+    if let Some(http_push) = root
+        .get("logging")
+        .and_then(toml::Value::as_table)
+        .and_then(|logging| logging.get("http_push"))
+        .and_then(toml::Value::as_table)
+    {
+        for key in http_push.keys() {
+            if !KNOWN_HTTP_PUSH.contains(&key.as_str()) {
+                unknown.push(format!("logging.http_push.{key}"));
+            }
+        }
+    }
+
+    unknown.sort();
+    unknown
+}
+
 /// 从可执行文件同级的 `config/config.toml` 读取并反序列化配置。
 pub fn init_config() -> Result<Config, Box<dyn std::error::Error>> {
     let config_path = config_dir()?.join("config.toml");
@@ -262,6 +360,13 @@ pub fn init_config() -> Result<Config, Box<dyn std::error::Error>> {
 
     let config_str = std::fs::read_to_string(&config_path)?;
     let config: Config = toml::from_str(&config_str)?;
+    let unknown_keys = find_unknown_config_keys(&config_str);
+    if !unknown_keys.is_empty() {
+        warn!(
+            "config.toml 包含未识别的配置项（已忽略，不影响启动）: {}",
+            unknown_keys.join(", ")
+        );
+    }
     Ok(config)
 }
 
@@ -395,14 +500,19 @@ mode = "manager"
     }
 
     #[test]
-    fn calculation_mode_rejects_unknown_values_and_fields() {
-        for calculation in [
-            "[calculation]\nmode = \"automatic\"\n",
-            "[calculation]\nmode = \"manager\"\nautomatic = true\n",
-        ] {
-            let content = format!("{BASE_CONFIG}\n[settings]\ntimeout = 300\n{calculation}");
-            assert!(toml::from_str::<Config>(&content).is_err());
-        }
+    fn calculation_mode_rejects_unknown_values_and_warns_on_unknown_fields() {
+        let invalid_value = format!("{BASE_CONFIG}\n[settings]\ntimeout = 300\n[calculation]\nmode = \"automatic\"\n");
+        assert!(toml::from_str::<Config>(&invalid_value).is_err());
+
+        let unknown_field = format!(
+            "{BASE_CONFIG}\n[settings]\ntimeout = 300\n[calculation]\nmode = \"manager\"\nautomatic = true\n"
+        );
+        let parsed: Config = toml::from_str(&unknown_field).unwrap();
+        assert_eq!(parsed.calculation.mode, CalculationMode::Manager);
+        assert_eq!(
+            find_unknown_config_keys(&unknown_field),
+            vec!["calculation.automatic".to_string()]
+        );
     }
 
     #[test]
@@ -435,5 +545,65 @@ mode = "manager"
         );
         assert!(advertised_host_from_server_address("0.0.0.0:11001").is_err());
         assert!(advertised_host_from_server_address("[::]:11001").is_err());
+    }
+
+    #[test]
+    fn unknown_fields_are_tolerated_and_detected_across_all_config_sections() {
+        let clean = format!(
+            "{BASE_CONFIG}\n[settings]\ntimeout = 300\npoll_interval_ms = 1\ncommand_retry_count = 3\ncommand_interval_ms = 0\nquery_retry_count = 0\nparity_switch_delay_ms = 1\ntransmit_settle_guard_ms = 1\n[logging]\nlevel = \"warn,rcd_server=info\"\ndirectory = \"logs\"\nbasename = \"rcd_server\"\nduplicate_to_stderr = \"warn\"\nrotate_age = \"day\"\nrotate_size_bytes = 1048576\nkeep_files = 30\nwrite_mode = \"buffer_and_flush\"\nserial_frame_logs = false\nopcua_transport_errors = false\n[logging.http_push]\nenabled = false\nurl = \"\"\nsource_id = \"\"\nbatch_interval_ms = 500\nbatch_size = 100\nqueue_capacity = 10000\nspool_directory = \"push-spool\"\nspool_max_bytes = 16777216\nrequest_timeout_ms = 3000\n[calculation]\nmode = \"local\"\n"
+        );
+        assert!(toml::from_str::<Config>(&clean).is_ok());
+        assert!(find_unknown_config_keys(&clean).is_empty());
+
+        for (snippet, expected_key) in [
+            (
+                format!("extra_root = true\n{BASE_CONFIG}\n[settings]\ntimeout = 300\n"),
+                "extra_root",
+            ),
+            (
+                format!(
+                    "{}\n[settings]\ntimeout = 300\n",
+                    BASE_CONFIG.replace(
+                        "current_run = \"primary\"",
+                        "current_run = \"primary\"\nunknown_server = 1"
+                    )
+                ),
+                "server.unknown_server",
+            ),
+            (
+                format!(
+                    "{}\n[settings]\ntimeout = 300\n",
+                    BASE_CONFIG.replace(
+                        "flow_control = \"none\"",
+                        "flow_control = \"none\"\nunknown_serial = 1"
+                    )
+                ),
+                "serial.unknown_serial",
+            ),
+            (
+                format!("{BASE_CONFIG}\n[settings]\ntimeout = 300\ntimeuot = 50\n"),
+                "settings.timeuot",
+            ),
+            (
+                format!("{BASE_CONFIG}\n[settings]\ntimeout = 300\n[logging]\nunknown_log = true\n"),
+                "logging.unknown_log",
+            ),
+            (
+                format!(
+                    "{BASE_CONFIG}\n[settings]\ntimeout = 300\n[logging.http_push]\nflush_interval_ms = 500\n"
+                ),
+                "logging.http_push.flush_interval_ms",
+            ),
+        ] {
+            assert!(
+                toml::from_str::<Config>(&snippet).is_ok(),
+                "legacy/unknown field must not fail startup deserialization:\n{snippet}"
+            );
+            assert_eq!(
+                find_unknown_config_keys(&snippet),
+                vec![expected_key.to_string()],
+                "failed to detect unknown key in:\n{snippet}"
+            );
+        }
     }
 }

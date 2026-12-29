@@ -36,7 +36,7 @@ fn configure_limits(builder: &mut ServerBuilder, point_count: usize) {
     limits.subscriptions.max_monitored_items_per_sub = point_count.saturating_add(512).max(1000);
     // Requests remain batched (1000 items/references by default), not unbounded.
     limits.max_message_size = 16 * 1024 * 1024;
-    limits.max_string_length = limits.max_string_length.max(64 * 1024);
+    limits.max_string_length = limits.max_string_length.max(16 * 1024 * 1024);
     limits.max_chunk_count = 256;
 }
 
@@ -119,6 +119,8 @@ fn variable_access(
     let id = NodeId::new(ns, id);
     let description = if name.starts_with("DATA.Buildings.") && name.ends_with(".Fire") {
         crate::unit_report::FIRE_DESCRIPTION
+    } else if name.starts_with("DATA.Buildings.") && name.ends_with(".Fire_01") {
+        crate::unit_report::FIRE_EXTRA_DESCRIPTION
     } else {
         name
     };
@@ -342,7 +344,7 @@ pub async fn serve(
         for (name, value) in [
             (
                 "SoftwareVersion",
-                Value::String(env!("CARGO_PKG_VERSION").into()),
+                Value::String(crate::build_info::current().version.into()),
             ),
             ("InstanceId", Value::String(config.instance_id.clone())),
             ("ProtocolReady", Value::Boolean(protocol_ready)),
@@ -680,7 +682,7 @@ fn publish_operations(
             ns,
             "Operations/SoftwareVersion",
             "SoftwareVersion",
-            &Value::String(env!("CARGO_PKG_VERSION").into()),
+            &Value::String(crate::build_info::current().version.into()),
             &root,
         )?;
         if !MethodBuilder::new(&method, QualifiedName::new(ns, "Execute"), "Execute")
@@ -704,12 +706,21 @@ fn publish_operations(
     }
     manager.inner().add_method_callback(method, move |args| {
         let response = match args {
-            [Variant::String(request)] => operations.execute_json(request.as_ref()),
+            [Variant::String(request)] => run_blocking(|| operations.execute_json(request.as_ref())),
             _ => serde_json::json!({"ok":false,"error":{"code":"invalid_request","message":"Execute expects one String Request"}}).to_string(),
         };
         Ok(vec![Variant::String(response.into())])
     });
     Ok(())
+}
+
+fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 #[cfg(test)]
@@ -724,6 +735,22 @@ mod tests {
         assert_eq!(limits.subscriptions.max_monitored_items_per_sub, 25_512);
         assert_eq!(limits.subscriptions.min_sampling_interval_ms, 100.0);
         assert_eq!(limits.operational.max_monitored_items_per_call, 1000);
+        assert_eq!(limits.max_message_size, 16 * 1024 * 1024);
+        assert_eq!(limits.max_string_length, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn run_blocking_executes_safely_outside_and_inside_tokio_runtimes() {
+        assert_eq!(run_blocking(|| 7usize), 7);
+        let current = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(current.block_on(async { run_blocking(|| 11usize) }), 11);
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        assert_eq!(multi.block_on(async { run_blocking(|| 13usize) }), 13);
     }
 
     #[test]

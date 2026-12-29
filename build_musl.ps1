@@ -32,6 +32,9 @@ function Copy-DirExcludingTarget {
         [Parameter(Mandatory = $true)]
         [string]$Destination
     )
+    if (!(Test-Path -LiteralPath $Source)) {
+        throw "构建源码目录不存在: $Source"
+    }
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     $prevPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -76,14 +79,24 @@ try {
     Write-Host "=== 3. 安装系统依赖 ===" -ForegroundColor Cyan
     Invoke-DockerChecked @("exec", $ContainerName, "apk", "add", "--no-cache", "musl-dev", "pkgconfig") "安装系统依赖失败！"
 
-Write-Host "=== 4. 拷贝源码到容器 ===" -ForegroundColor Cyan
-docker exec $ContainerName mkdir -p /app
-docker cp src ${ContainerName}:/app/src
-docker cp crates ${ContainerName}:/app/crates
-docker cp serialport-rs ${ContainerName}:/app/serialport-rs
-docker cp Cargo.toml ${ContainerName}:/app/Cargo.toml
-docker cp Cargo.lock ${ContainerName}:/app/Cargo.lock
-docker cp pki ${ContainerName}:/app/pki
+    Write-Host "=== 4. 拷贝源码到容器（排除 target/.git，不包含本地 pki） ===" -ForegroundColor Cyan
+    Remove-StageDir
+    New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+    foreach ($dirName in @("src", "crates", "serialport-rs", "vendor")) {
+        Copy-DirExcludingTarget -Source (Join-Path $ProjectRoot $dirName) -Destination (Join-Path $StageDir $dirName)
+    }
+
+    Invoke-DockerChecked @("exec", $ContainerName, "mkdir", "-p", "/app") "创建容器工作目录失败！"
+    foreach ($dirName in @("src", "crates", "serialport-rs", "vendor")) {
+        Invoke-DockerChecked @("cp", (Join-Path $StageDir $dirName), "${ContainerName}:/app/$dirName") "拷贝 $dirName 失败！"
+    }
+    foreach ($fileName in @("Cargo.toml", "Cargo.lock")) {
+        $filePath = Join-Path $ProjectRoot $fileName
+        if (!(Test-Path -LiteralPath $filePath)) {
+            throw "缺少必要构建文件: $filePath"
+        }
+        Invoke-DockerChecked @("cp", $filePath, "${ContainerName}:/app/$fileName") "拷贝 $fileName 失败！"
+    }
 
     Write-Host "=== 5. 编译 (release) ===" -ForegroundColor Cyan
     Invoke-DockerChecked @("exec", "-w", "/app", $ContainerName, "cargo", "build", "--locked", "--release", "--bin", "rcd_server", "--target", "x86_64-unknown-linux-musl") "编译失败！"

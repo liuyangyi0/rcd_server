@@ -111,7 +111,7 @@ struct Lookup {
     reply: mpsc::Sender<Result<LookupResult, String>>,
 }
 enum LookupResult {
-    Snapshot(Snapshot),
+    Snapshot(Box<Snapshot>),
     Retired,
     Missing,
 }
@@ -234,7 +234,7 @@ impl Tracker {
 
     pub fn get(&self, manager: &str, command: &str) -> Result<Option<Snapshot>, String> {
         Ok(match self.lookup(manager, command)? {
-            LookupResult::Snapshot(value) => Some(value),
+            LookupResult::Snapshot(value) => Some(*value),
             LookupResult::Retired | LookupResult::Missing => None,
         })
     }
@@ -245,7 +245,7 @@ impl Tracker {
             if let Some(value) = s.entries.get(&key(manager, command)) {
                 let mut value = value.clone();
                 value.audit_incomplete |= !s.error.is_empty();
-                return Ok(LookupResult::Snapshot(value));
+                return Ok(LookupResult::Snapshot(Box::new(value)));
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -308,7 +308,7 @@ impl Tracker {
                 if existing.request_hash != hash {
                     return Err("command ID reused with different content".into());
                 }
-                return Ok((existing, false));
+                return Ok((*existing, false));
             }
             Ok(LookupResult::Retired) => {
                 return Err("command evidence retired; never replayed".into())
@@ -549,7 +549,7 @@ fn lookup_journal(
     command: &str,
 ) -> Result<Option<Snapshot>, String> {
     Ok(match lookup_identity(path, gateway, manager, command)? {
-        LookupResult::Snapshot(v) => Some(v),
+        LookupResult::Snapshot(v) => Some(*v),
         _ => None,
     })
 }

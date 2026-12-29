@@ -19,6 +19,24 @@ fn eval_value_same(a: &EvalValue, b: &EvalValue) -> bool {
     }
 }
 
+fn value_same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::UInt(x), Value::UInt(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::Double(x), Value::Double(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    }
+}
+
+/// 计算点对外发布的质量语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalcQuality {
+    Good,
+    WaitingForInitialData,
+    NoCommunication,
+}
+
 /// 持有 [`CalcEngine`] 与全局变量累加器的运行器。
 ///
 /// 每次收到 [`DeviceStatus`] 时：
@@ -27,22 +45,40 @@ fn eval_value_same(a: &EvalValue, b: &EvalValue) -> bool {
 /// 3. 若所有依赖变量的值和质量均未变化，则直接复用上次计算结果，避免无意义重算。
 pub struct CalcRunner {
     engine: Arc<CalcEngine>,
+    rule_base_deps: HashMap<String, Vec<String>>,
     global_vars: HashMap<String, EvalValue>,
     valid_vars: HashMap<String, bool>,
+    waiting_vars: HashSet<String>,
     device_keys: HashMap<(String, u8), HashSet<String>>,
     key_owner: HashMap<String, (String, u8)>,
     last_results: Option<Vec<(String, Value, bool)>>,
+    last_published: Option<Vec<(String, Value, CalcQuality)>>,
 }
 
 impl CalcRunner {
     pub fn new(engine: Arc<CalcEngine>) -> Self {
+        let mut rule_base_deps: HashMap<String, Vec<String>> = HashMap::new();
+        for (output, direct_deps) in engine.output_dependencies() {
+            let mut deps = HashSet::new();
+            for dep in direct_deps {
+                if let Some(upstream) = rule_base_deps.get(dep) {
+                    deps.extend(upstream.iter().cloned());
+                } else {
+                    deps.insert(dep.clone());
+                }
+            }
+            rule_base_deps.insert(output.to_string(), deps.into_iter().collect());
+        }
         Self {
             engine,
+            rule_base_deps,
             global_vars: HashMap::new(),
             valid_vars: HashMap::new(),
+            waiting_vars: HashSet::new(),
             device_keys: HashMap::new(),
             key_owner: HashMap::new(),
             last_results: None,
+            last_published: None,
         }
     }
 
@@ -59,18 +95,64 @@ impl CalcRunner {
         &mut self,
         statuses: &[DeviceStatus],
     ) -> Vec<(String, Value, bool)> {
-        self.global_vars.clear();
-        self.valid_vars.clear();
-        self.device_keys.clear();
-        self.key_owner.clear();
-        self.last_results = None;
+        let all_cached: HashSet<(String, u8)> = statuses
+            .iter()
+            .map(|s| (s.com.clone(), s.device_id))
+            .collect();
+        self.seed_statuses(statuses, &all_cached);
         if self.engine.is_empty() {
             return Vec::new();
         }
+        let results = self.run_with_quality();
+        self.last_results = Some(results.clone());
+        let published = results
+            .iter()
+            .map(|(kks, val, valid)| (kks.clone(), val.clone(), self.classify_quality(kks, *valid)))
+            .collect();
+        self.last_published = Some(published);
+        results
+    }
+
+    /// 用启动基线与已缓存设备集合重建计算上下文，区分尚未首采的依赖（`WaitingForInitialData`）
+    /// 与确认通信失败的依赖（`NoCommunication`）。
+    pub fn rebuild_from_initial_statuses(
+        &mut self,
+        statuses: &[DeviceStatus],
+        cached_keys: &HashSet<(String, u8)>,
+    ) -> Vec<(String, Value, CalcQuality)> {
+        self.seed_statuses(statuses, cached_keys);
+        if self.engine.is_empty() {
+            return Vec::new();
+        }
+        let raw = self.run_with_quality();
+        self.last_results = Some(raw.clone());
+        let published: Vec<(String, Value, CalcQuality)> = raw
+            .into_iter()
+            .map(|(kks, val, valid)| {
+                let quality = self.classify_quality(&kks, valid);
+                (kks, val, quality)
+            })
+            .collect();
+        self.last_published = Some(published.clone());
+        published
+    }
+
+    fn seed_statuses(&mut self, statuses: &[DeviceStatus], cached_keys: &HashSet<(String, u8)>) {
+        self.global_vars.clear();
+        self.valid_vars.clear();
+        self.waiting_vars.clear();
+        self.device_keys.clear();
+        self.key_owner.clear();
+        self.last_results = None;
+        self.last_published = None;
+        if self.engine.is_empty() {
+            return;
+        }
         let required = self.engine.required_base_variable_set();
         for status in statuses {
-            let valid = status.com_status && status.device_status;
             let device_key = (status.com.clone(), status.device_id);
+            let is_cached = cached_keys.contains(&device_key);
+            let valid = is_cached && status.com_status && status.device_status;
             let mut owned_any = false;
             for (kks, val) in &status.value {
                 if !required.contains(kks) {
@@ -80,6 +162,9 @@ impl CalcRunner {
                 self.global_vars
                     .insert(kks.clone(), EvalValue::from_model_value(val));
                 self.valid_vars.insert(kks.clone(), valid);
+                if !is_cached {
+                    self.waiting_vars.insert(kks.clone());
+                }
                 self.key_owner.insert(kks.clone(), device_key.clone());
             }
             if owned_any {
@@ -91,26 +176,33 @@ impl CalcRunner {
                 }
             }
         }
-        let results = self.run_with_quality();
-        self.last_results = Some(results.clone());
-        results
     }
 
-    /// 处理一次设备状态更新，返回本轮所有公式的计算结果。
-    ///
-    /// 空引擎情况下返回空 `Vec`，不进行任何累加，避免无谓分配。
-    pub fn on_update(&mut self, status: &DeviceStatus) -> Vec<(String, Value)> {
-        self.on_update_with_quality(status)
-            .into_iter()
-            .map(|(kks, value, _valid)| (kks, value))
-            .collect()
-    }
-
-    /// 处理设备状态更新，并返回计算值及其输入有效性。
-    pub fn on_update_with_quality(&mut self, status: &DeviceStatus) -> Vec<(String, Value, bool)> {
-        if self.engine.is_empty() {
-            return Vec::new();
+    fn classify_quality(&self, kks_calc: &str, valid: bool) -> CalcQuality {
+        if valid {
+            return CalcQuality::Good;
         }
+        let Some(deps) = self.rule_base_deps.get(kks_calc) else {
+            return CalcQuality::NoCommunication;
+        };
+        let mut has_waiting = false;
+        for dep in deps {
+            if self.waiting_vars.contains(dep) {
+                has_waiting = true;
+            } else if !self.valid_vars.contains_key(dep)
+                || self.valid_vars.get(dep) == Some(&false)
+            {
+                return CalcQuality::NoCommunication;
+            }
+        }
+        if has_waiting {
+            CalcQuality::WaitingForInitialData
+        } else {
+            CalcQuality::NoCommunication
+        }
+    }
+
+    fn apply_status_update(&mut self, status: &DeviceStatus) -> bool {
         let required = self.engine.required_base_variable_set();
         let valid = status.com_status && status.device_status;
         let device_key = (status.com.clone(), status.device_id);
@@ -122,6 +214,9 @@ impl CalcRunner {
                 continue;
             }
             present_required.push(kks);
+            if self.waiting_vars.remove(kks) {
+                changed = true;
+            }
             let next_val = EvalValue::from_model_value(val);
             let value_changed = self
                 .global_vars
@@ -142,10 +237,14 @@ impl CalcRunner {
             for old_kks in prev_keys {
                 if !status.value.contains_key(old_kks)
                     && self.key_owner.get(old_kks) == Some(&device_key)
-                    && self.valid_vars.get(old_kks) != Some(&false)
                 {
-                    self.valid_vars.insert(old_kks.clone(), false);
-                    changed = true;
+                    if self.waiting_vars.remove(old_kks) {
+                        changed = true;
+                    }
+                    if self.valid_vars.get(old_kks) != Some(&false) {
+                        self.valid_vars.insert(old_kks.clone(), false);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -157,6 +256,26 @@ impl CalcRunner {
             }
         }
 
+        changed
+    }
+
+    /// 处理一次设备状态更新，返回本轮所有公式的计算结果。
+    ///
+    /// 空引擎情况下返回空 `Vec`，不进行任何累加，避免无谓分配。
+    pub fn on_update(&mut self, status: &DeviceStatus) -> Vec<(String, Value)> {
+        self.on_update_with_quality(status)
+            .into_iter()
+            .map(|(kks, value, _valid)| (kks, value))
+            .collect()
+    }
+
+    /// 处理设备状态更新，并返回计算值及其输入有效性。
+    pub fn on_update_with_quality(&mut self, status: &DeviceStatus) -> Vec<(String, Value, bool)> {
+        if self.engine.is_empty() {
+            return Vec::new();
+        }
+        let changed = self.apply_status_update(status);
+
         if !changed {
             if let Some(cached) = &self.last_results {
                 return cached.clone();
@@ -165,7 +284,48 @@ impl CalcRunner {
 
         let results = self.run_with_quality();
         self.last_results = Some(results.clone());
+        let published = results
+            .iter()
+            .map(|(kks, val, valid)| (kks.clone(), val.clone(), self.classify_quality(kks, *valid)))
+            .collect();
+        self.last_published = Some(published);
         results
+    }
+
+    /// 增量处理设备状态更新：仅返回相对上次发布结果发生值或质量变化的计算点，
+    /// 避免每帧全量重写未变化的 OPC UA 计算节点，并保留未首采依赖的 `WaitingForInitialData` 语义。
+    pub fn on_update_delta(&mut self, status: &DeviceStatus) -> Vec<(String, Value, CalcQuality)> {
+        if self.engine.is_empty() {
+            return Vec::new();
+        }
+        let changed = self.apply_status_update(status);
+        if !changed && self.last_published.is_some() {
+            return Vec::new();
+        }
+
+        let raw = self.run_with_quality();
+        self.last_results = Some(raw.clone());
+        let next_published: Vec<(String, Value, CalcQuality)> = raw
+            .into_iter()
+            .map(|(kks, val, valid)| {
+                let quality = self.classify_quality(&kks, valid);
+                (kks, val, quality)
+            })
+            .collect();
+
+        let delta = match &self.last_published {
+            Some(prev) => next_published
+                .iter()
+                .zip(prev.iter())
+                .filter(|((nk, nv, nq), (pk, pv, pq))| {
+                    nk != pk || !value_same(nv, pv) || nq != pq
+                })
+                .map(|(next, _)| next.clone())
+                .collect(),
+            None => next_published.clone(),
+        };
+        self.last_published = Some(next_published);
+        delta
     }
 
     fn run_with_quality(&self) -> Vec<(String, Value, bool)> {
@@ -358,5 +518,122 @@ mod tests {
         // COM1 空帧不再影响已被 COM2 接管的变量 a
         let after = runner.on_update_with_quality(&status("COM1", 1, &[]));
         assert_eq!(after, vec![("out".to_string(), Value::UInt(9), true)]);
+    }
+
+    #[test]
+    fn incremental_delta_skips_unchanged_outputs_and_preserves_waiting_until_dependency_reports() {
+        let engine = CalcEngine::new(vec![
+            make_rule("out_a", "uint", "a + 1"),
+            make_rule("out_b", "uint", "b + 1"),
+        ])
+        .unwrap();
+        let mut runner = CalcRunner::new(Arc::new(engine));
+
+        let mut base_a = status("COM1", 1, &[("a", Value::UInt(0))]);
+        base_a.com_status = false;
+        base_a.device_status = false;
+        let mut base_b = status("COM2", 2, &[("b", Value::UInt(0))]);
+        base_b.com_status = false;
+        base_b.device_status = false;
+
+        let initial = runner.rebuild_from_initial_statuses(&[base_a, base_b], &HashSet::new());
+        assert_eq!(
+            initial,
+            vec![
+                (
+                    "out_a".to_string(),
+                    Value::UInt(1),
+                    CalcQuality::WaitingForInitialData
+                ),
+                (
+                    "out_b".to_string(),
+                    Value::UInt(1),
+                    CalcQuality::WaitingForInitialData
+                ),
+            ]
+        );
+
+        // Unrelated device update must produce zero calc delta updates.
+        assert!(runner
+            .on_update_delta(&status("COM3", 3, &[("x", Value::UInt(99))]))
+            .is_empty());
+
+        // Device 2 reports first valid frame: only out_b changes; out_a stays WaitingForInitialData (not emitted as BadNoCommunication).
+        let d1 = runner.on_update_delta(&status("COM2", 2, &[("b", Value::UInt(10))]));
+        assert_eq!(
+            d1,
+            vec![("out_b".to_string(), Value::UInt(11), CalcQuality::Good)]
+        );
+
+        // Duplicate Device 2 frame produces zero calc delta updates.
+        assert!(runner
+            .on_update_delta(&status("COM2", 2, &[("b", Value::UInt(10))]))
+            .is_empty());
+
+        // Device 1 actually fails communication: out_a transitions from WaitingForInitialData -> NoCommunication.
+        let mut dev1_offline = status("COM1", 1, &[("a", Value::UInt(0))]);
+        dev1_offline.device_status = false;
+        let d2 = runner.on_update_delta(&dev1_offline);
+        assert_eq!(
+            d2,
+            vec![(
+                "out_a".to_string(),
+                Value::UInt(1),
+                CalcQuality::NoCommunication
+            )]
+        );
+
+        // Repeated Device 1 offline frame produces zero calc delta updates.
+        assert!(runner.on_update_delta(&dev1_offline).is_empty());
+
+        // Device 1 recovers: only out_a transitions to Good.
+        let d3 = runner.on_update_delta(&status("COM1", 1, &[("a", Value::UInt(5))]));
+        assert_eq!(
+            d3,
+            vec![("out_a".to_string(), Value::UInt(6), CalcQuality::Good)]
+        );
+    }
+
+    #[test]
+    fn unconfigured_base_variable_reports_no_communication_not_waiting() {
+        let engine = CalcEngine::new(vec![
+            make_rule("out_missing", "uint", "missing_kks + 1"),
+            make_rule("out_mixed", "uint", "a + missing_kks"),
+            make_rule("out_waiting", "uint", "a + 1"),
+        ])
+        .unwrap();
+        let mut runner = CalcRunner::new(Arc::new(engine));
+
+        let mut base_a = status("COM1", 1, &[("a", Value::UInt(0))]);
+        base_a.com_status = false;
+        base_a.device_status = false;
+
+        let initial = runner.rebuild_from_initial_statuses(&[base_a], &HashSet::new());
+        assert_eq!(
+            initial,
+            vec![
+                (
+                    "out_missing".to_string(),
+                    Value::UInt(0),
+                    CalcQuality::NoCommunication
+                ),
+                (
+                    "out_mixed".to_string(),
+                    Value::UInt(0),
+                    CalcQuality::NoCommunication
+                ),
+                (
+                    "out_waiting".to_string(),
+                    Value::UInt(1),
+                    CalcQuality::WaitingForInitialData
+                ),
+            ]
+        );
+
+        let d1 = runner.on_update_delta(&status("COM1", 1, &[("a", Value::UInt(5))]));
+        assert_eq!(
+            d1,
+            vec![("out_waiting".to_string(), Value::UInt(6), CalcQuality::Good)]
+        );
     }
 }

@@ -46,13 +46,15 @@ fn encode_port_name(path: &str) -> Vec<u16> {
 
 fn comm_timeouts_for_duration(timeout: Duration) -> COMMTIMEOUTS {
     if timeout.is_zero() {
-        // Immediate non-blocking return with whatever bytes are already buffered.
+        // Immediate non-blocking read with whatever bytes are already buffered.
+        // Win32 treats WriteTotalTimeoutMultiplier=0 && WriteTotalTimeoutConstant=0 as
+        // infinite write blocking, so clamp write timeout to the minimum non-zero 1 ms.
         COMMTIMEOUTS {
             ReadIntervalTimeout: MAXDWORD,
             ReadTotalTimeoutMultiplier: 0,
             ReadTotalTimeoutConstant: 0,
             WriteTotalTimeoutMultiplier: 0,
-            WriteTotalTimeoutConstant: 0,
+            WriteTotalTimeoutConstant: 1,
         }
     } else {
         // Clamp sub-millisecond non-zero timeouts up to 1 ms so Win32 never treats 0 as
@@ -251,6 +253,10 @@ impl io::Read for COMPort {
 
 impl io::Write for COMPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         let mut len: DWORD = 0;
         let to_write = buf.len().min(DWORD::MAX as usize) as DWORD;
 
@@ -264,7 +270,16 @@ impl io::Write for COMPort {
             )
         } {
             0 => Err(io::Error::last_os_error()),
-            _ => Ok(len as usize),
+            _ => {
+                if len != 0 {
+                    Ok(len as usize)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Operation timed out",
+                    ))
+                }
+            }
         }
     }
 
@@ -478,7 +493,7 @@ impl SerialPort for COMPort {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::mem::ManuallyDrop;
 
     fn decode_nul_utf16(buf: &[u16]) -> String {
@@ -511,7 +526,7 @@ mod tests {
         assert_eq!(timeouts.ReadTotalTimeoutMultiplier, 0);
         assert_eq!(timeouts.ReadTotalTimeoutConstant, 0);
         assert_eq!(timeouts.WriteTotalTimeoutMultiplier, 0);
-        assert_eq!(timeouts.WriteTotalTimeoutConstant, 0);
+        assert_eq!(timeouts.WriteTotalTimeoutConstant, 1);
     }
 
     #[test]
@@ -564,6 +579,7 @@ mod tests {
             port_name: Some("COM1".to_string()),
         });
         assert_eq!(port.read(&mut []).unwrap(), 0);
+        assert_eq!(port.write(&[]).unwrap(), 0);
     }
 
     #[test]

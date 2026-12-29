@@ -79,6 +79,14 @@ pub fn exchange(
             first_deadline
         };
         if Instant::now() >= deadline {
+            let recovered = decoder.recover_expired();
+            rejected = rejected.saturating_add(recovered.rejected_frames);
+            for payload in recovered.payloads {
+                match task.protocol.response(&task.config, &payload)? {
+                    Response::Ignore => ignored = ignored.saturating_add(1),
+                    Response::Matched(points) => return Ok(points),
+                }
+            }
             return Err(ExchangeError::Timeout { rejected, ignored });
         }
         match transport.read(

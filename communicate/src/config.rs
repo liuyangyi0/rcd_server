@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use crate::points::DataType;
 
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const MAX_POINTS_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub const MAX_POINTS_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_POINTS: usize = 25_000;
 
 #[derive(Debug, Error)]

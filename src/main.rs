@@ -589,7 +589,9 @@ async fn init_serial_ports(
         txs.push(tx);
         operations.register_worker(&port_config.port_number, txs.last().unwrap().clone());
 
-        system_state.add_port(port_config.to_runtime_state());
+        let mut initial_state = port_config.to_runtime_state();
+        initial_state.status = operations.initial_port_enabled(&port_config.port_number);
+        system_state.add_port(initial_state);
 
         let handle = spawn_serial_worker(
             broadcaster.clone(),

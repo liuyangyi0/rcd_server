@@ -749,10 +749,6 @@ impl StreamReceiveState {
         store: &PointStore,
         now: Instant,
     ) -> Result<(), crate::points::StoreError> {
-        // TX-only ports still listen for bus arbitration, without publishing RX points.
-        if !task.config.enabled {
-            return Ok(());
-        }
         for (payload, trace) in frames
             .payloads
             .into_iter()
@@ -760,6 +756,11 @@ impl StreamReceiveState {
         {
             let response = task.protocol.response(&task.config, &payload);
             trace_response(store, port, &trace.wire, &payload, &response);
+            // TX-only ports still listen for bus arbitration and record decoded RX
+            // frames in diagnostics, without updating business RX points.
+            if !task.config.enabled {
+                continue;
+            }
             let result = match response {
                 Ok(Response::Matched(points)) => {
                     store.attempt(&task.config.id)?;
@@ -1207,7 +1208,9 @@ missing_input_policy = "silently_send_anything"
             for field in layout.transmit_definitions("sync") {
                 let value = &decoded.iter().find(|v| v.name == field.name).unwrap().value;
                 if field.name.ends_with(".Fire") {
-                    assert_eq!(*value, Value::UInt32(1));
+                    assert_eq!(*value, Value::UInt32(10));
+                } else if field.name.ends_with(".Fire_01") {
+                    assert_eq!(*value, Value::UInt32(0x8500_0600));
                 } else if field.data_type == DataType::UInt32 {
                     assert_eq!(*value, Value::UInt32(0));
                 } else if let Value::String(raw) = value {
@@ -1225,12 +1228,12 @@ missing_input_policy = "silently_send_anything"
         let mailboxes = mailboxes(MissingInputPolicy::FillNormal);
         assert!(mailboxes.current("sync", Instant::now()).is_some());
         let before = status(&mailboxes);
-        assert_eq!(before["filled_inputs"], 39);
+        assert_eq!(before["filled_inputs"], 74);
         assert_eq!(before["received_inputs"], 0);
         assert_eq!(before["send_ready"], true);
         assert_eq!(before["snapshot_fresh"], false);
         mailboxes
-            .write_field("sync", "DATA.Buildings.11UBE.Fire", Value::UInt32(2))
+            .write_field("sync", "DATA.Buildings.11UBE.Fire", Value::UInt32(1))
             .unwrap();
         let decoded = Layout::Unit1To9
             .decode("sync", &mailboxes.current("sync", Instant::now()).unwrap())
@@ -1241,7 +1244,15 @@ missing_input_policy = "silently_send_anything"
                 .find(|v| v.name == "DATA.Buildings.11UBE.Fire")
                 .unwrap()
                 .value,
-            Value::UInt32(2)
+            Value::UInt32(1)
+        );
+        assert_eq!(
+            decoded
+                .iter()
+                .find(|v| v.name == "DATA.Buildings.11UBE.Fire_01")
+                .unwrap()
+                .value,
+            Value::UInt32(0x8200_1200)
         );
         assert_eq!(
             decoded
@@ -1251,9 +1262,17 @@ missing_input_policy = "silently_send_anything"
                 .value,
             Value::UInt32(6)
         );
+        assert_eq!(
+            decoded
+                .iter()
+                .find(|v| v.name == "DATA.Buildings.11UBF.Fire_01")
+                .unwrap()
+                .value,
+            Value::UInt32(0x8200_1200)
+        );
         let current = status(&mailboxes);
-        assert_eq!(current["filled_inputs"], 38);
-        assert_eq!(current["missing_inputs"], 38);
+        assert_eq!(current["filled_inputs"], 73);
+        assert_eq!(current["missing_inputs"], 73);
         assert_eq!(current["received_inputs"], 1);
         assert_eq!(
             mailboxes
@@ -1262,12 +1281,47 @@ missing_input_policy = "silently_send_anything"
                 .quality,
             Quality::Waiting
         );
+        assert_eq!(
+            mailboxes
+                .field_sample("sync", "DATA.Buildings.11UBE.Fire_01", DataType::UInt32)
+                .unwrap()
+                .quality,
+            Quality::Waiting
+        );
         let frozen = mailboxes.current("sync", Instant::now()).unwrap();
         assert!(mailboxes
-            .write_field("sync", "DATA.Buildings.11UBE.Fire", Value::UInt32(0))
+            .write_field("sync", "DATA.Buildings.11UBE.Fire", Value::UInt32(256))
             .is_err());
         assert_eq!(mailboxes.current("sync", Instant::now()).unwrap(), frozen);
         assert_eq!(status(&mailboxes)["revision"], current["revision"]);
+        mailboxes
+            .write_field(
+                "sync",
+                "DATA.Buildings.11UBE.Fire_01",
+                Value::UInt32(0xC800_0700),
+            )
+            .unwrap();
+        let after_extra = Layout::Unit1To9
+            .decode("sync", &mailboxes.current("sync", Instant::now()).unwrap())
+            .unwrap();
+        assert_eq!(
+            after_extra
+                .iter()
+                .find(|v| v.name == "DATA.Buildings.11UBE.Fire")
+                .unwrap()
+                .value,
+            Value::UInt32(1)
+        );
+        assert_eq!(
+            after_extra
+                .iter()
+                .find(|v| v.name == "DATA.Buildings.11UBE.Fire_01")
+                .unwrap()
+                .value,
+            Value::UInt32(0xC800_0700)
+        );
+        assert_eq!(status(&mailboxes)["filled_inputs"], 72);
+        assert_eq!(status(&mailboxes)["received_inputs"], 2);
     }
 
     #[test]
@@ -1275,19 +1329,19 @@ missing_input_policy = "silently_send_anything"
         let m = mailboxes(MissingInputPolicy::FillNormal);
         let point = "DATA.Buildings.11UBE.Fire";
         let future = Instant::now() + Duration::from_secs(86400);
-        m.write_field("sync", point, Value::UInt32(8)).unwrap();
+        m.write_field("sync", point, Value::UInt32(9)).unwrap();
         let first = m.prepared("sync").unwrap();
         m.sent("sync", &first);
-        m.write_field("sync", "DATA.Buildings.11UBF.Fire", Value::UInt32(3))
+        m.write_field("sync", "DATA.Buildings.11UBF.Fire", Value::UInt32(1))
             .unwrap();
         let second = m.current("sync", future).unwrap();
         assert_ne!(first.payload, second);
         let fields = Layout::Unit1To9.decode("sync", &second).unwrap();
         assert_eq!(
             fields.iter().find(|v| v.name == point).unwrap().value,
-            Value::UInt32(8)
+            Value::UInt32(9)
         );
-        assert_eq!(status(&m)["filled_inputs"], 37);
+        assert_eq!(status(&m)["filled_inputs"], 72);
         assert_eq!(status(&m)["stale_inputs"], 0);
         assert_eq!(
             m.field_sample("sync", point, DataType::UInt32)
@@ -1303,7 +1357,7 @@ missing_input_policy = "silently_send_anything"
         assert!(mailboxes
             .submit_fields_json(
                 "sync",
-                r#"{"revision":0,"fields":{"DATA.Buildings.11UBE.Fire":2}}"#
+                r#"{"revision":0,"fields":{"DATA.Buildings.11UBE.Fire":1}}"#
             )
             .is_err());
         let mut payload = Layout::Unit1To9.default_transmit_payload();
@@ -1311,25 +1365,46 @@ missing_input_policy = "silently_send_anything"
             .write_transmit_field(
                 "sync",
                 "DATA.Buildings.11UBE.Fire",
-                &Value::UInt32(2),
+                &Value::UInt32(1),
+                &mut payload,
+            )
+            .unwrap();
+        Layout::Unit1To9
+            .write_transmit_field(
+                "sync",
+                "DATA.Buildings.11UBE.Fire_01",
+                &Value::UInt32(0x8800_0700),
                 &mut payload,
             )
             .unwrap();
         mailboxes.submit("sync", 0, &payload).unwrap();
         assert_eq!(mailboxes.current("sync", Instant::now()).unwrap(), payload);
-        assert_eq!(status(&mailboxes)["received_inputs"], 39);
+        assert_eq!(status(&mailboxes)["received_inputs"], 74);
         let readback = mailboxes
             .field_sample("sync", "DATA.Buildings.11UBE.Fire", DataType::UInt32)
             .unwrap();
-        assert_eq!(readback.value, Value::UInt32(2));
+        assert_eq!(readback.value, Value::UInt32(1));
         assert_eq!(readback.quality, Quality::Good);
         assert!(readback.source_timestamp.is_some());
+        let extra = mailboxes
+            .field_sample("sync", "DATA.Buildings.11UBE.Fire_01", DataType::UInt32)
+            .unwrap();
+        assert_eq!(extra.value, Value::UInt32(0x8800_0700));
+        assert_eq!(extra.quality, Quality::Good);
+        assert!(extra.source_timestamp.is_some());
         let future = Instant::now() + Duration::from_secs(86400);
         assert_eq!(mailboxes.current("sync", future).unwrap(), payload);
         assert_eq!(status(&mailboxes)["input_expiry_enabled"], false);
         assert_eq!(status(&mailboxes)["filled_inputs"], 0);
         assert!(mailboxes
             .write_field("sync", "DATA.Buildings.11UBE.Fire", Value::UInt32(3))
+            .is_err());
+        assert!(mailboxes
+            .write_field(
+                "sync",
+                "DATA.Buildings.11UBE.Fire_01",
+                Value::UInt32(0x8500_0600)
+            )
             .is_err());
     }
 
@@ -1345,14 +1420,14 @@ missing_input_policy = "silently_send_anything"
         assert!(status(&mailboxes)["last_complete_filled_inputs"].is_null());
         mailboxes.sent("sync", &first);
         let snapshot = status(&mailboxes);
-        assert_eq!(snapshot["last_complete_filled_inputs"], 39);
+        assert_eq!(snapshot["last_complete_filled_inputs"], 74);
         assert_eq!(snapshot["last_complete_revision"], first.revision);
-        assert_eq!(snapshot["filled_inputs"], 38);
+        assert_eq!(snapshot["filled_inputs"], 73);
         let second = mailboxes.prepared("sync").unwrap();
         assert!(second.changed);
         assert_ne!(first.payload, second.payload);
         mailboxes.sent("sync", &second);
-        assert_eq!(status(&mailboxes)["last_complete_filled_inputs"], 38);
+        assert_eq!(status(&mailboxes)["last_complete_filled_inputs"], 73);
         mailboxes
             .write_field("sync", "DATA.Buildings.11UBE.Fire", Value::UInt32(2))
             .unwrap();

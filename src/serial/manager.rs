@@ -530,6 +530,18 @@ pub(crate) struct QueuedCommand {
     pub(crate) _permit: Option<crate::operations::CommandPermit>,
 }
 
+/// 串口帧发送的物理线结果分类，用于准确维护命令追踪账本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendCommandOutcome {
+    /// 整帧已写入串口并完成线速静置保护。
+    Sent,
+    /// 在向物理串口写入任何字节之前失败（校验拒绝、端口未打开、切换校验位失败或首写 0 字节失败）。
+    FailedBeforeWire,
+    /// 至少已有 1 字节写入物理串口后失败（例如部分写入、发完地址字节后载荷写入失败或输出静置超时），
+    /// 现场设备是否已收到/执行命令状态未知。
+    UncertainAfterWire,
+}
+
 pub(crate) struct SerialManager {
     pub(super) cancel: CancellationToken,
     pub(crate) port: Option<Box<dyn SerialPort>>,
@@ -558,7 +570,7 @@ pub(crate) struct SerialManager {
     /// 尚未消费的串口输入。备机一次 read 收到多帧时保留后续完整帧。
     pub(crate) rx_pending: Vec<u8>,
     /// 上次重连尝试的时间，用于冷却控制。
-    last_reconnect: Instant,
+    last_reconnect: Option<Instant>,
     /// 当前端口掉线状态是否已向全部设备发布，避免重连冷却期间重复广播。
     port_offline_published: bool,
     /// 串口打开/重连故障周期的限频日志状态。
@@ -649,7 +661,7 @@ impl SerialManager {
             system_record,
             read_buf: vec![0u8; 1024],
             rx_pending: Vec::new(),
-            last_reconnect: now,
+            last_reconnect: Some(now),
             port_offline_published: false,
             reconnect_failure_log,
             unattributed_failure_log: DeviceFailureLogState::default(),
@@ -693,11 +705,14 @@ impl SerialManager {
         // 冷却判断之前，否则冷却期间会继续向 OPC 暴露旧值。
         self.publish_port_offline_once();
 
-        if self.last_reconnect.elapsed() < RECONNECT_COOLDOWN {
+        if self
+            .last_reconnect
+            .is_some_and(|last| last.elapsed() < RECONNECT_COOLDOWN)
+        {
             return;
         }
         let now = Instant::now();
-        self.last_reconnect = now;
+        self.last_reconnect = Some(now);
 
         match open_serial_port(
             &self.serial_config.port_name,
@@ -870,8 +885,9 @@ impl SerialManager {
             self.publish_port_disabled();
             return Ok(());
         }
+        self.on_port_enabled();
         if self.port.is_none() {
-            self.last_reconnect = Instant::now() - Duration::from_secs(2);
+            self.last_reconnect = None;
             self.reconnect();
         }
         if self.port.is_none() {
@@ -898,6 +914,7 @@ impl SerialManager {
         if enabled {
             self.device_states[index].timeout_count = 0;
             self.device_states[index].current_round = 0;
+            self.on_device_enabled(index);
         }
         self.log_record(format!(
             "设备读取设置: device_id={device_id} read_enabled={enabled}"
@@ -1204,12 +1221,17 @@ impl SerialManager {
 
     /// 向设备发送命令帧。
     pub(crate) fn send_command(&mut self, command: SendData) -> bool {
+        matches!(self.send_command_outcome(command), SendCommandOutcome::Sent)
+    }
+
+    /// 向设备发送命令帧并区分“未上串口线”与“已有字节上串口线后失败/未知”。
+    pub(crate) fn send_command_outcome(&mut self, command: SendData) -> SendCommandOutcome {
         if command.command.is_empty() {
             warn!(
                 "[串口发送失败] port={} device_id={} phase=validate cause=empty_command action=drop_command",
                 self.serial_config.port_name, command.device_id
             );
-            return false;
+            return SendCommandOutcome::FailedBeforeWire;
         }
         if command.command.len() > MAX_CUSTOM_COMMAND_LEN {
             warn!(
@@ -1219,7 +1241,7 @@ impl SerialManager {
                 command.command.len(),
                 MAX_CUSTOM_COMMAND_LEN,
             );
-            return false;
+            return SendCommandOutcome::FailedBeforeWire;
         }
         let required_timeout =
             minimum_transmit_timeout(command.command.len(), self.serial_config.baud_rate);
@@ -1232,7 +1254,7 @@ impl SerialManager {
                 required_timeout.as_millis(),
                 MAX_TRANSMIT_TIMEOUT.as_millis(),
             );
-            return false;
+            return SendCommandOutcome::FailedBeforeWire;
         }
         let frame_diagnostics = logging::serial_frame_logs_enabled();
         let send_started = Instant::now();
@@ -1253,12 +1275,13 @@ impl SerialManager {
         // 特殊串口：直接写入全部数据
         if self.port_config.is_special {
             let result = self.write_segment(None, &command.command, Duration::ZERO, false);
-            if let Err(error) = result {
-                return self.handle_send_transport_error(
-                    command.device_id,
-                    "write_special_frame",
-                    error,
-                );
+            if let Err((written, error)) = result {
+                self.handle_send_transport_error(command.device_id, "write_special_frame", error);
+                return if written > 0 {
+                    SendCommandOutcome::UncertainAfterWire
+                } else {
+                    SendCommandOutcome::FailedBeforeWire
+                };
             }
             if frame_diagnostics {
                 let queued_after = self
@@ -1274,7 +1297,7 @@ impl SerialManager {
                     queued_after,
                 );
             }
-            return true;
+            return SendCommandOutcome::Sent;
         }
 
         // 普通串口：地址字节使用 Mark 校验，数据部分使用 Space 校验
@@ -1283,17 +1306,18 @@ impl SerialManager {
 
         // 发送地址字节（Mark 奇偶校验）
         let address_started = Instant::now();
-        if let Err(error) = self.write_segment(
+        if let Err((written, error)) = self.write_segment(
             Some(Parity::Mark),
             &addr_byte,
             self.serial_config.parity_switch_delay,
             true,
         ) {
-            return self.handle_send_transport_error(
-                command.device_id,
-                "write_address_mark",
-                error,
-            );
+            self.handle_send_transport_error(command.device_id, "write_address_mark", error);
+            return if written > 0 {
+                SendCommandOutcome::UncertainAfterWire
+            } else {
+                SendCommandOutcome::FailedBeforeWire
+            };
         }
         if frame_diagnostics {
             let queued_after = self
@@ -1311,14 +1335,13 @@ impl SerialManager {
             );
         }
 
-        // 发送数据部分（Space 奇偶校验）
+        // 发送数据部分（Space 奇偶校验）；地址字节已发上串口线，此处任何失败均属状态未知。
         let payload_started = Instant::now();
-        if let Err(error) = self.write_segment(Some(Parity::Space), payload, Duration::ZERO, true) {
-            return self.handle_send_transport_error(
-                command.device_id,
-                "write_payload_space",
-                error,
-            );
+        if let Err((_written, error)) =
+            self.write_segment(Some(Parity::Space), payload, Duration::ZERO, true)
+        {
+            self.handle_send_transport_error(command.device_id, "write_payload_space", error);
+            return SendCommandOutcome::UncertainAfterWire;
         }
         if frame_diagnostics {
             let queued_after = self
@@ -1337,7 +1360,7 @@ impl SerialManager {
             );
         }
 
-        true
+        SendCommandOutcome::Sent
     }
 
     /// 在有限总时限内写入一段数据；普通串口在每段写入后按波特率和字节数等待
@@ -1349,7 +1372,7 @@ impl SerialManager {
         data: &[u8],
         pre_write_delay: Duration,
         wait_for_settle: bool,
-    ) -> io::Result<()> {
+    ) -> Result<usize, (usize, io::Error)> {
         let segment_started = Instant::now();
         let timeout = transmit_timeout(
             data.len(),
@@ -1357,32 +1380,43 @@ impl SerialManager {
             self.serial_config.read_timeout,
         );
         let deadline = Instant::now() + timeout;
-        let port = self
-            .port
-            .as_mut()
-            .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "serial port is not open"))?;
+        let port = self.port.as_mut().ok_or_else(|| {
+            (
+                0usize,
+                io::Error::new(ErrorKind::NotConnected, "serial port is not open"),
+            )
+        })?;
 
         if let Some(parity) = parity {
             port.set_parity(parity).map_err(|error| {
-                io::Error::other(format!(
-                    "stage=set_parity target_parity={parity:?} serial_error_kind={:?} error={error}",
-                    error.kind()
-                ))
+                (
+                    0usize,
+                    io::Error::other(format!(
+                        "stage=set_parity target_parity={parity:?} serial_error_kind={:?} error={error}",
+                        error.kind()
+                    )),
+                )
             })?;
         }
         if !pre_write_delay.is_zero() {
             std::thread::sleep(pre_write_delay);
         }
-        write_all_before_deadline(port.as_mut(), data, deadline).map_err(|error| {
-            io_error_with_context(
-                error,
-                format!(
-                    "stage=write data_len={} elapsed_us={}",
-                    data.len(),
-                    segment_started.elapsed().as_micros()
-                ),
-            )
-        })?;
+        let written = write_all_before_deadline(port.as_mut(), data, deadline).map_err(
+            |(written, error)| {
+                (
+                    written,
+                    io_error_with_context(
+                        error,
+                        format!(
+                            "stage=write data_len={} bytes_written={} elapsed_us={}",
+                            data.len(),
+                            written,
+                            segment_started.elapsed().as_micros()
+                        ),
+                    ),
+                )
+            },
+        )?;
         if wait_for_settle {
             wait_for_output_settle(
                 port.as_ref(),
@@ -1392,17 +1426,21 @@ impl SerialManager {
                 deadline,
             )
             .map_err(|error| {
-                io_error_with_context(
-                    error,
-                    format!(
-                        "stage=wait_output_settle data_len={} elapsed_us={}",
-                        data.len(),
-                        segment_started.elapsed().as_micros()
+                (
+                    written,
+                    io_error_with_context(
+                        error,
+                        format!(
+                            "stage=wait_output_settle data_len={} bytes_written={} elapsed_us={}",
+                            data.len(),
+                            written,
+                            segment_started.elapsed().as_micros()
+                        ),
                     ),
                 )
             })?;
         }
-        Ok(())
+        Ok(written)
     }
 
     fn handle_send_transport_error(
@@ -2165,6 +2203,17 @@ impl SerialManager {
             || !self.device_states[self.index].is_enabled
             || !self.device_states[self.index].read_enabled
         {
+            if self.port_config.status {
+                let now = Instant::now();
+                self.log_unattributed_recovery(now, frame.len());
+                self.device_states[self.index].timeout_count = 0;
+                self.time_out_count = 0;
+                self.device_states[self.index].parse_fail_count = 0;
+                self.parse_fail_count = 0;
+                if self.current_run == RunLocation::Secondary {
+                    self.check_secondary_device_staleness(now);
+                }
+            }
             self.send_zero_status_for_index(
                 self.index,
                 self.port_config.status && self.port.is_some(),
@@ -2174,6 +2223,8 @@ impl SerialManager {
         }
         // 只有长度与校验和均有效的完整帧才能证明通信恢复。
         let now = Instant::now();
+        self.device_states[self.index].last_valid_at = Some(now);
+        self.device_states[self.index].secondary_stale_offline = false;
         self.log_device_recovery(now, frame.len());
         self.log_unattributed_recovery(now, frame.len());
         self.device_states[self.index].timeout_count = 0;
@@ -2430,6 +2481,7 @@ impl SerialManager {
 
         for index in 0..self.device_states.len() {
             if !self.device_states[index].is_enabled
+                || !self.device_states[index].read_enabled
                 || self.device_states[index].secondary_stale_offline
             {
                 continue;
@@ -3128,7 +3180,7 @@ mod tests {
             system_record: Arc::new(Mutex::new(BoundedVecDeque::new(10))),
             read_buf: vec![0u8; 1024],
             rx_pending: Vec::new(),
-            last_reconnect: Instant::now(),
+            last_reconnect: Some(Instant::now()),
             port_offline_published: false,
             reconnect_failure_log: ReconnectFailureLogState::default(),
             unattributed_failure_log: DeviceFailureLogState::default(),
@@ -4148,7 +4200,7 @@ mod tests {
         while rx.try_recv().is_ok() {}
 
         manager.index = 1;
-        manager.last_reconnect = Instant::now();
+        manager.last_reconnect = Some(Instant::now());
         install_scripted_port(&mut manager, vec![ReadStep::IoError], vec![]);
 
         manager.receive_data();
@@ -4194,7 +4246,7 @@ mod tests {
     fn initial_query_write_failure_marks_every_device_offline() {
         let mut manager = test_manager_with_devices(3);
         let mut rx = manager.broadcaster.subscribe();
-        manager.last_reconnect = Instant::now();
+        manager.last_reconnect = Some(Instant::now());
         install_scripted_port(&mut manager, vec![], vec![false]);
 
         assert!(!manager.send_command(status_query()));
@@ -4213,7 +4265,7 @@ mod tests {
     fn command_ack_io_error_releases_port_and_marks_every_device_offline() {
         let mut manager = test_manager_with_devices(2);
         let mut rx = manager.broadcaster.subscribe();
-        manager.last_reconnect = Instant::now();
+        manager.last_reconnect = Some(Instant::now());
         install_scripted_port(&mut manager, vec![ReadStep::IoError], vec![]);
 
         assert!(!manager.receive_command_ack());
@@ -4707,7 +4759,7 @@ mod tests {
         assert_eq!(observations.lock().unwrap().drops, 1);
         assert!(manager.rx_pending.is_empty());
         assert!(!manager.port_config.status);
-        manager.last_reconnect = Instant::now() - Duration::from_secs(5);
+        manager.last_reconnect = None;
         manager.reconnect();
         assert!(manager.port.is_none());
         assert_eq!(manager.reconnect_failure_log.attempts, 0);
@@ -5166,7 +5218,7 @@ mod tests {
                 "1108",
             )
             .unwrap();
-        manager.last_reconnect = Instant::now();
+        manager.last_reconnect = Some(Instant::now());
         let observations =
             install_scripted_port(&mut manager, vec![ReadStep::Timeout], vec![true, false]);
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -5261,7 +5313,7 @@ mod tests {
                 vec![ReadStep::Timeout]
             };
             install_scripted_port(&mut manager, reads, vec![outcome != "write_failure"]);
-            manager.last_reconnect = Instant::now();
+            manager.last_reconnect = Some(Instant::now());
             manager.refresh_operations_state();
             let operations = manager.operations.as_ref().unwrap().clone();
             let port = manager.port_config.port_number.clone();
@@ -5658,10 +5710,108 @@ mod tests {
             super::super::command_pacing::CommandPacing::new(Duration::from_secs(60));
         manager.command_pacing.completed(Instant::now());
         // Existing reconnect cooldown prevents touching an actual OS port.
-        manager.last_reconnect = Instant::now();
+        manager.last_reconnect = Some(Instant::now());
         manager.reconnect();
         assert!(!manager.command_pacing.ready(Instant::now()));
         manager.prepare_worker_restart();
         assert!(!manager.command_pacing.ready(Instant::now()));
+    }
+
+    #[test]
+    fn secondary_valid_packets_refresh_staleness_reset_offline_and_skip_read_disabled() {
+        let mut manager = test_manager_with_devices(2);
+        manager.run_on = RunLocation::Secondary;
+        manager.current_run = RunLocation::Secondary;
+        install_scripted_port(&mut manager, vec![], vec![]);
+        let threshold = manager.secondary_device_stale_threshold();
+
+        // Valid packet on device 0 sets last_valid_at and clears secondary_stale_offline.
+        let frame0 = valid_status_frame(1, cmd::READ_STATUS);
+        let pkt0 = protocol::parse_data_packet(&frame0).unwrap();
+        manager.index = 0;
+        manager.handle_valid_packet(pkt0.clone(), frame0.clone());
+        let first_valid = manager.device_states[0]
+            .last_valid_at
+            .expect("valid packet must record last_valid_at");
+        assert!(!manager.device_states[0].secondary_stale_offline);
+
+        // Before threshold from last_valid_at, device 0 stays online.
+        manager.check_secondary_device_staleness(first_valid + threshold - Duration::from_millis(1));
+        assert!(!manager.device_states[0].secondary_stale_offline);
+
+        // Past threshold, device 0 is marked stale offline.
+        manager.check_secondary_device_staleness(first_valid + threshold + Duration::from_millis(1));
+        assert!(manager.device_states[0].secondary_stale_offline);
+
+        // Device 0 recovers with a new valid frame: secondary_stale_offline resets so a future outage is detected.
+        manager.handle_valid_packet(pkt0, frame0);
+        assert!(!manager.device_states[0].secondary_stale_offline);
+        let second_valid = manager.device_states[0].last_valid_at.unwrap();
+        assert!(second_valid >= first_valid);
+        manager.check_secondary_device_staleness(second_valid + threshold + Duration::from_millis(1));
+        assert!(manager.device_states[0].secondary_stale_offline);
+
+        // Device 1 with read_enabled=false must be skipped by staleness check without shrinking
+        // the bus scan threshold (primary may still poll all enabled devices), and still clear port error counts on valid frame.
+        manager.device_states[1].read_enabled = false;
+        assert_eq!(
+            manager.secondary_device_stale_threshold(),
+            threshold,
+            "disabling read_enabled on secondary must not shrink secondary stale threshold"
+        );
+        manager.device_states[1].secondary_stale_offline = false;
+        manager.time_out_count = 5;
+        manager.parse_fail_count = 3;
+        manager.device_states[1].timeout_count = 4;
+        manager.device_states[1].parse_fail_count = 2;
+        let frame1 = valid_status_frame(2, cmd::READ_STATUS);
+        let pkt1 = protocol::parse_data_packet(&frame1).unwrap();
+        manager.index = 1;
+        manager.handle_valid_packet(pkt1, frame1);
+        assert_eq!(manager.time_out_count, 0);
+        assert_eq!(manager.parse_fail_count, 0);
+        assert_eq!(manager.device_states[1].timeout_count, 0);
+        assert_eq!(manager.device_states[1].parse_fail_count, 0);
+        manager.check_secondary_device_staleness(Instant::now() + threshold + Duration::from_secs(1));
+        assert!(
+            !manager.device_states[1].secondary_stale_offline,
+            "read_enabled=false device must be skipped by secondary staleness check"
+        );
+    }
+
+    #[test]
+    fn mark_space_payload_write_failure_after_address_byte_records_uncertain_sent() {
+        let mut manager = test_manager_with_devices(1);
+        manager.port_config.is_special = false;
+        let _root = attach_command_chain_operations(&mut manager);
+        let tracker = manager.operations.as_ref().unwrap().command_tracker();
+        tracker
+            .begin(
+                "chain",
+                "partial-wire",
+                &manager.port_config.port_number,
+                79,
+                "1108",
+            )
+            .unwrap();
+        manager.last_reconnect = Some(Instant::now());
+        // Address byte write succeeds (true), payload write fails (false).
+        install_scripted_port(&mut manager, vec![], vec![true, false]);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(!super::super::worker::execute_command_with_ack(
+            &mut manager,
+            status_query(),
+            Some(79),
+            None,
+            &tx,
+            1,
+            None,
+        ));
+        let snapshot = tracker.get("chain", "partial-wire").unwrap().unwrap();
+        assert_eq!(snapshot.phase, "Unknown");
+        assert_eq!(snapshot.sent_count, 1);
+        assert_eq!(snapshot.error, "write_uncertain_after_wire");
+        assert!(snapshot.attempts[0].sent);
+        assert_eq!(snapshot.attempts[0].result, "write_uncertain_after_wire");
     }
 }

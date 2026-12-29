@@ -67,11 +67,12 @@ pub(super) fn publish_operations(
             ReferenceTypeId::HasTypeDefinition,
         );
         let initial_station_revision = operations.station_versions_snapshot().station_revision;
+        let initial_command_revision = operations.command_tracker().revision();
         for (name, value) in [
             ("SoftwareVersion", software_version()),
             ("BuildCommit", build_commit()),
             ("StationVersionRevision", initial_station_revision.as_str()),
-            ("CommandRevision", "0"),
+            ("CommandRevision", initial_command_revision.as_str()),
         ] {
             add_read_only_string(&mut address_space, ns, &root, name, value)?;
         }

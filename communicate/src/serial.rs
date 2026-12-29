@@ -73,8 +73,105 @@ impl NativeSerial {
         };
         #[cfg(not(unix))]
         let port = builder.open()?;
+        let _ = report_open_readback(
+            path,
+            PortLineSettings {
+                baud_rate: config.baud_rate,
+                data_bits: bits,
+                parity,
+                stop_bits: stop,
+            },
+            (
+                port.baud_rate(),
+                port.data_bits(),
+                port.parity(),
+                port.stop_bits(),
+            ),
+        );
         Ok(Self { port })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PortLineSettings {
+    baud_rate: u32,
+    data_bits: DataBits,
+    parity: serialport::Parity,
+    stop_bits: StopBits,
+}
+
+fn report_open_readback(
+    path: &str,
+    requested: PortLineSettings,
+    readback: (
+        serialport::Result<u32>,
+        serialport::Result<DataBits>,
+        serialport::Result<serialport::Parity>,
+        serialport::Result<StopBits>,
+    ),
+) -> Option<String> {
+    match readback {
+        (Ok(baud_rate), Ok(data_bits), Ok(parity), Ok(stop_bits)) => {
+            let observed = PortLineSettings {
+                baud_rate,
+                data_bits,
+                parity,
+                stop_bits,
+            };
+            match verify_port_settings(requested, observed) {
+                Ok(()) => None,
+                Err(err) => {
+                    let message = format!(
+                        "serial port {path} opened with line-setting readback mismatch (continuing): {err}"
+                    );
+                    log::warn!("{message}");
+                    Some(message)
+                }
+            }
+        }
+        (baud, data_bits, parity, stop_bits) => {
+            let message = format!(
+                "serial port {path} line-setting readback unavailable (continuing): baud={baud:?}, data_bits={data_bits:?}, parity={parity:?}, stop_bits={stop_bits:?}"
+            );
+            log::warn!("{message}");
+            Some(message)
+        }
+    }
+}
+
+fn verify_port_settings(
+    requested: PortLineSettings,
+    observed: PortLineSettings,
+) -> io::Result<()> {
+    if observed.parity != requested.parity {
+        return Err(io::Error::other(format!(
+            "serial parity readback mismatch: requested {:?}, observed {:?}",
+            requested.parity, observed.parity
+        )));
+    }
+    if observed.data_bits != requested.data_bits {
+        return Err(io::Error::other(format!(
+            "serial data bits readback mismatch: requested {:?}, observed {:?}",
+            requested.data_bits, observed.data_bits
+        )));
+    }
+    if observed.stop_bits != requested.stop_bits {
+        return Err(io::Error::other(format!(
+            "serial stop bits readback mismatch: requested {:?}, observed {:?}",
+            requested.stop_bits, observed.stop_bits
+        )));
+    }
+    // UART/USB-serial clock dividers may round non-standard baud rates (e.g. 28800)
+    // slightly, while asynchronous framing tolerates at most ~2% bit-rate drift.
+    let diff = u64::from(requested.baud_rate.abs_diff(observed.baud_rate));
+    let max_drift = (u64::from(requested.baud_rate) * 2).div_ceil(100);
+    if observed.baud_rate == 0 || diff > max_drift {
+        return Err(io::Error::other(format!(
+            "serial baud rate readback mismatch: requested {}, observed {}",
+            requested.baud_rate, observed.baud_rate
+        )));
+    }
+    Ok(())
 }
 
 impl Transport for NativeSerial {
@@ -335,4 +432,91 @@ pub fn quarantine(
         }
     }
     transport.clear_input()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(
+        baud_rate: u32,
+        data_bits: DataBits,
+        parity: serialport::Parity,
+        stop_bits: StopBits,
+    ) -> PortLineSettings {
+        PortLineSettings {
+            baud_rate,
+            data_bits,
+            parity,
+            stop_bits,
+        }
+    }
+
+    #[test]
+    fn readback_verification_accepts_exact_and_small_divider_tolerance() {
+        let req = line(28800, DataBits::Eight, serialport::Parity::Space, StopBits::One);
+        verify_port_settings(req, req).unwrap();
+        let rounded = line(28846, DataBits::Eight, serialport::Parity::Space, StopBits::One);
+        verify_port_settings(req, rounded).unwrap();
+    }
+
+    #[test]
+    fn readback_verification_detects_mismatches_and_open_report_warns_without_failing() {
+        let req = line(28800, DataBits::Eight, serialport::Parity::Space, StopBits::One);
+        assert!(report_open_readback(
+            "/dev/ttyS0",
+            req,
+            (
+                Ok(req.baud_rate),
+                Ok(req.data_bits),
+                Ok(req.parity),
+                Ok(req.stop_bits),
+            ),
+        )
+        .is_none());
+
+        for observed in [
+            line(38400, DataBits::Eight, serialport::Parity::Space, StopBits::One),
+            line(9600, DataBits::Eight, serialport::Parity::Space, StopBits::One),
+            line(0, DataBits::Eight, serialport::Parity::Space, StopBits::One),
+            line(28800, DataBits::Eight, serialport::Parity::None, StopBits::One),
+            line(28800, DataBits::Eight, serialport::Parity::Even, StopBits::One),
+            line(28800, DataBits::Seven, serialport::Parity::Space, StopBits::One),
+            line(28800, DataBits::Eight, serialport::Parity::Space, StopBits::Two),
+        ] {
+            assert!(
+                verify_port_settings(req, observed).is_err(),
+                "expected mismatch for {observed:?}"
+            );
+            let warning = report_open_readback(
+                "/dev/ttyS0",
+                req,
+                (
+                    Ok(observed.baud_rate),
+                    Ok(observed.data_bits),
+                    Ok(observed.parity),
+                    Ok(observed.stop_bits),
+                ),
+            );
+            assert!(
+                warning.is_some(),
+                "expected open readback warning for {observed:?}"
+            );
+        }
+
+        let readback_err = report_open_readback(
+            "/dev/pts/1",
+            req,
+            (
+                Err(serialport::Error::new(
+                    serialport::ErrorKind::Unknown,
+                    "Input and output baud rates do not match",
+                )),
+                Ok(DataBits::Eight),
+                Ok(serialport::Parity::Space),
+                Ok(StopBits::One),
+            ),
+        );
+        assert!(readback_err.is_some_and(|msg| msg.contains("readback unavailable")));
+    }
 }

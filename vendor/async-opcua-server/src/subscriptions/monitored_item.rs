@@ -1,4 +1,7 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::Instant,
+};
 
 use chrono::TimeDelta;
 use opcua_nodes::{Event, ParsedEventFilter, TypeTree};
@@ -336,7 +339,7 @@ pub struct MonitoredItem {
     timestamps_to_return: TimestampsToReturn,
     last_data_value: Option<DataValue>,
     #[cfg(feature = "preserve-source-timestamps")]
-    last_sample_at: Option<DateTime>,
+    last_sample_at: Option<Instant>,
     /// Value skipped due to sampling interval, we keep these
     /// so that we can generate a new notification later.
     sample_skipped_data_value: Option<DataValue>,
@@ -374,10 +377,11 @@ impl MonitoredItem {
             eu_range: request.eu_range,
         };
         let now = DateTime::now();
+        let now_instant = Instant::now();
         if let Some(val) = request.initial_value.as_ref() {
-            v.notify_data_value(val.clone(), &now, true);
+            v.notify_data_value_at(val.clone(), &now, now_instant, true);
         } else {
-            v.notify_data_value(
+            v.notify_data_value_at(
                 DataValue {
                     value: Some(Variant::Empty),
                     status: Some(StatusCode::BadWaitingForInitialData),
@@ -387,6 +391,7 @@ impl MonitoredItem {
                     server_picoseconds: None,
                 },
                 &now,
+                now_instant,
                 true,
             );
         }
@@ -440,18 +445,25 @@ impl MonitoredItem {
     fn filter_by_sampling_interval(
         &self,
         _old: &DataValue,
-        _new: &DataValue,
+        new: &DataValue,
         from_subscription_tick: bool,
         _now: &DateTime,
+        now_instant: Instant,
     ) -> bool {
         #[cfg(feature = "preserve-source-timestamps")]
         {
-            self.sampling_due(_now, from_subscription_tick)
+            if new.source_timestamp.is_none() {
+                // Always include server event-style pushes without a source timestamp
+                // (e.g. command status transitions) so fast updates are never coalesced away.
+                return true;
+            }
+            self.sampling_due(now_instant, from_subscription_tick)
         }
 
         #[cfg(not(feature = "preserve-source-timestamps"))]
         {
-            let (old, new) = (_old, _new);
+            let _ = now_instant;
+            let old = _old;
             let (Some(old), Some(new)) = (&old.source_timestamp, &new.source_timestamp) else {
                 // Always include measurements without source timestamp, we don't know enough about these,
                 // assume the server implementation did filtering elsewhere.
@@ -480,13 +492,33 @@ impl MonitoredItem {
     }
 
     #[cfg(feature = "preserve-source-timestamps")]
-    fn sampling_due(&self, now: &DateTime, from_subscription_tick: bool) -> bool {
+    fn sampling_due(&self, now_instant: Instant, from_subscription_tick: bool) -> bool {
         match self.sampling_interval {
             SamplingInterval::Subscription => from_subscription_tick,
             SamplingInterval::Zero => true,
             SamplingInterval::NonZero(interval) => self.last_sample_at.is_none_or(|last| {
-                now.as_chrono().signed_duration_since(last.as_chrono()) >= interval
+                now_instant.saturating_duration_since(last)
+                    >= interval.to_std().unwrap_or(std::time::Duration::ZERO)
             }),
+        }
+    }
+
+    pub(super) fn has_skipped_value(&self) -> bool {
+        self.sample_skipped_data_value.is_some()
+    }
+
+    pub(super) fn skipped_value_due(&self, now: &DateTime, now_instant: Instant) -> bool {
+        #[cfg(feature = "preserve-source-timestamps")]
+        {
+            let _ = now;
+            self.sample_skipped_data_value.is_some() && self.sampling_due(now_instant, true)
+        }
+        #[cfg(not(feature = "preserve-source-timestamps"))]
+        {
+            let _ = now_instant;
+            self.sample_skipped_data_value
+                .as_ref()
+                .is_some_and(|value| value.source_timestamp.is_some_and(|v| v <= *now))
         }
     }
 
@@ -513,22 +545,26 @@ impl MonitoredItem {
     /// even at the cost of delaying the actual update by a little bit.
     ///
     /// Users that want to avoid this should just set the sampling interval to 0.
-    pub(super) fn maybe_enqueue_skipped_value(&mut self, now: &DateTime) -> bool {
+    pub(super) fn maybe_enqueue_skipped_value_at(
+        &mut self,
+        now: &DateTime,
+        now_instant: Instant,
+    ) -> bool {
         #[cfg(feature = "preserve-source-timestamps")]
         {
-            if !self.sampling_due(now, true) {
+            if !self.sampling_due(now_instant, true) {
                 return false;
             }
-            return match self.sample_skipped_data_value.take() {
-                Some(value) => self.notify_data_value(value, now, true),
+            match self.sample_skipped_data_value.take() {
+                Some(value) => self.notify_data_value_at(value, now, now_instant, true),
                 None => false,
-            };
+            }
         }
         #[cfg(not(feature = "preserve-source-timestamps"))]
         {
             match self.sample_skipped_data_value.take() {
                 Some(value) if value.source_timestamp.is_some_and(|v| v <= *now) => {
-                    self.notify_data_value(value, now, true);
+                    self.notify_data_value_at(value, now, now_instant, true);
                     true
                 }
                 Some(value) => {
@@ -541,10 +577,26 @@ impl MonitoredItem {
         }
     }
 
+    #[allow(dead_code)]
+    pub(super) fn maybe_enqueue_skipped_value(&mut self, now: &DateTime) -> bool {
+        self.maybe_enqueue_skipped_value_at(now, Instant::now())
+    }
+
+    #[cfg(test)]
     pub(super) fn notify_data_value(
+        &mut self,
+        value: DataValue,
+        now: &DateTime,
+        from_subscription_tick: bool,
+    ) -> bool {
+        self.notify_data_value_at(value, now, Instant::now(), from_subscription_tick)
+    }
+
+    pub(super) fn notify_data_value_at(
         &mut self,
         mut value: DataValue,
         now: &DateTime,
+        now_instant: Instant,
         from_subscription_tick: bool,
     ) -> bool {
         if self.monitoring_mode == MonitoringMode::Disabled {
@@ -569,7 +621,7 @@ impl MonitoredItem {
             {
                 // We still pass it through regular filtering, so it's not guaranteed to be enqueued,
                 // for example if the sampling interval is `Subscription`.
-                extra_enqueued = self.notify_data_value(skipped_value, now, false);
+                extra_enqueued = self.notify_data_value_at(skipped_value, now, now_instant, false);
             }
         }
 
@@ -589,12 +641,24 @@ impl MonitoredItem {
             match (&self.last_data_value, &self.filter) {
                 (Some(last_dv), FilterType::DataChangeFilter(filter)) => (
                     filter.is_changed(&value, last_dv),
-                    self.filter_by_sampling_interval(last_dv, &value, from_subscription_tick, now),
+                    self.filter_by_sampling_interval(
+                        last_dv,
+                        &value,
+                        from_subscription_tick,
+                        now,
+                        now_instant,
+                    ),
                 ),
                 (Some(last_dv), FilterType::None) => (
                     !variants_equal_for_data_change(value.value.as_ref(), last_dv.value.as_ref())
                         || value.status() != last_dv.status(),
-                    self.filter_by_sampling_interval(last_dv, &value, from_subscription_tick, now),
+                    self.filter_by_sampling_interval(
+                        last_dv,
+                        &value,
+                        from_subscription_tick,
+                        now,
+                        now_instant,
+                    ),
                 ),
                 (None, _) => (true, true),
                 _ => (false, false),
@@ -628,8 +692,10 @@ impl MonitoredItem {
         self.last_data_value = Some(value.clone());
         #[cfg(feature = "preserve-source-timestamps")]
         {
-            self.last_sample_at = Some(*now);
+            self.last_sample_at = Some(now_instant);
         }
+        #[cfg(not(feature = "preserve-source-timestamps"))]
+        let _ = now_instant;
 
         match self.timestamps_to_return {
             TimestampsToReturn::Neither | TimestampsToReturn::Invalid => {
@@ -832,6 +898,16 @@ impl MonitoredItem {
     pub fn client_handle(&self) -> u32 {
         self.client_handle
     }
+
+    #[cfg(test)]
+    pub(crate) fn last_data_value(&self) -> Option<&DataValue> {
+        self.last_data_value.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notification_queue_len(&self) -> usize {
+        self.notification_queue.len()
+    }
 }
 
 #[cfg(test)]
@@ -931,13 +1007,14 @@ pub(super) mod tests {
             true,
             Some(good.clone()),
         );
-        let start = item.last_sample_at.unwrap();
-        let at = |ms| DateTime::from(start.as_chrono() + chrono::TimeDelta::milliseconds(ms));
+        let start_inst = item.last_sample_at.unwrap();
+        let at_dt = |ms| DateTime::from(source.as_chrono() + chrono::TimeDelta::milliseconds(ms));
+        let at_inst = |ms| start_inst + std::time::Duration::from_millis(ms);
         let bad = DataValue {
             status: Some(StatusCode::BadNoCommunication),
             ..good
         };
-        assert!(item.notify_data_value(bad, &at(50), false));
+        assert!(item.notify_data_value_at(bad, &at_dt(50), at_inst(50), false));
         assert_eq!(
             item.sample_skipped_data_value
                 .as_ref()
@@ -945,8 +1022,8 @@ pub(super) mod tests {
                 .source_timestamp,
             Some(source)
         );
-        assert!(!item.maybe_enqueue_skipped_value(&at(99)));
-        assert!(item.maybe_enqueue_skipped_value(&at(100)));
+        assert!(!item.maybe_enqueue_skipped_value_at(&at_dt(99), at_inst(99)));
+        assert!(item.maybe_enqueue_skipped_value_at(&at_dt(100), at_inst(100)));
         let notified = item.last_data_value.as_ref().unwrap();
         assert_eq!(notified.status, Some(StatusCode::BadNoCommunication));
         assert_eq!(notified.source_timestamp, Some(source));
@@ -975,29 +1052,133 @@ pub(super) mod tests {
             true,
             Some(good.clone()),
         );
-        let start = item.last_sample_at.unwrap();
-        let at = |ms| DateTime::from(start.as_chrono() + chrono::TimeDelta::milliseconds(ms));
+        let start_inst = item.last_sample_at.unwrap();
+        let at_dt = |ms| DateTime::from(source.as_chrono() + chrono::TimeDelta::milliseconds(ms));
+        let at_inst = |ms| start_inst + std::time::Duration::from_millis(ms);
         let bad = DataValue {
             status: Some(StatusCode::BadNoCommunication),
             ..good.clone()
         };
-        assert!(item.notify_data_value(bad, &at(50), false));
-        assert!(!item.notify_data_value(good.clone(), &at(60), false));
-        assert!(!item.maybe_enqueue_skipped_value(&at(100)));
+        assert!(item.notify_data_value_at(bad, &at_dt(50), at_inst(50), false));
+        assert!(!item.notify_data_value_at(good.clone(), &at_dt(60), at_inst(60), false));
+        assert!(!item.maybe_enqueue_skipped_value_at(&at_dt(100), at_inst(100)));
         let older = DateTime::from(source.as_chrono() - chrono::TimeDelta::seconds(1));
-        assert!(item.notify_data_value(
+        assert!(item.notify_data_value_at(
             DataValue {
                 value: Some(Variant::Double(1.0)),
                 source_timestamp: Some(older),
                 ..good
             },
-            &at(150),
+            &at_dt(150),
+            at_inst(150),
             false
         ));
         assert_eq!(
             item.last_data_value.as_ref().unwrap().source_timestamp,
             Some(older)
         );
+    }
+
+    #[cfg(feature = "preserve-source-timestamps")]
+    #[test]
+    fn wall_clock_rollback_does_not_freeze_sampling_due() {
+        let source = DateTime::now();
+        let good = DataValue {
+            value: Some(Variant::Double(1.0)),
+            status: Some(StatusCode::Good),
+            source_timestamp: Some(source),
+            ..Default::default()
+        };
+        let mut item = new_monitored_item(
+            1,
+            ReadValueId {
+                node_id: NodeId::new(2, "ntp_test"),
+                attribute_id: AttributeId::Value as u32,
+                ..Default::default()
+            },
+            MonitoringMode::Reporting,
+            FilterType::None,
+            SamplingInterval::NonZero(chrono::TimeDelta::milliseconds(100)),
+            true,
+            Some(good.clone()),
+        );
+        let start_inst = item.last_sample_at.unwrap();
+        let rolled_back_dt = DateTime::from(source.as_chrono() - chrono::TimeDelta::hours(1));
+        let changed = DataValue {
+            value: Some(Variant::Double(2.0)),
+            status: Some(StatusCode::Good),
+            source_timestamp: Some(rolled_back_dt),
+            ..Default::default()
+        };
+        assert!(item.notify_data_value_at(
+            changed,
+            &rolled_back_dt,
+            start_inst + std::time::Duration::from_millis(50),
+            false
+        ));
+        assert!(item.sample_skipped_data_value.is_some());
+        // Even though wall-clock rolled back 1 hour, monotonic Instant advancing 100ms must flush.
+        assert!(item.maybe_enqueue_skipped_value_at(
+            &rolled_back_dt,
+            start_inst + std::time::Duration::from_millis(100)
+        ));
+        assert_eq!(
+            item.last_data_value.as_ref().and_then(|v| v.value.as_ref()),
+            Some(&Variant::Double(2.0))
+        );
+    }
+
+    #[cfg(feature = "preserve-source-timestamps")]
+    #[test]
+    fn none_source_timestamp_event_pushes_bypass_sampling_throttle() {
+        let make_status = |s: &str| DataValue {
+            value: Some(Variant::from(s)),
+            status: Some(StatusCode::Good),
+            source_timestamp: None,
+            server_timestamp: Some(DateTime::now()),
+            ..Default::default()
+        };
+        let mut item = new_monitored_item(
+            1,
+            ReadValueId {
+                node_id: NodeId::new(2, "COM1_Send"),
+                attribute_id: AttributeId::Value as u32,
+                ..Default::default()
+            },
+            MonitoringMode::Reporting,
+            FilterType::None,
+            SamplingInterval::NonZero(chrono::TimeDelta::milliseconds(100)),
+            true,
+            Some(make_status("3")),
+        );
+        let start_inst = item.last_sample_at.unwrap();
+        let now = DateTime::now();
+        // Rapid "3" -> "2" -> "3" within 5ms must NOT drop "2" or collapse "3" == "3".
+        assert!(item.notify_data_value_at(
+            make_status("2"),
+            &now,
+            start_inst + std::time::Duration::from_millis(1),
+            false
+        ));
+        assert!(item.notify_data_value_at(
+            make_status("3"),
+            &now,
+            start_inst + std::time::Duration::from_millis(2),
+            false
+        ));
+        assert!(item.sample_skipped_data_value.is_none());
+        let vals: Vec<String> = item
+            .notification_queue
+            .drain(..)
+            .map(|n| match n {
+                Notification::MonitoredItemNotification(m) => match m.value.value {
+                    Some(Variant::String(s)) => s.as_ref().to_owned(),
+                    other => panic!("unexpected value: {other:?}"),
+                },
+                other => panic!("unexpected notification: {other:?}"),
+            })
+            .collect();
+        assert_eq!(vals, vec!["3", "2", "3"]);
     }
 
     #[test]
@@ -1137,63 +1318,71 @@ pub(super) mod tests {
             true,
             Some(DataValue::new_at(1.0, start.into())),
         );
+        let start_inst = std::time::Instant::now();
+        let inst = |ms: u64| start_inst + std::time::Duration::from_millis(ms);
 
         // Not within sampling interval
-        assert!(item.notify_data_value(
+        assert!(item.notify_data_value_at(
             DataValue::new_at(
                 2.0,
                 (start + Duration::try_milliseconds(50).unwrap()).into()
             ),
             &test_clock(start, 50),
+            inst(50),
             false
         ));
         assert_eq!(1, item.notification_queue.len());
         assert!(item.sample_skipped_data_value.is_some());
         // In deadband
-        assert!(!item.notify_data_value(
+        assert!(!item.notify_data_value_at(
             DataValue::new_at(
                 1.5,
                 (start + Duration::try_milliseconds(100).unwrap()).into()
             ),
             &test_clock(start, 100),
+            inst(100),
             false
         ));
         // Sampling is disabled, don't notify anything.
         item.set_monitoring_mode(MonitoringMode::Disabled);
-        assert!(!item.notify_data_value(
+        assert!(!item.notify_data_value_at(
             DataValue::new_at(
                 3.0,
                 (start + Duration::try_milliseconds(250).unwrap()).into()
             ),
             &test_clock(start, 250),
+            inst(250),
             false
         ));
         item.set_monitoring_mode(MonitoringMode::Reporting);
         // Ok
-        assert!(item.notify_data_value(
+        assert!(item.notify_data_value_at(
             DataValue::new_at(
                 2.0,
                 (start + Duration::try_milliseconds(100).unwrap()).into()
             ),
             &test_clock(start, 100),
+            inst(100),
             false
         ));
         // Now in deadband
-        assert!(!item.notify_data_value(
+        assert!(!item.notify_data_value_at(
             DataValue::new_at(
                 2.5,
                 (start + Duration::try_milliseconds(200).unwrap()).into()
             ),
             &test_clock(start, 200),
+            inst(200),
             false
         ));
         // And outside deadband
-        assert!(item.notify_data_value(
+        assert!(item.notify_data_value_at(
             DataValue::new_at(
                 3.0,
                 (start + Duration::try_milliseconds(250).unwrap()).into()
             ),
             &test_clock(start, 250),
+            inst(250),
             false
         ));
         assert_eq!(item.notification_queue.len(), 3);
@@ -1215,22 +1404,26 @@ pub(super) mod tests {
             true,
             Some(DataValue::new_at(0, start.into())),
         );
+        let start_inst = std::time::Instant::now();
+        let inst = |ms: u64| start_inst + std::time::Duration::from_millis(ms);
         item.queue_size = 5;
         for i in 0..4 {
-            assert!(item.notify_data_value(
+            assert!(item.notify_data_value_at(
                 DataValue::new_at(
                     i as i32 + 1,
                     (start + Duration::try_milliseconds(100 * i + 100).unwrap()).into(),
                 ),
                 &test_clock(start, 100 * i + 100),
+                inst((100 * i + 100) as u64),
                 false
             ));
         }
         assert_eq!(item.notification_queue.len(), 5);
 
-        assert!(item.notify_data_value(
+        assert!(item.notify_data_value_at(
             DataValue::new_at(5, (start + Duration::try_milliseconds(600).unwrap()).into(),),
             &test_clock(start, 600),
+            inst(600),
             false
         ));
 
@@ -1372,9 +1565,11 @@ pub(super) mod tests {
             true,
             Some(DataValue::new_at(0, start.into())),
         );
+        let start_inst = std::time::Instant::now();
+        let inst = |ms: u64| start_inst + std::time::Duration::from_millis(ms);
         let t = start + TimeDelta::milliseconds(50);
         // Skipped due to sampling interval
-        assert!(item.notify_data_value(DataValue::new_at(1, t.into()), &t.into(), false));
+        assert!(item.notify_data_value_at(DataValue::new_at(1, t.into()), &t.into(), inst(50), false));
         assert_eq!(item.notification_queue.len(), 1);
         assert!(item.sample_skipped_data_value.is_some());
 
@@ -1382,9 +1577,10 @@ pub(super) mod tests {
         // and send the new value, since its timestamp is not after the next sample.
         // This is to avoid cases where we indefinitely delay notifications.
         let t = start + TimeDelta::milliseconds(100);
-        assert!(item.notify_data_value(
+        assert!(item.notify_data_value_at(
             DataValue::new_at(2, t.into()),
             &test_clock(start, 100),
+            inst(100),
             false
         ));
         assert!(item.sample_skipped_data_value.is_none());
@@ -1393,13 +1589,13 @@ pub(super) mod tests {
 
         // Again, skip a value due to sampling interval
         let t = start + TimeDelta::milliseconds(150);
-        assert!(item.notify_data_value(DataValue::new_at(3, t.into()), &t.into(), false));
+        assert!(item.notify_data_value_at(DataValue::new_at(3, t.into()), &t.into(), inst(150), false));
         assert_eq!(item.notification_queue.len(), 0);
         assert!(item.sample_skipped_data_value.is_some());
 
         // This time, enqueue a new value far enough in the future that there is "room" for the skipped value.
         let t = start + TimeDelta::milliseconds(300);
-        assert!(item.notify_data_value(DataValue::new_at(4, t.into()), &t.into(), false));
+        assert!(item.notify_data_value_at(DataValue::new_at(4, t.into()), &t.into(), inst(300), false));
         assert!(item.sample_skipped_data_value.is_none());
         #[cfg(not(feature = "preserve-source-timestamps"))]
         assert_eq!(item.notification_queue.len(), 2);
@@ -1409,13 +1605,13 @@ pub(super) mod tests {
         item.notification_queue.drain(..);
         // A skipped value should also be enqueued on tick.
         let t = start + TimeDelta::milliseconds(350);
-        assert!(item.notify_data_value(DataValue::new_at(5, t.into()), &t.into(), false));
+        assert!(item.notify_data_value_at(DataValue::new_at(5, t.into()), &t.into(), inst(350), false));
         assert!(item.sample_skipped_data_value.is_some());
         assert_eq!(item.notification_queue.len(), 0);
 
         let t = start + TimeDelta::milliseconds(400);
         // If we tick the item, we should get the skipped value.
-        assert!(item.maybe_enqueue_skipped_value(&t.into()));
+        assert!(item.maybe_enqueue_skipped_value_at(&t.into(), inst(400)));
         assert_eq!(item.notification_queue.len(), 1);
         assert!(item.sample_skipped_data_value.is_none());
     }

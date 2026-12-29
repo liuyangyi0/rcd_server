@@ -62,6 +62,10 @@ fn client_fields_assemble_and_retain_the_latest_complete_payload() {
         let raw = transmit_payload(layout, 7);
         let decoded = layout.decode("source", &raw).unwrap();
         let definitions = layout.transmit_definitions("sync");
+        assert_eq!(
+            definitions.len(),
+            if layout == Layout::Unit1To9 { 74 } else { 25 }
+        );
         for (i, d) in definitions.iter().enumerate() {
             assert!(store
                 .synchronization
@@ -150,6 +154,20 @@ fn invalid_inputs_disabled_and_restart_never_seed_a_snapshot() {
         .synchronization
         .write_field("sync", "DATA.PumpStationCtrl", Value::String("00".into()))
         .is_err());
+    for bad_fire in [Value::UInt32(256), Value::String("10".into())] {
+        assert!(store
+            .synchronization
+            .write_field("sync", "DATA.Buildings.11UBE.Fire", bad_fire)
+            .is_err());
+    }
+    assert!(store
+        .synchronization
+        .write_field(
+            "sync",
+            "DATA.Buildings.11UBE.Fire_01",
+            Value::String("85000600".into())
+        )
+        .is_err());
     store
         .synchronization
         .write_field("sync", name, Value::UInt32(0))
@@ -193,19 +211,21 @@ fn legacy_expiry_settings_do_not_reintroduce_a_write_deadline() {
     rcd_communicate::synchronization::validate_port(&config.ports[0]).unwrap();
     let m = rcd_communicate::synchronization::Mailboxes::new(&config);
     let key = "DATA.Buildings.91UBH.Fire";
+    let extra_key = "DATA.Buildings.91UBH.Fire_01";
     m.write_field("sync", key, Value::UInt32(6)).unwrap();
+    m.write_field("sync", extra_key, Value::UInt32(0xC200_1200))
+        .unwrap();
     let payload = m
         .current("sync", Instant::now() + Duration::from_secs(86400))
         .unwrap();
+    let decoded = Layout::Unit9To1.decode("sync", &payload).unwrap();
     assert_eq!(
-        Layout::Unit9To1
-            .decode("sync", &payload)
-            .unwrap()
-            .into_iter()
-            .find(|p| p.name == key)
-            .unwrap()
-            .value,
+        decoded.iter().find(|p| p.name == key).unwrap().value,
         Value::UInt32(6)
+    );
+    assert_eq!(
+        decoded.iter().find(|p| p.name == extra_key).unwrap().value,
+        Value::UInt32(0xC200_1200)
     );
 }
 
@@ -245,6 +265,10 @@ fn atomic_fields_reject_partial_invalid_conflicting_and_mixed_writers() {
         let store = PointStore::new(&c.config, &c.points);
         let request = atomic_request(layout, 7, 0);
         assert_eq!(
+            request["fields"].as_object().unwrap().len(),
+            if layout == Layout::Unit1To9 { 74 } else { 25 }
+        );
+        assert_eq!(
             store
                 .synchronization
                 .submit_fields_json("sync", &request.to_string())
@@ -273,7 +297,7 @@ fn atomic_fields_reject_partial_invalid_conflicting_and_mixed_writers() {
                 .unwrap(),
             original
         );
-        for mode in 0..4 {
+        for mode in 0..5 {
             let mut bad = atomic_request(layout, 8, 1);
             let fields = bad["fields"].as_object_mut().unwrap();
             let key = fields.keys().next().unwrap().clone();
@@ -286,6 +310,14 @@ fn atomic_fields_reject_partial_invalid_conflicting_and_mixed_writers() {
                 }
                 2 => {
                     fields.insert("unknown".into(), serde_json::json!(0));
+                }
+                3 => {
+                    let fire_key = fields
+                        .keys()
+                        .find(|k| k.ends_with(".Fire"))
+                        .unwrap()
+                        .clone();
+                    fields.insert(fire_key, serde_json::json!(256));
                 }
                 _ => {
                     bad["revision"] = serde_json::json!(0);

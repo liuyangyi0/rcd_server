@@ -1019,17 +1019,43 @@ fn validate_application(content: &str, result: &mut Validation) {
             return;
         }
     };
+    for key in crate::config::find_unknown_config_keys(content) {
+        result.warning(format!(
+            "config.toml: 存在未识别的配置项 {key}（运行期将忽略）"
+        ));
+    }
     if let Err(error) = config.server.opcua_advertised_host() {
         result.error(format!("config.toml server: {error}"));
     }
-    if config.serial._baud_rate == 0
-        || config.settings.timeout == 0
-        || config.settings.poll_interval_ms == 0
-        || config.settings.command_retry_count == 0
-    {
-        result.error(
-            "config.toml: baud_rate、timeout、poll_interval_ms、command_retry_count 必须大于 0",
-        );
+    if config.serial._baud_rate == 0 {
+        result.error("config.toml: serial.baud_rate 必须大于 0");
+    }
+    if config.settings.timeout == 0 {
+        result.error("config.toml: settings.timeout 必须大于 0");
+    } else if config.settings.timeout > crate::config::MAX_SERIAL_TIMEOUT_MS {
+        result.warning(format!(
+            "config.toml: settings.timeout={} 超过建议上限 {} 毫秒",
+            config.settings.timeout,
+            crate::config::MAX_SERIAL_TIMEOUT_MS
+        ));
+    }
+    if config.settings.poll_interval_ms == 0 {
+        result.error("config.toml: settings.poll_interval_ms 必须大于 0");
+    } else if config.settings.poll_interval_ms > crate::config::MAX_POLL_INTERVAL_MS {
+        result.warning(format!(
+            "config.toml: settings.poll_interval_ms={} 超过建议上限 {} 毫秒",
+            config.settings.poll_interval_ms,
+            crate::config::MAX_POLL_INTERVAL_MS
+        ));
+    }
+    if config.settings.command_retry_count == 0 {
+        result.error("config.toml: settings.command_retry_count 必须大于 0");
+    } else if config.settings.command_retry_count > crate::config::MAX_COMMAND_RETRY_COUNT {
+        result.warning(format!(
+            "config.toml: settings.command_retry_count={} 超过建议上限 {}",
+            config.settings.command_retry_count,
+            crate::config::MAX_COMMAND_RETRY_COUNT
+        ));
     }
     if config.settings.query_retry_count > 1 {
         result.error("config.toml: query_retry_count 只能是 0 或 1");
@@ -1076,6 +1102,13 @@ fn validate_application(content: &str, result: &mut Validation) {
     }
     if logging.rotate_size_bytes == Some(0) {
         result.error("config.toml logging.rotate_size_bytes 必须大于 0");
+    }
+    let http_push_validation = logging.http_push.validate_config();
+    for error in http_push_validation.errors {
+        result.error(format!("config.toml {error}"));
+    }
+    for warning in http_push_validation.warnings {
+        result.warning(format!("config.toml {warning}"));
     }
 }
 
@@ -2550,5 +2583,136 @@ transmit_settle_guard_ms = 1
             "invalid_request"
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), "private material");
+    }
+
+    #[test]
+    fn application_validation_checks_http_push_unknown_fields_and_upper_bounds() {
+        let mut fixture = Fixture::new();
+        let validate = |fixture: &mut Fixture, content: String| {
+            fixture
+                .repository
+                .handle(&json!({"action":"validate_config","name":"config.toml","content":content}))
+                .unwrap()
+        };
+
+        // Disabled http_push with empty url/source_id remains valid.
+        let disabled_push = format!(
+            "{APPLICATION}\n[logging.http_push]\nenabled = false\nurl = \"\"\nsource_id = \"\"\n"
+        );
+        assert_eq!(validate(&mut fixture, disabled_push)["valid"], true);
+
+        // Valid enabled http_push passes.
+        let valid_push = format!(
+            "{APPLICATION}\n[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nbatch_interval_ms = 500\nbatch_size = 100\nqueue_capacity = 10000\nspool_max_bytes = 16777216\nrequest_timeout_ms = 3000\n"
+        );
+        assert_eq!(validate(&mut fixture, valid_push)["valid"], true);
+
+        // Broken enabled http_push url/source_id configs fail validate_config instead of silently disabling on restart.
+        for bad_push in [
+            "[logging.http_push]\nenabled = true\nurl = \"\"\nsource_id = \"lower-a\"\n",
+            "[logging.http_push]\nenabled = true\nurl = \"https://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:0/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://0.0.0.0:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"\"\n",
+        ] {
+            let result = validate(&mut fixture, format!("{APPLICATION}\n{bad_push}"));
+            assert_eq!(result["valid"], false, "accepted invalid http_push: {bad_push}");
+        }
+
+        // Out-of-range http_push numeric values emit non-blocking warnings matching runtime clamping.
+        for clamped_push in [
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nbatch_interval_ms = 49\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nbatch_interval_ms = 60001\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nbatch_size = 0\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nbatch_size = 501\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nqueue_capacity = 99\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nspool_max_bytes = 1024\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nrequest_timeout_ms = 200\n",
+            "[logging.http_push]\nenabled = true\nurl = \"http://192.168.10.46:8087/api/v1/lower-ingest/logs\"\nsource_id = \"lower-a\"\nrequest_timeout_ms = 30001\n",
+        ] {
+            let result = validate(&mut fixture, format!("{APPLICATION}\n{clamped_push}"));
+            assert_eq!(
+                result["valid"], true,
+                "clamped http_push value must warn instead of failing: {clamped_push}"
+            );
+            assert!(
+                !result["warnings"].as_array().unwrap().is_empty(),
+                "expected warning for clamped http_push value: {clamped_push}"
+            );
+        }
+
+        // Unknown fields (such as legacy flush_interval_ms) emit non-blocking warnings and survive saves.
+        for (unknown, expected_key) in [
+            (
+                format!("{APPLICATION}\n[logging.http_push]\nflush_interval_ms = 500\n"),
+                "logging.http_push.flush_interval_ms",
+            ),
+            (
+                format!("{APPLICATION}\n[logging]\nunknown_flag = true\n"),
+                "logging.unknown_flag",
+            ),
+            (
+                APPLICATION.replace("timeout = 50", "timeout = 50\nextra_setting = 1"),
+                "settings.extra_setting",
+            ),
+        ] {
+            let result = validate(&mut fixture, unknown.clone());
+            assert_eq!(result["valid"], true, "unknown field must not block config: {unknown}");
+            let warnings = result["warnings"].as_array().unwrap();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.as_str().is_some_and(|s| s.contains(expected_key))),
+                "expected warning mentioning {expected_key}, got: {warnings:?}"
+            );
+        }
+        let before = fixture.read("config.toml");
+        let with_legacy = format!("{APPLICATION}\n[logging.http_push]\nflush_interval_ms = 500\n");
+        let saved = fixture
+            .write("config.toml", &with_legacy, before["revision"].as_str().unwrap())
+            .unwrap();
+        assert!(saved["content"]
+            .as_str()
+            .unwrap()
+            .contains("flush_interval_ms = 500"));
+
+        // Lower bounds (== 0) stay errors; upper bounds emit non-blocking warnings.
+        for valid_bound in [
+            APPLICATION.replace("timeout = 50", "timeout = 1"),
+            APPLICATION.replace("timeout = 50", "timeout = 60000"),
+            APPLICATION.replace("poll_interval_ms = 1", "poll_interval_ms = 3600000"),
+            APPLICATION.replace("command_retry_count = 3", "command_retry_count = 1"),
+            APPLICATION.replace("command_retry_count = 3", "command_retry_count = 20"),
+        ] {
+            let result = validate(&mut fixture, valid_bound.clone());
+            assert_eq!(result["valid"], true, "rejected valid bound: {valid_bound}");
+            assert!(
+                result["warnings"].as_array().unwrap().is_empty(),
+                "unexpected warning for in-range bound: {result}"
+            );
+        }
+        for zero_bound in [
+            APPLICATION.replace("timeout = 50", "timeout = 0"),
+            APPLICATION.replace("poll_interval_ms = 1", "poll_interval_ms = 0"),
+            APPLICATION.replace("command_retry_count = 3", "command_retry_count = 0"),
+        ] {
+            let result = validate(&mut fixture, zero_bound.clone());
+            assert_eq!(result["valid"], false, "accepted zero bound: {zero_bound}");
+        }
+        for warning_bound in [
+            APPLICATION.replace("timeout = 50", "timeout = 60001"),
+            APPLICATION.replace("poll_interval_ms = 1", "poll_interval_ms = 3600001"),
+            APPLICATION.replace("command_retry_count = 3", "command_retry_count = 21"),
+        ] {
+            let result = validate(&mut fixture, warning_bound.clone());
+            assert_eq!(
+                result["valid"], true,
+                "upper bound must warn instead of failing: {warning_bound}"
+            );
+            assert!(
+                !result["warnings"].as_array().unwrap().is_empty(),
+                "expected warning for upper bound: {warning_bound}"
+            );
+        }
     }
 }

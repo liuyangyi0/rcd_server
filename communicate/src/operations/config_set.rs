@@ -57,8 +57,8 @@ fn replace(path: &Path, content: &str) -> Result<()> {
 
 fn finish(config: &Path, points: &Path, intent: &Intent) -> Result<()> {
     // Check both halves before writing either; never replace an external edit.
-    let config_now = read(config)?;
-    let points_now = read(points)?;
+    let config_now = read_bounded(config, MAX_BYTES, "主配置超限")?;
+    let points_now = read_bounded(points, MAX_POINTS_FILE_BYTES, "点表超限")?;
     if (config_now != intent.before.config_toml && config_now != intent.after.config_toml)
         || (points_now != intent.before.points_csv && points_now != intent.after.points_csv)
     {
@@ -128,24 +128,43 @@ pub(super) fn recover(path: &Path, state: &Path) -> Result<()> {
     if intent.version != 1 {
         return Err(Error::new("invalid_request", "未知配置事务版本"));
     }
-    let before = config::parse(&intent.before.config_toml, &intent.before.points_csv)
-        .map_err(|e| Error::new("invalid_request", e.to_string()))?;
-    let after = config::parse(&intent.after.config_toml, &intent.after.points_csv)
-        .map_err(|e| Error::new("invalid_request", e.to_string()))?;
-    if before.config.instance_id != after.config.instance_id
-        || before.config.points_file != after.config.points_file
+    if intent.before.config_toml.len() > MAX_BYTES
+        || intent.before.points_csv.len() > MAX_POINTS_FILE_BYTES
+        || intent.before.config_toml.contains('\0')
+        || intent.before.points_csv.contains('\0')
     {
         return Err(Error::new(
-            "invalid_request",
-            "配置事务改变了文件绑定或实例身份",
+            "too_large",
+            "配置事务原文件超限或包含 NUL",
         ));
     }
+    let after = config::parse(&intent.after.config_toml, &intent.after.points_csv)
+        .map_err(|e| Error::new("invalid_request", e.to_string()))?;
     config::validate_adapters(&after.config)
         .map_err(|e| Error::new("invalid_request", e.to_string()))?;
-    let points = if before.config.points_file.is_absolute() {
-        before.config.points_file
+    // Allow recovery when fixing a previously broken disk config: if the saved
+    // before config parses as TOML, still ensure identity and file bindings did
+    // not change; exact byte equality against disk in finish() protects edits.
+    if let Ok(before_toml) = toml::from_str::<toml::Value>(&intent.before.config_toml) {
+        if before_toml
+            .get("instance_id")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|id| id != after.config.instance_id)
+            || before_toml
+                .get("points_file")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|pf| Path::new(pf) != after.config.points_file)
+        {
+            return Err(Error::new(
+                "invalid_request",
+                "配置事务改变了文件绑定或实例身份",
+            ));
+        }
+    }
+    let points = if after.config.points_file.is_absolute() {
+        after.config.points_file
     } else {
-        path.parent().unwrap().join(before.config.points_file)
+        path.parent().unwrap().join(after.config.points_file)
     };
     regular(&points)?;
     let points = points.canonicalize()?;
@@ -187,7 +206,7 @@ mod tests {
             if phase == 3 {
                 assert_eq!(result.unwrap_err().code, "conflict");
                 assert!(pending(path));
-                assert!(read(path).unwrap().ends_with("# user edit"));
+                assert!(read_web(path).unwrap().ends_with("# user edit"));
             } else {
                 result.unwrap();
                 assert_eq!(repo.contents().unwrap(), after);
@@ -195,5 +214,62 @@ mod tests {
                 config::load(path).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn recover_fixes_broken_disk_config_while_guarding_bindings_and_external_edits() {
+        let (dir, ops) = super::super::tests::fixture();
+        let repo = ops.0.lock().unwrap();
+        let after = repo.contents().unwrap();
+        let path = &repo.files["config.toml"];
+        let points_path = &repo.files["points.csv"];
+
+        // Case 1: unparseable TOML + broken CSV on disk recovers to valid after.
+        let broken = Contents {
+            config_toml: "[[ports\nbroken toml".into(),
+            points_csv: "bad_header\n".into(),
+        };
+        replace(path, &broken.config_toml).unwrap();
+        replace(points_path, &broken.points_csv).unwrap();
+        let intent = Intent {
+            version: 1,
+            before: broken.clone(),
+            after: after.clone(),
+        };
+        fs::write(journal(path), serde_json::to_vec(&intent).unwrap()).unwrap();
+        recover(path, &dir.path().join("state")).unwrap();
+        assert!(!pending(path));
+        assert_eq!(repo.contents().unwrap(), after);
+
+        // Case 2: parseable before TOML with mismatched instance_id is still rejected.
+        let mismatched = Contents {
+            config_toml: after
+                .config_toml
+                .replace("communicate-example", "different-instance"),
+            points_csv: broken.points_csv.clone(),
+        };
+        replace(path, &mismatched.config_toml).unwrap();
+        replace(points_path, &mismatched.points_csv).unwrap();
+        let bad_intent = Intent {
+            version: 1,
+            before: mismatched,
+            after: after.clone(),
+        };
+        fs::write(journal(path), serde_json::to_vec(&bad_intent).unwrap()).unwrap();
+        assert_eq!(
+            recover(path, &dir.path().join("state")).unwrap_err().code,
+            "invalid_request"
+        );
+        fs::remove_file(journal(path)).unwrap();
+
+        // Case 3: external edit on broken disk file is rejected with conflict.
+        replace(path, "externally modified").unwrap();
+        replace(points_path, &broken.points_csv).unwrap();
+        fs::write(journal(path), serde_json::to_vec(&intent).unwrap()).unwrap();
+        assert_eq!(
+            recover(path, &dir.path().join("state")).unwrap_err().code,
+            "conflict"
+        );
+        assert!(pending(path));
     }
 }

@@ -2,13 +2,13 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use opcua_core::{trace_read_lock, trace_write_lock};
-use opcua_nodes::{HasNodeId, NodeSetImport};
+use opcua_nodes::NodeSetImport;
 
 use crate::{
     address_space::{read_node_value, write_node_value, AccessLevel, AddressSpace, NodeType},
     node_manager::{
-        DefaultTypeTree, MethodCall, MonitoredItemRef, MonitoredItemUpdateRef, NodeManagerBuilder,
-        NodeManagersRef, ParsedReadValueId, RequestContext, ServerContext, SyncSampler, WriteNode,
+        MethodCall, MonitoredItemRef, MonitoredItemUpdateRef, NodeManagerBuilder, NodeManagersRef,
+        ParsedReadValueId, RequestContext, ServerContext, SyncSampler, WriteNode,
     },
     CreateMonitoredItem,
 };
@@ -35,6 +35,21 @@ type ReadCB = Arc<
         + 'static,
 >;
 type MethodCB = Arc<dyn Fn(&[Variant]) -> Result<Vec<Variant>, StatusCode> + Send + Sync + 'static>;
+
+enum WriteAction {
+    Callback {
+        node_id: NodeId,
+        attribute_id: AttributeId,
+        write_cb: WriteCB,
+        read_cb: Option<ReadCB>,
+    },
+    Notify {
+        node_id: NodeId,
+        attribute_id: AttributeId,
+        value: DataValue,
+    },
+    Done,
+}
 
 /// Builder for the [SimpleNodeManager].
 pub struct SimpleNodeManagerBuilder {
@@ -241,6 +256,8 @@ impl InMemoryNodeManagerImpl for SimpleNodeManagerImpl {
                     | StatusCode::BadAttributeIdInvalid
                     | StatusCode::BadUserAccessDenied
                     | StatusCode::BadNotReadable
+                    | StatusCode::BadIndexRangeNoData
+                    | StatusCode::BadIndexRangeInvalid
             ) {
                 node.set_status(value.status());
                 continue;
@@ -251,14 +268,11 @@ impl InMemoryNodeManagerImpl for SimpleNodeManagerImpl {
 
             let rf = &node.item_to_monitor().node_id;
             if let Some(cb) = cbs.get(rf).cloned() {
-                let tss = node.timestamps_to_return();
-                let index_range = node.item_to_monitor().index_range.clone();
-
                 self.samplers.add_sampler(
                     node.item_to_monitor().node_id.clone(),
                     AttributeId::Value,
                     move || {
-                        Some(match cb(&index_range, tss, 0.0) {
+                        Some(match cb(&NumericRange::None, TimestampsToReturn::Both, 0.0) {
                             Err(e) => DataValue {
                                 status: Some(e),
                                 ..Default::default()
@@ -314,12 +328,8 @@ impl InMemoryNodeManagerImpl for SimpleNodeManagerImpl {
         address_space: &RwLock<AddressSpace>,
         nodes_to_write: &mut [&mut WriteNode],
     ) -> Result<(), StatusCode> {
-        let mut address_space = trace_write_lock!(address_space);
-        let type_tree = trace_read_lock!(context.type_tree);
-        let cbs = trace_read_lock!(self.write_cbs);
-
         for write in nodes_to_write {
-            self.write_node_value(&cbs, context, &mut address_space, &type_tree, write);
+            self.write_node_value(context, address_space, write);
         }
 
         Ok(())
@@ -397,51 +407,113 @@ impl SimpleNodeManagerImpl {
 
     fn write_node_value(
         &self,
-        cbs: &HashMap<NodeId, WriteCB>,
         context: &RequestContext,
-        address_space: &mut AddressSpace,
-        type_tree: &DefaultTypeTree,
+        address_space: &RwLock<AddressSpace>,
         write: &mut WriteNode,
     ) {
-        let node = match address_space.validate_node_write(context, write.value(), type_tree) {
-            Ok(v) => v,
-            Err(e) => {
-                write.set_status(e);
+        let action = {
+            let mut address_space = trace_write_lock!(address_space);
+            let type_tree = trace_read_lock!(context.type_tree);
+            let node = match address_space.validate_node_write(context, write.value(), &*type_tree)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    write.set_status(e);
+                    return;
+                }
+            };
+
+            if node.node_class() != NodeClass::Variable
+                || write.value().attribute_id != AttributeId::Value
+            {
+                write.set_status(StatusCode::BadNotWritable);
                 return;
+            }
+
+            let node_id = node.as_node().node_id().clone();
+            let attribute_id = write.value().attribute_id;
+            let write_cb = {
+                let cbs = trace_read_lock!(self.write_cbs);
+                cbs.get(&node_id).cloned()
+            };
+
+            if let Some(write_cb) = write_cb {
+                let read_cb = {
+                    let cbs = trace_read_lock!(self.read_cbs);
+                    cbs.get(&node_id).cloned()
+                };
+                WriteAction::Callback {
+                    node_id,
+                    attribute_id,
+                    write_cb,
+                    read_cb,
+                }
+            } else {
+                if write.value().value.value.is_some() {
+                    // If not, write the value to the node hierarchy.
+                    match write_node_value(node, write.value()) {
+                        Ok(_) => write.set_status(StatusCode::Good),
+                        Err(e) => write.set_status(e),
+                    }
+                } else {
+                    // If no value is passed return an error.
+                    write.set_status(StatusCode::BadNothingToDo);
+                }
+
+                if write.status().is_good() {
+                    if let Some(value) = node.as_mut_node().get_attribute(
+                        TimestampsToReturn::Both,
+                        attribute_id,
+                        &NumericRange::None,
+                        &opcua_types::DataEncoding::Binary,
+                    ) {
+                        WriteAction::Notify {
+                            node_id,
+                            attribute_id,
+                            value,
+                        }
+                    } else {
+                        WriteAction::Done
+                    }
+                } else {
+                    WriteAction::Done
+                }
             }
         };
 
-        if node.node_class() != NodeClass::Variable
-            || write.value().attribute_id != AttributeId::Value
-        {
-            write.set_status(StatusCode::BadNotWritable);
-            return;
-        }
-
-        if let Some(cb) = cbs.get(node.as_node().node_id()) {
-            // If there is a callback registered, call that.
-            write.set_status(cb(write.value().value.clone(), &write.value().index_range));
-        } else if write.value().value.value.is_some() {
-            // If not, write the value to the node hierarchy.
-            match write_node_value(node, write.value()) {
-                Ok(_) => write.set_status(StatusCode::Good),
-                Err(e) => write.set_status(e),
+        match action {
+            WriteAction::Callback {
+                node_id,
+                attribute_id,
+                write_cb,
+                read_cb,
+            } => {
+                // Release address_space / callback map locks before invoking callbacks to
+                // avoid AB-BA deadlocks with external locks or blocking I/O in write_cb.
+                let status = write_cb(write.value().value.clone(), &write.value().index_range);
+                write.set_status(status);
+                if status.is_good() {
+                    if let Some(read_cb) = read_cb {
+                        if let Ok(value) =
+                            read_cb(&NumericRange::None, TimestampsToReturn::Both, 0.0)
+                        {
+                            context
+                                .subscriptions
+                                .notify_data_change([(value, &node_id, attribute_id)].into_iter());
+                        }
+                    }
+                }
             }
-        } else {
-            // If no value is passed return an error.
-            write.set_status(StatusCode::BadNothingToDo);
-        }
-        if write.status().is_good() {
-            if let Some(val) = node.as_mut_node().get_attribute(
-                TimestampsToReturn::Both,
-                write.value().attribute_id,
-                &NumericRange::None,
-                &opcua_types::DataEncoding::Binary,
-            ) {
-                context.subscriptions.notify_data_change(
-                    [(val, node.node_id(), write.value().attribute_id)].into_iter(),
-                );
+            WriteAction::Notify {
+                node_id,
+                attribute_id,
+                value,
+            } => {
+                context
+                    .subscriptions
+                    .notify_data_change([(value, &node_id, attribute_id)].into_iter());
             }
+            WriteAction::Done => {}
         }
     }
 
@@ -733,6 +805,468 @@ mod tests {
                 .subscriptions()
                 .get_monitored_item_count(session_id, sub_resp.subscription_id),
             Some(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn write_callback_releases_address_space_lock_and_notifies_from_read_callback() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use opcua_types::{DiagnosticBits, NumericRange, WriteValue};
+        use crate::node_manager::WriteNode;
+
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_simple_nm_write_cb_test_{}",
+            std::process::id()
+        ));
+        let mut builder = ServerBuilder::new_anonymous("simple-nm-write-cb-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:simple-nm-write-cb-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ));
+        builder.limits_mut().subscriptions.min_sampling_interval_ms = 0.0;
+        let (_server, handle) = builder.build().expect("test server should build");
+
+        let nm = handle
+            .node_managers()
+            .get_of_type::<SimpleNodeManager>()
+            .expect("simple node manager should exist");
+        let ns = handle
+            .get_namespace_index("urn:simple-nm-write-cb-test")
+            .expect("namespace should be registered");
+
+        let with_read_id = NodeId::new(ns, "with_read_cb");
+        let write_only_id = NodeId::new(ns, "write_only_cb");
+
+        {
+            let mut address_space = nm.address_space().write();
+            let mut with_read = Variable::new(&with_read_id, "with_read", "with_read", 0u32);
+            with_read.set_access_level(AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE);
+            with_read.set_user_access_level(AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE);
+            address_space.insert::<_, NodeId>(with_read, None);
+
+            let mut write_only = Variable::new(&write_only_id, "write_only", "write_only", 0u32);
+            write_only.set_access_level(AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE);
+            write_only
+                .set_user_access_level(AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE);
+            address_space.insert::<_, NodeId>(write_only, None);
+        }
+
+        let backing = Arc::new(AtomicU32::new(1));
+        let read_backing = backing.clone();
+        nm.inner()
+            .add_read_callback(with_read_id.clone(), move |range, _, _| {
+                if !matches!(range, NumericRange::None) {
+                    return Err(StatusCode::BadIndexRangeNoData);
+                }
+                Ok(DataValue::new_now(read_backing.load(Ordering::SeqCst)))
+            });
+
+        let write_backing = backing.clone();
+        let nm_for_cb = nm.clone();
+        nm.inner()
+            .add_write_callback(with_read_id.clone(), move |dv, _| {
+                // Must be able to acquire address_space write lock inside write_cb without deadlocking.
+                let _guard = nm_for_cb.address_space().write();
+                if let Some(Variant::UInt32(v)) = dv.value {
+                    write_backing.store(v, Ordering::SeqCst);
+                    StatusCode::Good
+                } else {
+                    StatusCode::BadTypeMismatch
+                }
+            });
+
+        nm.inner()
+            .add_write_callback(write_only_id.clone(), |_dv, _| StatusCode::Good);
+
+        let mut session_val = Session::create(
+            handle.info(),
+            NodeId::new(0, 2u32),
+            2,
+            60_000,
+            65536,
+            65536,
+            UAString::from("opc.tcp://127.0.0.1:4840/"),
+            "http://opcfoundation.org/UA/SecurityPolicy#None".to_owned(),
+            IdentityToken::None,
+            None,
+            ByteString::null(),
+            UAString::from("test-session"),
+            ApplicationDescription::default(),
+            MessageSecurityMode::None,
+        );
+        session_val.activate(
+            1,
+            ByteString::null(),
+            IdentityToken::None,
+            None,
+            UserToken("ANONYMOUS".to_owned()),
+        );
+        let session = Arc::new(RwLock::new(session_val));
+        let session_id = session.read().session_id_numeric();
+        let ctx = RequestContext {
+            current_node_manager_index: 0,
+            inner: Arc::new(RequestContextInner {
+                session,
+                session_id,
+                authenticator: handle.info().authenticator.clone(),
+                token: UserToken("ANONYMOUS".to_owned()),
+                type_tree: handle.info().type_tree.clone(),
+                subscriptions: handle.subscriptions().clone(),
+                info: handle.info().clone(),
+                type_tree_getter: handle.info().type_tree_getter.clone(),
+            }),
+        };
+
+        let sub_resp = handle
+            .subscriptions()
+            .create_subscription(
+                session_id,
+                &CreateSubscriptionRequest {
+                    requested_publishing_interval: 100.0,
+                    requested_lifetime_count: 30,
+                    requested_max_keep_alive_count: 10,
+                    publishing_enabled: true,
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .expect("subscription creation should succeed");
+
+        let type_tree = ctx.get_type_tree_for_user();
+        let mut items = vec![
+            CreateMonitoredItem::new(
+                MonitoredItemCreateRequest {
+                    item_to_monitor: ReadValueId {
+                        node_id: with_read_id.clone(),
+                        attribute_id: AttributeId::Value as u32,
+                        ..Default::default()
+                    },
+                    monitoring_mode: MonitoringMode::Reporting,
+                    requested_parameters: MonitoringParameters {
+                        client_handle: 1,
+                        sampling_interval: 0.0,
+                        queue_size: 10,
+                        discard_oldest: true,
+                        ..Default::default()
+                    },
+                },
+                1,
+                sub_resp.subscription_id,
+                handle.info(),
+                TimestampsToReturn::Both,
+                type_tree.get(),
+                None,
+            ),
+            CreateMonitoredItem::new(
+                MonitoredItemCreateRequest {
+                    item_to_monitor: ReadValueId {
+                        node_id: write_only_id.clone(),
+                        attribute_id: AttributeId::Value as u32,
+                        ..Default::default()
+                    },
+                    monitoring_mode: MonitoringMode::Reporting,
+                    requested_parameters: MonitoringParameters {
+                        client_handle: 2,
+                        sampling_interval: 0.0,
+                        queue_size: 10,
+                        discard_oldest: true,
+                        ..Default::default()
+                    },
+                },
+                2,
+                sub_resp.subscription_id,
+                handle.info(),
+                TimestampsToReturn::Both,
+                type_tree.get(),
+                None,
+            ),
+        ];
+        drop(type_tree);
+
+        let mut item_refs: Vec<&mut CreateMonitoredItem> = items.iter_mut().collect();
+        nm.create_monitored_items(&ctx, &mut item_refs)
+            .await
+            .expect("create_monitored_items should succeed");
+        let results = handle
+            .subscriptions()
+            .create_monitored_items(session_id, sub_resp.subscription_id, &items)
+            .expect("subscription cache create_monitored_items should succeed");
+        assert_eq!(results[0].status_code, StatusCode::Good);
+        assert_eq!(results[1].status_code, StatusCode::Good);
+
+        let mut wn1 = WriteNode::new(
+            WriteValue {
+                node_id: with_read_id.clone(),
+                attribute_id: AttributeId::Value as u32,
+                value: DataValue::value_only(7u32),
+                ..Default::default()
+            },
+            DiagnosticBits::empty(),
+        );
+        let mut wn2 = WriteNode::new(
+            WriteValue {
+                node_id: write_only_id.clone(),
+                attribute_id: AttributeId::Value as u32,
+                value: DataValue::value_only(9u32),
+                ..Default::default()
+            },
+            DiagnosticBits::empty(),
+        );
+        nm.write(&ctx, &mut [&mut wn1, &mut wn2])
+            .await
+            .expect("write should succeed");
+        assert_eq!(wn1.status(), StatusCode::Good);
+        assert_eq!(wn2.status(), StatusCode::Good);
+
+        let session_subs = handle
+            .subscriptions()
+            .get_session_subscriptions(session_id)
+            .expect("session subscriptions should exist");
+        let subs = session_subs.lock();
+        let sub = subs
+            .get(sub_resp.subscription_id)
+            .expect("subscription should exist");
+        // Item 1 must have received the authoritative read_cb value (7), NOT stale static 0.
+        let item1 = sub.get(&results[0].monitored_item_id).unwrap();
+        assert_eq!(
+            item1.last_data_value().and_then(|v| v.value.as_ref()),
+            Some(&Variant::UInt32(7))
+        );
+        assert_eq!(item1.notification_queue_len(), 2);
+
+        // Item 2 has no read_cb, so writing must NOT push a duplicate/stale static notification.
+        let item2 = sub.get(&results[1].monitored_item_id).unwrap();
+        assert_eq!(item2.notification_queue_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_value_monitored_items_rejects_bad_index_range_and_uses_unfiltered_sampler() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use opcua_types::NumericRange;
+
+        let pki_dir = std::env::temp_dir().join(format!(
+            "async_opcua_simple_nm_sampler_test_{}",
+            std::process::id()
+        ));
+        let mut builder = ServerBuilder::new_anonymous("simple-nm-sampler-test")
+            .host("127.0.0.1")
+            .port(0)
+            .pki_dir(pki_dir)
+            .create_sample_keypair(false)
+            .with_node_manager(simple_node_manager(
+                NamespaceMetadata {
+                    namespace_uri: "urn:simple-nm-sampler-test".to_owned(),
+                    ..Default::default()
+                },
+                "simple",
+            ));
+        builder.limits_mut().subscriptions.min_sampling_interval_ms = 0.0;
+        let (_server, handle) = builder.build().expect("test server should build");
+
+        let nm = handle
+            .node_managers()
+            .get_of_type::<SimpleNodeManager>()
+            .expect("simple node manager should exist");
+        let ns = handle
+            .get_namespace_index("urn:simple-nm-sampler-test")
+            .expect("namespace should be registered");
+
+        let point_id = NodeId::new(ns, "sampled_point");
+        {
+            let mut address_space = nm.address_space().write();
+            address_space.insert::<_, NodeId>(
+                Variable::new(&point_id, "sampled", "sampled", 0u32),
+                None,
+            );
+        }
+
+        let current_val = Arc::new(AtomicU32::new(10));
+        let read_val = current_val.clone();
+        nm.inner()
+            .add_read_callback(point_id.clone(), move |range, timestamps, _| {
+                if !matches!(range, NumericRange::None) {
+                    return Err(StatusCode::BadIndexRangeNoData);
+                }
+                let mut dv = DataValue::new_now(read_val.load(Ordering::SeqCst));
+                if !matches!(
+                    timestamps,
+                    TimestampsToReturn::Source | TimestampsToReturn::Both
+                ) {
+                    dv.source_timestamp = None;
+                }
+                Ok(dv)
+            });
+
+        let mut session_val = Session::create(
+            handle.info(),
+            NodeId::new(0, 3u32),
+            3,
+            60_000,
+            65536,
+            65536,
+            UAString::from("opc.tcp://127.0.0.1:4840/"),
+            "http://opcfoundation.org/UA/SecurityPolicy#None".to_owned(),
+            IdentityToken::None,
+            None,
+            ByteString::null(),
+            UAString::from("test-session"),
+            ApplicationDescription::default(),
+            MessageSecurityMode::None,
+        );
+        session_val.activate(
+            1,
+            ByteString::null(),
+            IdentityToken::None,
+            None,
+            UserToken("ANONYMOUS".to_owned()),
+        );
+        let session = Arc::new(RwLock::new(session_val));
+        let session_id = session.read().session_id_numeric();
+        let ctx = RequestContext {
+            current_node_manager_index: 0,
+            inner: Arc::new(RequestContextInner {
+                session,
+                session_id,
+                authenticator: handle.info().authenticator.clone(),
+                token: UserToken("ANONYMOUS".to_owned()),
+                type_tree: handle.info().type_tree.clone(),
+                subscriptions: handle.subscriptions().clone(),
+                info: handle.info().clone(),
+                type_tree_getter: handle.info().type_tree_getter.clone(),
+            }),
+        };
+
+        let sub_resp = handle
+            .subscriptions()
+            .create_subscription(
+                session_id,
+                &CreateSubscriptionRequest {
+                    requested_publishing_interval: 100.0,
+                    requested_lifetime_count: 30,
+                    requested_max_keep_alive_count: 10,
+                    publishing_enabled: true,
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .expect("subscription creation should succeed");
+
+        let type_tree = ctx.get_type_tree_for_user();
+        let mut items = vec![
+            // Invalid index range must be rejected and not poison the shared sampler.
+            CreateMonitoredItem::new(
+                MonitoredItemCreateRequest {
+                    item_to_monitor: ReadValueId {
+                        node_id: point_id.clone(),
+                        attribute_id: AttributeId::Value as u32,
+                        index_range: NumericRange::Index(0),
+                        ..Default::default()
+                    },
+                    monitoring_mode: MonitoringMode::Reporting,
+                    requested_parameters: MonitoringParameters {
+                        client_handle: 1,
+                        sampling_interval: 0.0,
+                        queue_size: 4,
+                        discard_oldest: true,
+                        ..Default::default()
+                    },
+                },
+                1,
+                sub_resp.subscription_id,
+                handle.info(),
+                TimestampsToReturn::Both,
+                type_tree.get(),
+                None,
+            ),
+            // First valid subscriber requests Server timestamps only.
+            CreateMonitoredItem::new(
+                MonitoredItemCreateRequest {
+                    item_to_monitor: ReadValueId {
+                        node_id: point_id.clone(),
+                        attribute_id: AttributeId::Value as u32,
+                        ..Default::default()
+                    },
+                    monitoring_mode: MonitoringMode::Reporting,
+                    requested_parameters: MonitoringParameters {
+                        client_handle: 2,
+                        sampling_interval: 0.0,
+                        queue_size: 4,
+                        discard_oldest: true,
+                        ..Default::default()
+                    },
+                },
+                2,
+                sub_resp.subscription_id,
+                handle.info(),
+                TimestampsToReturn::Server,
+                type_tree.get(),
+                None,
+            ),
+            // Second valid subscriber requests Both timestamps.
+            CreateMonitoredItem::new(
+                MonitoredItemCreateRequest {
+                    item_to_monitor: ReadValueId {
+                        node_id: point_id.clone(),
+                        attribute_id: AttributeId::Value as u32,
+                        ..Default::default()
+                    },
+                    monitoring_mode: MonitoringMode::Reporting,
+                    requested_parameters: MonitoringParameters {
+                        client_handle: 3,
+                        sampling_interval: 0.0,
+                        queue_size: 4,
+                        discard_oldest: true,
+                        ..Default::default()
+                    },
+                },
+                3,
+                sub_resp.subscription_id,
+                handle.info(),
+                TimestampsToReturn::Both,
+                type_tree.get(),
+                None,
+            ),
+        ];
+        drop(type_tree);
+
+        let mut item_refs: Vec<&mut CreateMonitoredItem> = items.iter_mut().collect();
+        nm.create_monitored_items(&ctx, &mut item_refs)
+            .await
+            .expect("create_monitored_items should succeed");
+        let results = handle
+            .subscriptions()
+            .create_monitored_items(session_id, sub_resp.subscription_id, &items)
+            .expect("subscription cache create_monitored_items should succeed");
+        assert_eq!(results[0].status_code, StatusCode::BadIndexRangeNoData);
+        assert_eq!(results[0].monitored_item_id, 0);
+        assert_eq!(results[1].status_code, StatusCode::Good);
+        assert_eq!(results[2].status_code, StatusCode::Good);
+
+        current_val.store(20, Ordering::SeqCst);
+        nm.inner().samplers.sample_now(handle.subscriptions());
+
+        let session_subs = handle
+            .subscriptions()
+            .get_session_subscriptions(session_id)
+            .expect("session subscriptions should exist");
+        let subs = session_subs.lock();
+        let sub = subs
+            .get(sub_resp.subscription_id)
+            .expect("subscription should exist");
+        let item_both = sub.get(&results[2].monitored_item_id).unwrap();
+        let last = item_both.last_data_value().expect("sampled value expected");
+        assert_eq!(last.value, Some(Variant::UInt32(20)));
+        assert_eq!(last.status(), StatusCode::Good);
+        assert!(
+            last.source_timestamp.is_some(),
+            "first subscriber requesting Server timestamps must not strip source_timestamp from Both subscribers"
         );
     }
 }

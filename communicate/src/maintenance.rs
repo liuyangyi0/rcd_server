@@ -52,11 +52,75 @@ impl Drop for Admission {
         }
     }
 }
-fn valid_id(v: &str) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct MaintenanceError {
+    pub code: &'static str,
+    pub message: String,
+}
+impl MaintenanceError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+const MAX_ID_LEN: usize = 128;
+const MAX_LEGACY_ON_DISK_ID_LEN: usize = 256;
+
+fn valid_id_with_max(v: &str, max_len: usize) -> bool {
     !v.is_empty()
-        && v.len() <= 256
+        && v.len() <= max_len
         && v.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+fn valid_legacy_id(v: &str) -> bool {
+    valid_id_with_max(v, MAX_LEGACY_ON_DISK_ID_LEN)
+}
+
+fn parse_owner_request(request: &Value, max_id_len: usize) -> Result<(&str, u64), MaintenanceError> {
+    let schema_version = match request.get("schema_version") {
+        None | Some(Value::Null) => 1,
+        Some(value) => match value.as_u64() {
+            Some(0) => 1,
+            Some(version) => version,
+            None => {
+                return Err(MaintenanceError::new(
+                    "invalid_request",
+                    "unsupported maintenance schema_version",
+                ));
+            }
+        },
+    };
+    if schema_version != 1 {
+        return Err(MaintenanceError::new(
+            "invalid_request",
+            "unsupported maintenance schema_version",
+        ));
+    }
+    let deployment = request["deployment_id"]
+        .as_str()
+        .filter(|s| valid_id_with_max(s, max_id_len))
+        .ok_or_else(|| {
+            MaintenanceError::new("invalid_request", "invalid maintenance deployment_id")
+        })?;
+    let token_text = request["fencing_token"]
+        .as_str()
+        .ok_or_else(|| MaintenanceError::new("invalid_request", "missing maintenance token"))?;
+    let token = token_text
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0 && v.to_string() == token_text)
+        .ok_or_else(|| {
+            MaintenanceError::new(
+                "invalid_request",
+                "fencing_token must be positive canonical decimal",
+            )
+        })?;
+    Ok((deployment, token))
 }
 impl Gate {
     pub fn open(path: PathBuf, gateway: &str) -> Result<Self, String> {
@@ -68,7 +132,7 @@ impl Gate {
                 if r.schema_version != 1
                     || r.gateway_instance_id != gateway
                     || (r.fencing_token == 0 && (r.active || !r.deployment_id.is_empty()))
-                    || (r.fencing_token > 0 && !valid_id(&r.deployment_id))
+                    || (r.fencing_token > 0 && !valid_legacy_id(&r.deployment_id))
                 {
                     return Err("invalid communication maintenance identity/state".into());
                 }
@@ -167,109 +231,154 @@ impl Gate {
             port,
         })
     }
-    pub fn authorize(&self, request: &Value) -> Result<(), String> {
+    pub fn authorize(&self, request: &Value) -> Result<(), MaintenanceError> {
+        let expected_gateway = request["expected_gateway_instance_id"]
+            .as_str()
+            .ok_or_else(|| {
+                MaintenanceError::new("invalid_request", "missing expected_gateway_instance_id")
+            })?;
+        let expected_boot = request["expected_boot_id"].as_str().ok_or_else(|| {
+            MaintenanceError::new("invalid_request", "missing expected_boot_id")
+        })?;
         let s = self
             .0
             .state
             .lock()
-            .map_err(|_| "maintenance lock poisoned")?;
-        if request["expected_gateway_instance_id"].as_str() != Some(&s.record.gateway_instance_id)
-            || request["expected_boot_id"].as_str() != Some(&self.0.boot)
-        {
-            return Err("maintenance target/boot changed".into());
+            .map_err(|_| MaintenanceError::new("unavailable", "maintenance lock poisoned"))?;
+        if expected_gateway != s.record.gateway_instance_id || expected_boot != self.0.boot {
+            return Err(MaintenanceError::new(
+                "conflict",
+                "maintenance target/boot changed",
+            ));
         }
         Ok(())
     }
-    pub fn check_owner(&self, request: &Value) -> Result<(), String> {
+    pub fn check_owner(&self, request: &Value) -> Result<(), MaintenanceError> {
+        let (deployment, token) = parse_owner_request(request, MAX_LEGACY_ON_DISK_ID_LEN)?;
         self.authorize(request)?;
         let s = self
             .0
             .state
             .lock()
-            .map_err(|_| "maintenance lock poisoned")?;
-        if !s.durable
-            || !s.record.active
-            || s.pending != 0
-            || s.ports != 0
-            || request["deployment_id"].as_str() != Some(&s.record.deployment_id)
-            || request["fencing_token"].as_str() != Some(&s.record.fencing_token.to_string())
+            .map_err(|_| MaintenanceError::new("unavailable", "maintenance lock poisoned"))?;
+        if !s.durable {
+            return Err(MaintenanceError::new(
+                "persistence_failed",
+                "maintenance state is not durable",
+            ));
+        }
+        if !s.record.active
+            || s.record.deployment_id != deployment
+            || s.record.fencing_token != token
         {
-            return Err("maintenance owner/token is not drained".into());
+            return Err(MaintenanceError::new(
+                "conflict",
+                "maintenance fence owner does not match",
+            ));
+        }
+        if s.pending != 0 || s.ports != 0 {
+            return Err(MaintenanceError::new(
+                "busy",
+                "accepted operations have not drained",
+            ));
         }
         Ok(())
     }
-    pub fn change(&self, request: &Value, enter: bool) -> Result<Value, String> {
+    pub fn change(&self, request: &Value, enter: bool) -> Result<Value, MaintenanceError> {
+        let (deployment, token) = parse_owner_request(request, MAX_LEGACY_ON_DISK_ID_LEN)?;
         self.authorize(request)?;
         let _transition = self
             .0
             .transition
             .try_lock()
-            .map_err(|_| "maintenance transition busy")?;
-        let deployment = request["deployment_id"]
-            .as_str()
-            .filter(|s| valid_id(s))
-            .ok_or("invalid maintenance operation")?;
-        let token = request["fencing_token"]
-            .as_str()
-            .ok_or("missing maintenance token")?;
+            .map_err(|_| MaintenanceError::new("busy", "maintenance transition busy"))?;
         let next = {
             let mut s = self
                 .0
                 .state
                 .lock()
-                .map_err(|_| "maintenance lock poisoned")?;
-            if !s.durable {
-                return Err("maintenance storage not reconciled".into());
-            }
-            if s.record.active {
-                if s.record.deployment_id != deployment
-                    || s.record.fencing_token.to_string() != token
-                {
-                    return Err("maintenance operation occupied".into());
+                .map_err(|_| MaintenanceError::new("unavailable", "maintenance lock poisoned"))?;
+            if enter {
+                let same_active_owner = s.record.active
+                    && s.record.deployment_id == deployment
+                    && s.record.fencing_token == token;
+                if deployment.len() > MAX_ID_LEN && !same_active_owner {
+                    return Err(MaintenanceError::new(
+                        "invalid_request",
+                        "invalid maintenance deployment_id",
+                    ));
                 }
-                if enter {
+                if !s.durable && !s.record.active {
+                    return Err(MaintenanceError::new(
+                        "persistence_failed",
+                        "unknown maintenance state; reconcile storage before restarting",
+                    ));
+                }
+                if s.record.active {
+                    if s.record.deployment_id != deployment || s.record.fencing_token != token {
+                        return Err(MaintenanceError::new(
+                            "conflict",
+                            "another maintenance fence owns this gateway",
+                        ));
+                    }
+                    if s.durable {
+                        return Ok(self.snapshot_unlocked(&s));
+                    }
+                } else if s.record.fencing_token.checked_add(1) != Some(token) {
+                    return Err(MaintenanceError::new(
+                        "conflict",
+                        "fencing token must be the next generation",
+                    ));
+                }
+                let mut next = s.record.clone();
+                next.active = true;
+                next.deployment_id = deployment.into();
+                next.fencing_token = token;
+                // Block atomically with admission and record in-memory owner before
+                // persistence so the same owner can retry and recover from a
+                // transient persistence failure.
+                s.record = next.clone();
+                s.durable = false;
+                next
+            } else {
+                if s.record.deployment_id != deployment || s.record.fencing_token != token {
+                    return Err(MaintenanceError::new(
+                        "conflict",
+                        "maintenance fence owner changed",
+                    ));
+                }
+                if !s.durable {
+                    return Err(MaintenanceError::new(
+                        "persistence_failed",
+                        "maintenance state is not durable",
+                    ));
+                }
+                if !s.record.active {
                     return Ok(self.snapshot_unlocked(&s));
                 }
                 if s.pending != 0 || s.ports != 0 {
-                    return Err("maintenance not drained".into());
+                    return Err(MaintenanceError::new(
+                        "busy",
+                        "accepted operations have not drained",
+                    ));
                 }
-            } else if !enter {
-                if s.record.deployment_id == deployment
-                    && s.record.fencing_token.to_string() == token
-                {
-                    return Ok(self.snapshot_unlocked(&s));
-                }
-                return Err("stale maintenance release".into());
-            } else if token
-                != s.record
-                    .fencing_token
-                    .checked_add(1)
-                    .ok_or("maintenance generation exhausted")?
-                    .to_string()
-            {
-                return Err("maintenance generation changed".into());
+                let mut next = s.record.clone();
+                next.active = false;
+                // Admission remains blocked (active stays true) until release commits.
+                s.durable = false;
+                next
             }
-            let mut next = s.record.clone();
-            if enter {
-                next.fencing_token = next
-                    .fencing_token
-                    .checked_add(1)
-                    .ok_or("maintenance generation exhausted")?;
-                next.deployment_id = deployment.into();
-            }
-            next.active = enter;
-            s.durable = false; // Blocks admissions until persistence has completed.
-            next
         };
         let result = self.persist(&next);
         let mut s = self
             .0
             .state
             .lock()
-            .map_err(|_| "maintenance lock poisoned")?;
+            .map_err(|_| MaintenanceError::new("unavailable", "maintenance lock poisoned"))?;
         if let Err(e) = result {
+            s.durable = false;
             s.error = e.clone();
-            return Err(e);
+            return Err(MaintenanceError::new("persistence_failed", e));
         }
         s.record = next;
         s.durable = true;
